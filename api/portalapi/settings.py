@@ -408,6 +408,8 @@ VERIFY_UPLOADS = (not IS_TESTING) and os.getenv('VERIFY_UPLOADS', 'True').lower(
 # ever holds opaque bytes; the limit is on the original file, and the encrypted
 # copy may be slightly larger.
 CHAT_ATTACHMENT_S3_PREFIX = os.getenv('CHAT_ATTACHMENT_S3_PREFIX', 'chat-attachments')
+# Payment evidence for service requests (uploaded when the request is submitted).
+SERVICE_REQUEST_EVIDENCE_S3_PREFIX = os.getenv('SERVICE_REQUEST_EVIDENCE_S3_PREFIX', 'service-request-evidence')
 CHAT_ATTACHMENT_MAX_SIZE = int(os.getenv('CHAT_ATTACHMENT_MAX_SIZE', str(25 * 1024 * 1024)))
 CHAT_ATTACHMENT_ENCRYPTION_OVERHEAD = 64 * 1024
 CHAT_THUMBNAIL_MAX_SIZE = 512 * 1024

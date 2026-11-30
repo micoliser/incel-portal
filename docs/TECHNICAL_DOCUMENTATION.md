@@ -564,7 +564,7 @@ All paths are under `/api/v1`. Generated from the URL configuration on
 | Methods | Path | Notes |
 |---|---|---|
 | GET | `/service-requests` | `search` (reference, client, title, PNR), `status`, `payment_type`, `mine`, `awaiting_me` |
-| POST | `/service-requests/tickets` | the ticket form; 400 lists every field problem at once; `confirm_zero_revenue` when revenue is 0 |
+| POST | `/service-requests/tickets` | the ticket form; 400 lists every field problem at once; `confirm_zero_revenue` when revenue is 0; `check_only` checks without saving |
 | GET | `/service-requests/{pk}` | includes `allowed` (approve, reject, complete, cancel, copy) for the signed-in user |
 | POST | `/service-requests/{pk}/approve` | first-stage approver or ED, never the submitter |
 | POST | `/service-requests/{pk}/reject` | `{reason}` |
@@ -574,6 +574,7 @@ All paths are under `/api/v1`. Generated from the URL configuration on
 | GET | `/service-requests/{pk}/evidence` | `{url}`: short-lived link to the payment evidence |
 | GET | `/service-requests/awaiting-count` | requests waiting for the user's approval |
 | POST | `/service-requests/evidence-upload-url` | submitters; `{file_name, content_type, size}`; images and PDF, 5 MB |
+
 | GET | `/service-requests/suggestions` | `field=airline` or `vendor`, `search`; earlier values, most used first |
 
 ### Notifications
@@ -786,6 +787,11 @@ allowlist).
 - Another currency: optional for cash (both amount and rate, or neither);
   required for a credit client billed in another currency, whose balance is
   charged the foreign amount. Amount × rate must cover the selling price.
+- Payment evidence is uploaded only when the request is submitted: the portal
+  first sends the form with `check_only` (the file described, no key), then
+  uploads the file to `SERVICE_REQUEST_EVIDENCE_S3_PREFIX/<user id>/`
+  (`development/service-request-evidence` locally), then saves the request.
+  A form with mistakes or one that is abandoned leaves nothing in storage.
 - PNR: 5 to 8 letters and digits, unique among requests that are not cancelled
   or rejected (`TicketDetails.active_pnr`). Route: `LOS-ABV` style codes.
 - Credit: the client row is locked; within the balance the request is

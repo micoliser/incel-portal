@@ -54,7 +54,8 @@ def naira(amount):
 
 
 class EvidenceSerializer(serializers.Serializer):
-    object_key = serializers.CharField(max_length=500)
+    # Empty while only checking the form: the file is uploaded after the check passes.
+    object_key = serializers.CharField(max_length=500, allow_blank=True)
     file_name = serializers.CharField(max_length=255)
     content_type = serializers.CharField(max_length=100)
     size = serializers.IntegerField(min_value=1, max_value=EVIDENCE_MAX_BYTES)
@@ -102,6 +103,9 @@ class TicketRequestSerializer(serializers.Serializer):
     evidence = EvidenceSerializer(required=False, allow_null=True)
     # "New request from this one": the cancelled request this copies.
     created_from = serializers.UUIDField(required=False, allow_null=True)
+    # Check everything but save nothing. The portal does this before uploading
+    # the payment evidence, so a form with mistakes never puts a file in storage.
+    check_only = serializers.BooleanField(required=False, default=False)
 
     def validate_pnr(self, value):
         value = value.replace(' ', '').upper()

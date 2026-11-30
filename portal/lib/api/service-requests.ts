@@ -128,6 +128,8 @@ export type TicketPayload = {
   amount_paid?: string | null;
   evidence?: Evidence | null;
   created_from?: string | null;
+  /** Check the form without saving it (done before the evidence is uploaded). */
+  check_only?: boolean;
 };
 
 export async function fetchRequests(params: Record<string, string | number | boolean>) {

@@ -356,14 +356,25 @@ Accounts, the Tourism manager, the ED and the MD can see every request.
 
 **Submitting a ticket request (Tourism Operations):**
 
-1. Click "New request", then choose **Cash** or **Credit**.
-2. For credit, search for and pick the credit client. Its limit, utilization
-   and available balance are shown.
-3. Fill in the form. Choose Client or Affiliate; affiliates need the full
-   discount section. Revenue is worked out for you.
-4. For cash, enter the amount received and upload the payment evidence (an
-   image or a PDF).
-5. Submit. If anything is wrong, every problem is marked at once.
+Click "New request". The request is made in six short steps; the step list at
+the top shows where you are, and you can go back to any step you have done
+(with Back, the browser's back button, or by clicking the step). A summary of
+the request stays beside every step.
+
+1. **Payment type:** Cash or Credit.
+2. **Client:** for credit, search for and pick the credit client (its limit,
+   use and balance are shown); for cash, type the client's name. Choose Client
+   or Affiliate; affiliates need the full discount section.
+3. **Passengers & flight.**
+4. **Pricing:** the discount (when the airline gives a commission), the selling
+   and cost prices, and any amount in another currency. Revenue is worked out.
+5. **Payment:** for cash, the amount received and the payment evidence (an
+   image or a PDF); for credit, a bar shows what the request takes from the
+   client's credit.
+6. **Review & submit:** check everything, change any section, then submit.
+
+Each step is checked before you continue. If the server still refuses
+something (for example a PNR already used), you are taken back to that step.
 
 **After submitting:**
 

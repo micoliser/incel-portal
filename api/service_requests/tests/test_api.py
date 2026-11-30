@@ -163,6 +163,16 @@ class ValidationTests(RequestTestBase):
         self.assertEqual(data['ticket']['route'], 'LOS-ABV')
         self.assertEqual(self.submit(self.ticket(pnr='XYZ123', evidence=self.evidence(key='b.pdf'))).data['reference'][-5:], '00002')
 
+    def test_check_only_saves_nothing(self):
+        # The portal checks the form before uploading the evidence, so the key is still empty.
+        pending = {**self.evidence(), 'object_key': ''}
+        response = self.submit(self.ticket(evidence=pending, check_only=True))
+        self.assertEqual((response.status_code, response.data), (200, {'ok': True}))
+        self.assertFalse(ServiceRequest.objects.exists())
+        self.assertIn('pnr', self.submit(self.ticket(pnr='x', evidence=pending, check_only=True)).data['error']['details'])
+        # Saving for real needs the uploaded file's key.
+        self.assertIn('evidence', self.submit(self.ticket(evidence=pending)).data['error']['details'])
+
     def test_field_rules(self):
         details = self.errors(self.ticket(
             client_name='', passengers=['  '], pnr='ab', route='LOS ABV', departure_date='2026-12-20',

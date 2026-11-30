@@ -85,9 +85,13 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
 
     @action(detail=False, methods=['post'])
     def tickets(self, request):
+        if not access.can_submit(request.user, Service.TICKET):
+            raise PermissionDenied('Only Tourism / Operations can submit ticket requests.')
         serializer = TicketRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         services.check_pnr_free(serializer.validated_data['pnr'])
+        if serializer.validated_data.get('check_only'):
+            return Response({'ok': True})
         created = services.create_ticket(serializer.validated_data, user=request.user, request=request)
         response = self._detail(created)
         response.status_code = 201

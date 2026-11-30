@@ -1,28 +1,32 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import Link from "next/link";
-import { useParams, useRouter } from "next/navigation";
+import { useParams } from "next/navigation";
 import {
   ArrowLeft,
+  ArrowRight,
   Ban,
+  Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   FileText,
-  History,
+  ImageIcon,
   Loader2,
   Send,
   ShieldCheck,
   ShieldX,
+  X,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { CreditMeter } from "@/components/service-requests/wizard/credit-meter";
 import { RequestStatusBadge } from "@/components/service-requests/status-badge";
 import { PageErrorCard } from "@/components/page-error-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -52,11 +56,11 @@ import { cn } from "@/lib/utils";
 
 const EVENT_TEXT: Record<RequestEvent["action"], string> = {
   submitted: "submitted the request",
-  sent_for_approval: "submitted the request; it went for approval",
+  sent_for_approval: "submitted it; it went for approval",
   first_approved: "gave the first approval",
   approved: "gave the final approval",
   rejected: "rejected it",
-  completed: "marked it completed",
+  completed: "marked the ticket issued",
   cancelled: "cancelled it",
 };
 const EVENT_ICON: Record<RequestEvent["action"], typeof Send> = {
@@ -74,27 +78,154 @@ function when(iso: string) {
 }
 
 function day(date: string) {
-  return new Date(`${date}T00:00:00`).toLocaleDateString("en-GB", { dateStyle: "medium" });
+  return new Date(`${date}T00:00:00`).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+}
+
+const naira = (value: string | null) => (value === null ? "—" : formatMoney(value, "NGN"));
+
+/** A panel of the page: a heading and its content. The page's only container. */
+function Panel({ title, action, children, className }: { title: string; action?: React.ReactNode; children: React.ReactNode; className?: string }) {
+  return (
+    <section className={cn("rounded-xl border border-border bg-card p-5 shadow-xs sm:p-6", className)}>
+      <div className="mb-4 flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-foreground">{title}</h2>
+        {action}
+      </div>
+      {children}
+    </section>
+  );
 }
 
 function Detail({ label, children, className }: { label: string; children: React.ReactNode; className?: string }) {
   return (
-    <div className={className}>
-      <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
+    <div className={cn("min-w-0", className)}>
+      <dt className="text-xs text-muted-foreground">{label}</dt>
       <dd className="mt-1 text-sm text-foreground break-words">{children || <span className="text-muted-foreground">—</span>}</dd>
     </div>
   );
 }
 
-function naira(value: string | null) {
-  return value === null ? null : formatMoney(value, "NGN");
+type Stage = { label: string; state: "done" | "current" | "todo" | "stopped"; who?: string; at?: string };
+
+/** Where the request is: submitted, the approvals it needed, and the ticket being issued (or where it stopped). */
+function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[] {
+  const find = (action: RequestEvent["action"]) => history.find((event) => event.action === action);
+  const decided = (stage: "first" | "final") => request.decisions.find((d) => d.stage === stage);
+  const submitted = find("submitted") ?? find("sent_for_approval");
+  const list: Stage[] = [
+    { label: "Submitted", state: "done", who: request.submitted_by.full_name, at: submitted?.created_at ?? request.created_at },
+  ];
+  const wentForApproval = Boolean(find("sent_for_approval")) || request.decisions.length > 0 || request.status === "pending_approval";
+  const stopped = request.status === "rejected" || request.status === "cancelled";
+
+  if (wentForApproval) {
+    for (const [stage, label] of [
+      ["first", "First approval"],
+      ["final", "ED's approval"],
+    ] as const) {
+      const decision = decided(stage);
+      if (decision?.decision === "approved") {
+        list.push({ label, state: "done", who: decision.decided_by.full_name, at: decision.created_at });
+      } else if (decision?.decision === "rejected") {
+        list.push({ label: "Rejected", state: "stopped", who: decision.decided_by.full_name, at: decision.created_at });
+        return list;
+      } else if (stopped) {
+        break;
+      } else {
+        list.push({ label, state: request.approval_stage === stage ? "current" : "todo" });
+      }
+    }
+  }
+  if (request.status === "cancelled") {
+    const event = find("cancelled");
+    list.push({ label: "Cancelled", state: "stopped", who: event?.actor?.full_name, at: event?.created_at });
+  } else if (request.status === "completed") {
+    list.push({ label: "Ticket issued", state: "done", who: request.submitted_by.full_name, at: request.completed_at ?? undefined });
+  } else if (request.status !== "rejected") {
+    list.push({ label: "Ticket issued", state: request.status === "pending_approval" ? "todo" : "current" });
+  }
+  return list;
+}
+
+function ProgressTrack({ items }: { items: Stage[] }) {
+  return (
+    <ol className="grid gap-3 sm:flex sm:gap-0" aria-label="Progress">
+      {items.map((item, index) => {
+        const last = index === items.length - 1;
+        return (
+          <li
+            key={`${item.label}-${index}`}
+            className={cn("flex items-start gap-3 sm:flex-col sm:gap-2", last ? "sm:flex-none" : "sm:min-w-0 sm:flex-1")}
+          >
+            {/* The circle, and on wide screens the line from it to the next circle. */}
+            <div className="flex items-center sm:w-full">
+              <span
+                className={cn(
+                  "flex size-7 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
+                  item.state === "done" && "bg-[#0d47a1] text-white dark:bg-[#38bdf8] dark:text-[#0a0a0b]",
+                  item.state === "current" && "border-2 border-[#0d47a1] text-[#0d47a1] dark:border-[#38bdf8] dark:text-[#38bdf8]",
+                  item.state === "todo" && "border border-border text-muted-foreground",
+                  item.state === "stopped" && "bg-[#dc2626] text-white",
+                )}
+                aria-hidden="true"
+              >
+                {item.state === "done" ? (
+                  <Check className="size-3.5" />
+                ) : item.state === "stopped" ? (
+                  <X className="size-3.5" />
+                ) : item.state === "current" ? (
+                  <span className="size-2 rounded-full bg-current" />
+                ) : (
+                  index + 1
+                )}
+              </span>
+              {!last ? (
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "mx-2 hidden h-px flex-1 sm:block",
+                    item.state === "done" ? "bg-[#0d47a1]/50 dark:bg-[#38bdf8]/50" : "bg-border",
+                  )}
+                />
+              ) : null}
+            </div>
+            <span className="min-w-0 sm:pr-4">
+              <span
+                className={cn(
+                  "block text-sm font-medium",
+                  item.state === "todo" ? "text-muted-foreground" : item.state === "stopped" ? "text-destructive-text" : "text-foreground",
+                )}
+              >
+                {item.label}
+                <span className="sr-only">
+                  {item.state === "done"
+                    ? " (done)"
+                    : item.state === "current"
+                      ? " (in progress)"
+                      : item.state === "todo"
+                        ? " (to come)"
+                        : " (stopped here)"}
+                </span>
+              </span>
+              {item.who || item.at ? (
+                <span className="block truncate text-xs text-muted-foreground">
+                  {[item.who, item.at ? when(item.at) : null].filter(Boolean).join(" · ")}
+                </span>
+              ) : item.state === "current" ? (
+                <span className="block text-xs text-muted-foreground">Waiting</span>
+              ) : null}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
 }
 
 type ReasonAction = "reject" | "cancel";
 
 export default function RequestDetailPage() {
   const { id } = useParams<{ id: string }>();
-  const router = useRouter();
   const [request, setRequest] = useState<ServiceRequestDetail | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -102,6 +233,7 @@ export default function RequestDetailPage() {
   const [reason, setReason] = useState("");
   const [reasonError, setReasonError] = useState("");
   const [confirmComplete, setConfirmComplete] = useState(false);
+  const [confirmApprove, setConfirmApprove] = useState(false);
   const [history, setHistory] = useState<RequestEvent[]>([]);
   const [historyPage, setHistoryPage] = useState(1);
   const [historyMore, setHistoryMore] = useState(false);
@@ -190,8 +322,11 @@ export default function RequestDetailPage() {
     return (
       <div className="space-y-6">
         <Skeleton className="h-8 w-96 max-w-full" />
-        <Skeleton className="h-48 rounded-xl" />
-        <Skeleton className="h-64 rounded-xl" />
+        <Skeleton className="h-20 rounded-xl" />
+        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
+          <Skeleton className="h-80 rounded-xl" />
+          <Skeleton className="h-80 rounded-xl" />
+        </div>
       </div>
     );
   }
@@ -201,6 +336,8 @@ export default function RequestDetailPage() {
   const credit = request.credit;
   const pending = request.status === "pending_approval";
   const closed = request.status === "cancelled" || request.status === "rejected";
+  const stops = ticket.route.split("-");
+  const EvidenceIcon = request.evidence?.content_type === "application/pdf" ? FileText : ImageIcon;
 
   return (
     <div className="space-y-6 max-w-full">
@@ -212,28 +349,24 @@ export default function RequestDetailPage() {
         All requests
       </Link>
 
-      <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+      {/* Header: what it is, where it stands, and what you can do */}
+      <header className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-sm text-muted-foreground">{request.reference}</span>
             <RequestStatusBadge status={request.status} stage={request.approval_stage} />
+            <Badge variant="secondary">{request.payment_type === "cash" ? "Cash" : "Credit"}</Badge>
             {request.party_type === "affiliate" ? <Badge variant="secondary">Affiliate</Badge> : null}
           </div>
-          <h1 className="mt-1.5 text-xl sm:text-2xl font-bold tracking-tight text-foreground break-words">{request.title}</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {request.payment_type === "cash" ? "Cash" : "Credit"} · submitted by {request.submitted_by.full_name} on{" "}
-            {when(request.created_at)}
-          </p>
+          <h1 className="mt-2 text-xl font-bold tracking-tight text-foreground text-balance break-words sm:text-2xl">
+            {request.title}
+          </h1>
         </div>
         <div className="flex flex-wrap gap-2 shrink-0">
           {allowed.complete ? (
-            <Button
-              onClick={() => setConfirmComplete(true)}
-              disabled={busy !== null}
-              className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
-            >
+            <Button onClick={() => setConfirmComplete(true)} disabled={busy !== null} className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
               <CheckCircle2 className="mr-1.5 size-4" />
-              Mark completed
+              Mark ticket issued
             </Button>
           ) : null}
           {allowed.cancel ? (
@@ -243,7 +376,7 @@ export default function RequestDetailPage() {
             </Button>
           ) : null}
           {allowed.copy ? (
-            <Button asChild variant="outline">
+            <Button asChild className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
               <Link href={`/service-requests/requests/new?from=${request.id}`}>
                 <Copy className="mr-1.5 size-4" />
                 New request from this one
@@ -251,161 +384,219 @@ export default function RequestDetailPage() {
             </Button>
           ) : null}
         </div>
+      </header>
+
+      <div className="rounded-xl border border-border bg-card px-5 py-4 shadow-xs sm:px-6">
+        <ProgressTrack items={stages(request, history)} />
       </div>
 
       {pending ? (
-        <Card className="gap-0 rounded-xl border border-amber-500/40 bg-amber-500/5 p-5 shadow-xs">
-          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-            <div>
-              <p className="font-semibold text-foreground">
-                {request.approval_stage === "first" ? "Waiting for the first approval" : "Waiting for the ED's final approval"}
-              </p>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {request.approval_stage === "first"
-                  ? "The Sales supervisor, the Operations supervisor or the Tourism manager approves first, then the ED."
-                  : "The first approval is given. The ED approves last; the client's balance changes then."}
-                {allowed.approve ? "" : " The ticket is not issued until then."}
-              </p>
-            </div>
-            {allowed.approve ? (
-              <div className="flex gap-2 shrink-0">
-                <Button variant="outline" onClick={() => setReasonFor("reject")} disabled={busy !== null}>
-                  <ShieldX className="mr-1.5 size-4" />
-                  Reject
-                </Button>
-                <Button
-                  onClick={() =>
-                    act(
-                      "approve",
-                      () => approveRequest(request.id),
-                      request.approval_stage === "first" ? "First approval given." : "Request approved.",
-                    )
-                  }
-                  disabled={busy !== null}
-                  className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
-                >
-                  {busy === "approve" ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : <ShieldCheck className="mr-1.5 size-4" />}
-                  {request.approval_stage === "first" ? "Give first approval" : "Give final approval"}
-                </Button>
-              </div>
-            ) : null}
+        <div className="flex flex-col gap-4 rounded-xl border border-amber-500/40 bg-amber-500/[0.07] p-5 md:flex-row md:items-center md:justify-between">
+          <div>
+            <p className="font-semibold text-foreground">
+              {request.approval_stage === "first" ? "Waiting for the first approval" : "Waiting for the ED's final approval"}
+            </p>
+            <p className="mt-1 text-sm text-foreground/80">
+              {request.approval_stage === "first"
+                ? "The Sales supervisor, the Operations supervisor or the Tourism manager approves first, then the ED."
+                : "The first approval is given. The ED approves last; the client's balance changes then."}
+              {allowed.approve ? "" : " The ticket is not issued until then."}
+            </p>
           </div>
-        </Card>
+          {allowed.approve ? (
+            <div className="flex gap-2 shrink-0">
+              <Button variant="outline" onClick={() => setReasonFor("reject")} disabled={busy !== null}>
+                <ShieldX className="mr-1.5 size-4" />
+                Reject
+              </Button>
+              <Button
+                onClick={() => setConfirmApprove(true)}
+                disabled={busy !== null}
+                className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
+              >
+                <ShieldCheck className="mr-1.5 size-4" />
+                {request.approval_stage === "first" ? "Give first approval" : "Give final approval"}
+              </Button>
+            </div>
+          ) : null}
+        </div>
       ) : null}
 
       {closed && request.closed_reason ? (
-        <Card className="gap-0 rounded-xl border border-border bg-muted/40 p-5 shadow-xs">
-          <p className="text-sm font-semibold text-foreground">
-            {request.status === "rejected" ? "Rejected" : "Cancelled"}: why
-          </p>
+        <div className="rounded-xl border border-[#dc2626]/25 bg-[#dc2626]/[0.05] p-5">
+          <p className="text-sm font-semibold text-foreground">{request.status === "rejected" ? "Why it was rejected" : "Why it was cancelled"}</p>
           <p className="mt-1 text-sm text-foreground whitespace-pre-wrap">{request.closed_reason}</p>
-        </Card>
+        </div>
       ) : null}
 
-      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_22rem] lg:items-start">
-        <div className="space-y-5 min-w-0">
-          <Card className="gap-0 rounded-xl border border-border bg-card p-5 shadow-xs">
-            <h2 className="text-sm font-semibold text-foreground">Ticket</h2>
-            <dl className="mt-4 grid gap-x-6 gap-y-4 sm:grid-cols-2 xl:grid-cols-3">
+      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem] lg:items-start">
+        {/* Main column: the ticket and its money */}
+        <div className="min-w-0 space-y-6">
+          <Panel title="Ticket">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2" aria-label={`Route ${ticket.route}`}>
+              {stops.map((stop, index) => (
+                <Fragment key={`${stop}-${index}`}>
+                  <span className="font-mono text-2xl font-semibold tracking-wide text-foreground">{stop}</span>
+                  {index < stops.length - 1 ? <ArrowRight className="size-4 text-muted-foreground" aria-hidden="true" /> : null}
+                </Fragment>
+              ))}
+            </div>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {day(ticket.departure_date)}
+              {ticket.return_date ? ` – ${day(ticket.return_date)}` : " · one way"}
+            </p>
+
+            <dl className="mt-6 grid gap-x-6 gap-y-5 border-t border-border pt-5 sm:grid-cols-2 xl:grid-cols-4">
               <Detail label={request.party_type === "affiliate" ? "Affiliate" : "Client"}>{request.client_name}</Detail>
-              <Detail label="Passengers" className="sm:col-span-2">
-                <ul className="space-y-0.5">
-                  {ticket.passengers.map((name) => (
-                    <li key={name}>{name}</li>
-                  ))}
-                </ul>
-              </Detail>
               <Detail label="Airline">{ticket.airline}</Detail>
               <Detail label="PNR">
-                <span className="font-mono">{ticket.pnr}</span>
+                <span className="font-mono tracking-wide">{ticket.pnr}</span>
               </Detail>
-              <Detail label="Route">
-                <span className="font-mono">{ticket.route}</span>
-              </Detail>
-              <Detail label="Departure">{day(ticket.departure_date)}</Detail>
-              <Detail label="Return">{ticket.return_date ? day(ticket.return_date) : null}</Detail>
               <Detail label="Vendor / processing agent">{ticket.vendor}</Detail>
             </dl>
-          </Card>
 
-          <Card className="gap-0 rounded-xl border border-border bg-card p-5 shadow-xs">
-            <h2 className="text-sm font-semibold text-foreground">Pricing</h2>
-            <dl className="mt-4 grid gap-x-6 gap-y-4 sm:grid-cols-3">
-              <Detail label="Selling price">{naira(request.selling_price)}</Detail>
-              <Detail label="Cost price">{naira(request.cost_price)}</Detail>
-              <Detail label="Revenue">
-                <span className={cn("font-semibold", isNegative(request.revenue) && "text-destructive-text")}>
+            <div className="mt-5 border-t border-border pt-5">
+              <p className="text-xs text-muted-foreground">
+                {ticket.passengers.length === 1 ? "Passenger" : `Passengers (${ticket.passengers.length})`}
+              </p>
+              <ol className="mt-2 grid gap-x-6 gap-y-1.5 sm:grid-cols-2">
+                {ticket.passengers.map((name, index) => (
+                  <li key={`${name}-${index}`} className="flex items-baseline gap-2.5 text-sm text-foreground">
+                    <span className="w-4 shrink-0 text-right text-xs tabular-nums text-muted-foreground">{index + 1}</span>
+                    {name}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </Panel>
+
+          <Panel title="Pricing">
+            <dl className="grid gap-4 sm:grid-cols-3">
+              <div className="rounded-lg bg-muted/50 px-4 py-3">
+                <dt className="text-xs text-muted-foreground">Selling price</dt>
+                <dd className="mt-1 text-lg font-semibold tabular-nums text-foreground">{naira(request.selling_price)}</dd>
+              </div>
+              <div className="rounded-lg bg-muted/50 px-4 py-3">
+                <dt className="text-xs text-muted-foreground">Cost price</dt>
+                <dd className="mt-1 text-lg font-semibold tabular-nums text-foreground">{naira(request.cost_price)}</dd>
+              </div>
+              <div
+                className={cn(
+                  "rounded-lg px-4 py-3",
+                  isNegative(request.revenue) ? "bg-[#dc2626]/[0.07]" : "bg-[#16a34a]/[0.08] dark:bg-[#16a34a]/15",
+                )}
+              >
+                <dt className="text-xs text-muted-foreground">Revenue</dt>
+                <dd
+                  className={cn(
+                    "mt-1 text-lg font-semibold tabular-nums",
+                    isNegative(request.revenue) ? "text-destructive-text" : "text-success-text",
+                  )}
+                >
                   {naira(request.revenue)}
-                </span>
-              </Detail>
-              {ticket.published_fare !== null ? (
-                <>
-                  <Detail label="Published fare">{naira(ticket.published_fare)}</Detail>
-                  <Detail label="Net commission (after WHT)">{naira(ticket.net_commission)}</Detail>
-                  <Detail label="Commission given to the customer">{naira(ticket.commission_given)}</Detail>
-                  <Detail label="Balance commission for the company">{naira(ticket.balance_commission)}</Detail>
-                </>
-              ) : null}
-              {request.foreign_amount !== null ? (
-                <>
-                  <Detail label="Amount in other currency">
-                    {formatMoney(request.foreign_amount, request.foreign_currency)}
-                  </Detail>
-                  <Detail label="Exchange rate">
-                    ₦{Number(request.exchange_rate).toLocaleString("en-NG")} per {request.foreign_currency}
-                  </Detail>
-                </>
-              ) : null}
+                </dd>
+              </div>
             </dl>
-          </Card>
-
-          {request.payment_type === "cash" ? (
-            <Card className="gap-0 rounded-xl border border-border bg-card p-5 shadow-xs">
-              <h2 className="text-sm font-semibold text-foreground">Payment</h2>
-              <dl className="mt-4 grid gap-x-6 gap-y-4 sm:grid-cols-2">
-                <Detail label="Amount received">{naira(request.amount_paid)}</Detail>
-                <Detail label="Payment evidence">
-                  {request.evidence ? (
-                    <button
-                      type="button"
-                      onClick={openEvidence}
-                      disabled={busy === "evidence"}
-                      className="inline-flex max-w-full items-center gap-1.5 text-[#0d47a1] hover:underline dark:text-[#38bdf8]"
-                    >
-                      {busy === "evidence" ? <Loader2 className="size-4 animate-spin" /> : <FileText className="size-4 shrink-0" />}
-                      <span className="truncate">{request.evidence.file_name}</span>
-                    </button>
-                  ) : null}
-                </Detail>
+            {ticket.published_fare !== null || request.foreign_amount !== null ? (
+              <dl className="mt-5 grid gap-x-6 gap-y-4 border-t border-border pt-5 sm:grid-cols-2 xl:grid-cols-4">
+                {ticket.published_fare !== null ? (
+                  <>
+                    <Detail label="Published fare">{naira(ticket.published_fare)}</Detail>
+                    <Detail label="Net commission (after WHT)">{naira(ticket.net_commission)}</Detail>
+                    <Detail label="Commission given to the customer">{naira(ticket.commission_given)}</Detail>
+                    <Detail label="Balance commission">{naira(ticket.balance_commission)}</Detail>
+                  </>
+                ) : null}
+                {request.foreign_amount !== null ? (
+                  <>
+                    <Detail label="Amount in other currency">{formatMoney(request.foreign_amount, request.foreign_currency)}</Detail>
+                    <Detail label="Exchange rate">
+                      ₦{Number(request.exchange_rate).toLocaleString("en-NG")} per {request.foreign_currency}
+                    </Detail>
+                  </>
+                ) : null}
               </dl>
-            </Card>
+            ) : null}
+          </Panel>
+        </div>
+
+        {/* Rail: how it is paid, then what happened */}
+        <div className="min-w-0 space-y-6 lg:sticky lg:top-4">
+          {request.payment_type === "cash" ? (
+            <Panel title="Payment">
+              <p className="text-xs text-muted-foreground">Amount received</p>
+              <p className="mt-1 text-2xl font-semibold tabular-nums text-foreground">{naira(request.amount_paid)}</p>
+              {request.amount_paid !== null && Number(request.amount_paid) > Number(request.selling_price) ? (
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {formatMoney(Number(request.amount_paid) - Number(request.selling_price), "NGN")} more than the selling price.
+                </p>
+              ) : (
+                <p className="mt-1 text-xs text-muted-foreground">Paid in full.</p>
+              )}
+              {request.evidence ? (
+                <button
+                  type="button"
+                  onClick={openEvidence}
+                  disabled={busy === "evidence"}
+                  className="mt-4 flex w-full items-center gap-3 rounded-lg border border-border px-3 py-2.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <span className="flex size-9 shrink-0 items-center justify-center rounded-md bg-[#0d47a1]/10 text-[#0d47a1] dark:text-[#38bdf8]">
+                    {busy === "evidence" ? <Loader2 className="size-4 animate-spin" /> : <EvidenceIcon className="size-4" aria-hidden="true" />}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs text-muted-foreground">Payment evidence</span>
+                    <span className="block truncate text-sm font-medium text-foreground">{request.evidence.file_name}</span>
+                  </span>
+                  <ExternalLink className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                </button>
+              ) : null}
+            </Panel>
+          ) : credit ? (
+            <Panel
+              title="Credit"
+              action={
+                request.client_id ? (
+                  <Link
+                    href={`/service-requests/clients/${request.client_id}`}
+                    className="text-xs text-[#0d47a1] hover:underline dark:text-[#38bdf8]"
+                  >
+                    Open the client
+                  </Link>
+                ) : null
+              }
+            >
+              <p className="mb-4 text-xs text-muted-foreground">The client&apos;s credit when the request was submitted.</p>
+              <CreditMeter
+                currency={credit.currency}
+                limit={Number(credit.credit_limit)}
+                utilization={Number(credit.utilization)}
+                requested={Number(credit.requested_amount)}
+                compact
+              />
+            </Panel>
           ) : null}
 
-          <Card className="gap-0 rounded-xl border border-border bg-card p-5 shadow-xs">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <History className="size-4 text-muted-foreground" aria-hidden="true" />
-              History
-            </h2>
+          <Panel title="Activity">
             {historyLoading && history.length === 0 ? (
-              <div className="mt-4 space-y-3">
+              <div className="space-y-3">
                 <Skeleton className="h-10" />
                 <Skeleton className="h-10" />
               </div>
             ) : (
-              <ol className="mt-4 space-y-4">
+              <ol className="relative space-y-4 before:absolute before:left-3.5 before:top-2 before:bottom-2 before:w-px before:bg-border">
                 {history.map((event) => {
                   const Icon = EVENT_ICON[event.action];
                   return (
-                    <li key={event.id} className="flex gap-3">
-                      <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
+                    <li key={event.id} className="relative flex gap-3">
+                      <span className="relative flex size-7 shrink-0 items-center justify-center rounded-full border border-border bg-card text-muted-foreground">
                         <Icon className="size-3.5" aria-hidden="true" />
                       </span>
-                      <div className="min-w-0">
+                      <div className="min-w-0 pt-0.5">
                         <p className="text-sm text-foreground">
                           <span className="font-medium">{event.actor?.full_name ?? "Someone"}</span> {EVENT_TEXT[event.action]}
-                          <span className="text-muted-foreground"> · {when(event.created_at)}</span>
                         </p>
-                        {event.note ? <p className="mt-0.5 text-xs text-muted-foreground break-words">{event.note}</p> : null}
+                        <p className="text-xs text-muted-foreground">{when(event.created_at)}</p>
+                        {event.note ? <p className="mt-1 text-xs text-foreground/80 break-words">{event.note}</p> : null}
                       </div>
                     </li>
                   );
@@ -424,62 +615,8 @@ export default function RequestDetailPage() {
                 Show older entries
               </Button>
             ) : null}
-          </Card>
+          </Panel>
         </div>
-
-        {credit ? (
-          <Card
-            className={cn(
-              "gap-0 rounded-xl border bg-card p-5 shadow-xs lg:sticky lg:top-4",
-              isNegative(credit.balance_after_request) ? "border-amber-500/50" : "border-border",
-            )}
-          >
-            <h2 className="text-sm font-semibold text-foreground">Credit status when submitted</h2>
-            <dl className="mt-3 space-y-2 text-sm">
-              {(
-                [
-                  ["Approved credit limit", credit.credit_limit],
-                  ["Current utilization", credit.utilization],
-                  ["Available balance", credit.available_balance],
-                  ["Requested amount", credit.requested_amount],
-                ] as const
-              ).map(([label, value]) => (
-                <div key={label} className="flex justify-between gap-3">
-                  <dt className="text-muted-foreground">{label}</dt>
-                  <dd className="tabular-nums">{formatMoney(value, credit.currency)}</dd>
-                </div>
-              ))}
-              <div className="flex justify-between gap-3 border-t border-border pt-2 font-semibold">
-                <dt>Balance after request</dt>
-                <dd className={cn("tabular-nums", isNegative(credit.balance_after_request) && "text-destructive-text")}>
-                  {formatMoney(credit.balance_after_request, credit.currency)}
-                </dd>
-              </div>
-            </dl>
-            {request.decisions.length ? (
-              <div className="mt-4 space-y-2 border-t border-border pt-3">
-                <p className="text-xs font-medium text-muted-foreground">Approvals</p>
-                {request.decisions.map((decision) => (
-                  <p key={decision.id} className="text-sm">
-                    <span className={decision.decision === "approved" ? "text-success-text" : "text-destructive-text"}>
-                      {decision.decision === "approved" ? "Approved" : "Rejected"}
-                    </span>{" "}
-                    ({decision.stage === "first" ? "first" : "final"}) by {decision.decided_by.full_name}
-                    <span className="block text-xs text-muted-foreground">{when(decision.created_at)}</span>
-                  </p>
-                ))}
-              </div>
-            ) : null}
-            {request.client_id ? (
-              <Link
-                href={`/service-requests/clients/${request.client_id}`}
-                className="mt-4 inline-block text-xs text-[#0d47a1] hover:underline dark:text-[#38bdf8]"
-              >
-                Open the client
-              </Link>
-            ) : null}
-          </Card>
-        ) : null}
       </div>
 
       <Dialog open={reasonFor !== null} onOpenChange={(open) => !busy && !open && setReasonFor(null)}>
@@ -521,13 +658,70 @@ export default function RequestDetailPage() {
         </DialogContent>
       </Dialog>
 
+      <Dialog open={confirmApprove} onOpenChange={(open) => !busy && setConfirmApprove(open)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{request.approval_stage === "first" ? "Give the first approval?" : "Give the final approval?"}</DialogTitle>
+            <DialogDescription>
+              {request.approval_stage === "first"
+                ? "The request then goes to the ED for the final approval. Everyone involved is told."
+                : "The ticket can then be issued, and the amount is added to the client's credit utilization now. Everyone involved is told."}
+            </DialogDescription>
+          </DialogHeader>
+          <dl className="space-y-2 rounded-lg bg-muted/50 px-4 py-3 text-sm">
+            <div className="flex justify-between gap-3">
+              <dt className="text-muted-foreground">Request</dt>
+              <dd className="font-mono">{request.reference}</dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt className="text-muted-foreground">{request.party_type === "affiliate" ? "Affiliate" : "Client"}</dt>
+              <dd className="min-w-0 truncate text-right">{request.client_name}</dd>
+            </div>
+            {credit ? (
+              <>
+                <div className="flex justify-between gap-3">
+                  <dt className="text-muted-foreground">Amount</dt>
+                  <dd className="tabular-nums">{formatMoney(credit.requested_amount, credit.currency)}</dd>
+                </div>
+                <div className="flex justify-between gap-3 font-semibold">
+                  <dt>Balance after</dt>
+                  <dd className={cn("tabular-nums", isNegative(credit.balance_after_request) && "text-destructive-text")}>
+                    {formatMoney(credit.balance_after_request, credit.currency)}
+                  </dd>
+                </div>
+              </>
+            ) : (
+              <div className="flex justify-between gap-3">
+                <dt className="text-muted-foreground">Selling price</dt>
+                <dd className="tabular-nums">{naira(request.selling_price)}</dd>
+              </div>
+            )}
+          </dl>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConfirmApprove(false)} disabled={busy !== null}>
+              Go back
+            </Button>
+            <Button
+              onClick={async () => {
+                const done = request.approval_stage === "first" ? "First approval given." : "Request approved.";
+                if (await act("approve", () => approveRequest(request.id), done)) setConfirmApprove(false);
+              }}
+              disabled={busy !== null}
+              className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
+            >
+              {busy === "approve" ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : <ShieldCheck className="mr-1.5 size-4" />}
+              {request.approval_stage === "first" ? "Give first approval" : "Give final approval"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={confirmComplete} onOpenChange={(open) => !busy && setConfirmComplete(open)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Mark the ticket as issued?</DialogTitle>
             <DialogDescription>
-              Completed means the ticket has been issued. Everyone involved is told, and the request can no longer be
-              cancelled.
+              This completes the request. Everyone involved is told, and it can no longer be cancelled.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -536,16 +730,13 @@ export default function RequestDetailPage() {
             </Button>
             <Button
               onClick={async () => {
-                if (await act("complete", () => completeRequest(request.id), "Request marked completed.")) {
-                  setConfirmComplete(false);
-                  router.refresh();
-                }
+                if (await act("complete", () => completeRequest(request.id), "Ticket marked issued.")) setConfirmComplete(false);
               }}
               disabled={busy !== null}
               className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
             >
               {busy === "complete" ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : null}
-              Mark completed
+              Mark ticket issued
             </Button>
           </DialogFooter>
         </DialogContent>

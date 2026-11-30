@@ -1,10 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Briefcase, Search, X } from "lucide-react";
+import { Briefcase, Check, Search, X } from "lucide-react";
 
 import { InfiniteScrollLoader } from "@/components/infinite-scroll-loader";
-import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { fetchClients, formatMoney, isNegative, type CreditClient } from "@/lib/api/clients";
@@ -13,7 +12,13 @@ import { extractApiErrorMessage } from "@/lib/api-errors";
 import { cn } from "@/lib/utils";
 
 /** Active credit clients to pick from, searchable, with their credit at a glance. */
-export function CreditClientPicker({ onPick }: { onPick: (client: CreditClient) => void }) {
+export function CreditClientPicker({
+  onPick,
+  selectedId,
+}: {
+  onPick: (client: CreditClient) => void;
+  selectedId?: string;
+}) {
   const [clients, setClients] = useState<CreditClient[]>([]);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
@@ -64,8 +69,8 @@ export function CreditClientPicker({ onPick }: { onPick: (client: CreditClient) 
   }, [hasMore, loading]);
 
   return (
-    <Card className="gap-0 py-0 overflow-hidden rounded-xl border border-border bg-card shadow-xs">
-      <div className="border-b border-border p-3 sm:p-4">
+    <div className="overflow-hidden rounded-lg border border-border">
+      <div className="border-b border-border bg-muted/30 p-3">
         <div className="relative">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-muted-foreground pointer-events-none" />
           <Input
@@ -107,18 +112,26 @@ export function CreditClientPicker({ onPick }: { onPick: (client: CreditClient) 
           </p>
         </div>
       ) : (
-        <ul className="divide-y divide-border" aria-label="Credit clients">
+        <ul className="max-h-[26rem] divide-y divide-border overflow-y-auto" aria-label="Credit clients">
           {clients.map((client) => {
             const negative = isNegative(client.available_balance);
+            const selected = client.id === selectedId;
             return (
               <li key={client.id}>
                 <button
                   type="button"
                   onClick={() => onPick(client)}
-                  className="grid w-full gap-x-6 gap-y-1 px-4 py-3 text-left transition-colors hover:bg-muted/40 focus-visible:bg-muted/40 focus-visible:outline-none sm:grid-cols-[minmax(0,1fr)_repeat(3,9.5rem)] sm:items-center"
+                  aria-pressed={selected}
+                  className={cn(
+                    "grid w-full gap-x-6 gap-y-1 px-4 py-3 text-left transition-colors focus-visible:outline-none sm:grid-cols-[minmax(0,1fr)_repeat(3,9.5rem)] sm:items-center",
+                    selected ? "bg-[#0d47a1]/[0.06]" : "hover:bg-muted/40 focus-visible:bg-muted/40",
+                  )}
                 >
                   <span className="min-w-0">
-                    <span className="block truncate font-medium text-foreground">{client.name}</span>
+                    <span className="flex items-center gap-1.5 truncate font-medium text-foreground">
+                      {selected ? <Check className="size-4 shrink-0 text-[#0d47a1] dark:text-[#38bdf8]" aria-hidden="true" /> : null}
+                      {client.name}
+                    </span>
                     <span className="block text-xs text-muted-foreground">
                       TIN <span className="font-mono">{client.tin}</span> · {client.currency} · {client.credit_days} credit days
                     </span>
@@ -147,6 +160,6 @@ export function CreditClientPicker({ onPick }: { onPick: (client: CreditClient) 
       )}
       <div ref={sentinel} />
       <InfiniteScrollLoader isLoading={loading && clients.length > 0} entityName="clients" />
-    </Card>
+    </div>
   );
 }

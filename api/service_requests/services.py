@@ -95,7 +95,7 @@ def _check_evidence(evidence, user):
     cancelled or rejected requests, which "new request from this one" reuses),
     and an image or PDF of at most 5 MB."""
     key = evidence['object_key']
-    if not key.startswith(evidence_prefix(user)):
+    if not key or not key.startswith(evidence_prefix(user)):
         raise ValidationError({'evidence': ['This file was not uploaded by you. Upload the payment evidence again.']})
     used = ServiceRequest.objects.filter(evidence_key=key)
     if used.exclude(status__in=[Status.CANCELLED, Status.REJECTED], submitted_by=user).exists():
