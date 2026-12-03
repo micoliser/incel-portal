@@ -220,10 +220,16 @@ class ImportTests(ClientTestBase):
     def preview(self, upload):
         return self.client.post(f'{BASE}/imports/preview', {'file': upload}, format='multipart')
 
-    def confirm(self, upload, decisions=None):
+    def confirm(self, upload, decisions=None, fingerprint=None):
+        """Confirm as the page does: with the fingerprint of a preview of the same file
+        (taken now, unless one from an earlier preview is given)."""
+        if fingerprint is None:
+            upload.seek(0)
+            fingerprint = self.preview(upload).data.get('fingerprint', '')
+            upload.seek(0)
         return self.client.post(
             f'{BASE}/imports/confirm',
-            {'file': upload, 'confirmed': 'true', 'decisions': json.dumps(decisions or {})},
+            {'file': upload, 'confirmed': 'true', 'decisions': json.dumps(decisions or {}), 'fingerprint': fingerprint},
             format='multipart',
         )
 

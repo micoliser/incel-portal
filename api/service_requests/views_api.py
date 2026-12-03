@@ -1,4 +1,4 @@
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from django.conf import settings
 from django.db.models import Count, Q, TextField
@@ -27,6 +27,14 @@ from .serializers import (
 from .validation import EVIDENCE_MAX_BYTES, EVIDENCE_TYPES, SERIALIZERS
 
 
+def _token(value):
+    """The form's client_token as a UUID, or None (a bad one is reported by the serializer)."""
+    try:
+        return UUID(str(value)) if value else None
+    except ValueError:
+        return None
+
+
 class CanViewRequests(BasePermission):
     def has_permission(self, request, _view):
         return access.can_view_requests(request.user)
@@ -35,9 +43,10 @@ class CanViewRequests(BasePermission):
 def awaiting(user):
     """Requests at a stage this user approves (per service), not their own."""
     condition = Q()
+    involved = access.involvement(user)
     for service in Service.values:
         for stage in ('first', 'final'):
-            if access.can_approve(user, stage, service):
+            if access.can_approve(user, stage, service, involved=involved):
                 condition |= Q(service=service, approval_stage=stage)
     if not condition:
         return ServiceRequest.objects.none()
@@ -57,13 +66,16 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
     lookup_value_converter = 'uuid'
 
     def get_queryset(self):
+        # Only the services this user is involved in (and their own requests):
+        # any other request is "not found", whether listed, opened or acted on.
+        visible = ServiceRequest.objects.filter(access.visible_condition(self.request.user))
         if self.action != 'list':
             # Opening or acting on a request ignores the list's filters.
-            return ServiceRequest.objects.select_related('submitted_by', 'client', *DETAILS).prefetch_related(
+            return visible.select_related('submitted_by', 'client', *DETAILS).prefetch_related(
                 'decisions__decided_by', 'components',
             )
         params = self.request.query_params
-        queryset = awaiting(self.request.user) if bool_param(params, 'awaiting_me') else ServiceRequest.objects.all()
+        queryset = visible & awaiting(self.request.user) if bool_param(params, 'awaiting_me') else visible
         queryset = queryset.select_related('submitted_by', *DETAILS)
         search = (params.get('search') or '').strip()
         if search:
@@ -105,6 +117,13 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
     def _submit(self, request, service):
         if not access.can_submit(request.user, service):
             raise PermissionDenied(f'Only Tourism / Operations can submit {Service(service).label.lower()} requests.')
+        # A retry of a form that was already submitted (its response was lost):
+        # return that request rather than checking or making it again.
+        earlier = services.submitted_with_token(request.user, _token(request.data.get('client_token')))
+        if earlier:
+            if earlier.service != service:
+                raise ValidationError({'client_token': ['This token belongs to another request.']})
+            return self._detail(earlier)
         serializer = SERIALIZERS[service](data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -190,7 +209,7 @@ class EvidenceUploadUrlView(APIView):
     throttle_scope = 'service_request_upload'
 
     def post(self, request):
-        if not any(access.can_submit(request.user, service) for service in Service.values):
+        if not access.can_submit(request.user):
             raise PermissionDenied('Only Tourism / Operations can submit service requests.')
         body = EvidenceUploadSerializer(data=request.data)
         body.is_valid(raise_exception=True)
@@ -241,6 +260,11 @@ class SuggestionsView(APIView):
         model = SUGGESTED.get((service, field))
         if model is None:
             raise ValidationError({'field': 'There are no suggestions for this field.'})
+        # The values a package's components use come from the standalone services'
+        # requests, so submitting packages also opens their suggestions.
+        allowed = set(access.viewable_services(request.user))
+        if service not in allowed and Service.PACKAGE not in allowed:
+            raise PermissionDenied('You are not involved in this service.')
         queryset = model.objects.all()
         search = (request.query_params.get('search') or '').strip()
         if search:

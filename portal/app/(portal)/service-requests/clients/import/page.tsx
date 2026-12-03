@@ -240,7 +240,7 @@ export default function ClientImportPage() {
     if (!file || !preview) return;
     setImporting(true);
     try {
-      const record = await confirmImport(file, decisions);
+      const record = await confirmImport(file, decisions, preview.fingerprint ?? "");
       setDone(record);
       setPreview(null);
       setImportsKey((key) => key + 1);
@@ -417,10 +417,26 @@ export default function ClientImportPage() {
                       <ul className="mt-1 space-y-0.5 pl-4 text-xs text-muted-foreground">
                         {notice.rows.slice(0, 10).map((row) => (
                           <li key={row.row}>
-                            Row {row.row}: {row.name}, available balance{" "}
-                            <span className="text-destructive-text tabular-nums">
-                              {formatMoney(row.available_balance, row.currency)}
-                            </span>
+                            {row.current !== undefined ? (
+                              <>
+                                Row {row.row}: {row.name}, utilization{" "}
+                                <span className="tabular-nums">{formatMoney(row.current, row.currency)}</span> now, becomes{" "}
+                                <span className="font-medium text-foreground tabular-nums">{formatMoney(row.new ?? "0", row.currency)}</span>
+                                {row.open_requests ? (
+                                  <>
+                                    {" "}
+                                    ({row.open_requests} open request{row.open_requests === 1 ? "" : "s"})
+                                  </>
+                                ) : null}
+                              </>
+                            ) : (
+                              <>
+                                Row {row.row}: {row.name}, available balance{" "}
+                                <span className="text-destructive-text tabular-nums">
+                                  {formatMoney(row.available_balance ?? "0", row.currency)}
+                                </span>
+                              </>
+                            )}
                           </li>
                         ))}
                         {notice.rows.length > 10 ? <li>and {notice.rows.length - 10} more</li> : null}

@@ -75,18 +75,36 @@ def next_reference(service):
 
 # Credit balance ------------------------------------------------------------
 
-def _move_utilization(client_id, amount, *, user, note):
-    """Add `amount` (negative to give back) to a locked client's utilization."""
+def _move_utilization(client_id, amount, *, currency, user, note):
+    """Add `amount` (negative to give back) to a locked client's utilization,
+    and return the move ({before, after, currency}) for the audit log.
+
+    `amount` is in `currency`, the client's currency when the request was
+    submitted; it is refused if the client's currency is no longer that.
+    Utilization cannot go below 0: if a give-back is more than the client's
+    utilization (it was set lower by an edit or import since), it stops at 0
+    and the history says by how much it fell short.
+    """
     client = CreditClient.objects.select_for_update().get(pk=client_id)
+    if client.currency != currency:
+        raise Conflict(
+            f"This request is in {currency} but the client's currency is now {client.currency}. "
+            "Its credit cannot be moved until the client's currency is put back."
+        )
     before = client.credit_utilization
-    client.credit_utilization = max(Decimal('0'), before + amount)
+    after = before + amount
+    if after < 0:
+        note = f'{note}: gave back {-amount:.2f} but utilization was only {before:.2f}, so it was set to 0.00'
+        after = Decimal('0')
+    client.credit_utilization = after
     client.updated_by = user
     client.save(update_fields=['credit_utilization', 'updated_by', 'updated_at'])
     CreditClientChange.objects.create(
         client=client, changed_by=user, source=CreditClientChange.Source.REQUEST, note=note[:255],
         changes={'credit_utilization': [f'{before:.2f}', f'{client.credit_utilization:.2f}']},
     )
-    return client
+    # For the audit entry of the action that moved it.
+    return {'before': f'{before:.2f}', 'after': f'{client.credit_utilization:.2f}', 'currency': client.currency}
 
 
 # Evidence ------------------------------------------------------------------
@@ -94,6 +112,9 @@ def _move_utilization(client_id, amount, *, user, note):
 def evidence_prefix(user):
     prefix = getattr(settings, 'SERVICE_REQUEST_EVIDENCE_S3_PREFIX', 'service-request-evidence').strip('/')
     return f'{prefix or "service-request-evidence"}/{user.pk}/'
+
+
+EVIDENCE_IN_USE = 'This file is already the evidence for another request.'
 
 
 def _check_evidence(evidence, user):
@@ -105,12 +126,17 @@ def _check_evidence(evidence, user):
         raise ValidationError({'evidence': ['This file was not uploaded by you. Upload the payment evidence again.']})
     used = ServiceRequest.objects.filter(evidence_key=key)
     if used.exclude(status__in=[Status.CANCELLED, Status.REJECTED], submitted_by=user).exists():
-        raise ValidationError({'evidence': ['This file is already the evidence for another request.']})
-    if not used.exists():
+        raise ValidationError({'evidence': [EVIDENCE_IN_USE]})
+    source = used.first()
+    if source is None:
         evidence['size'], evidence['content_type'] = checked_upload(
             key, field='evidence', claimed_size=evidence['size'], claimed_type=evidence['content_type'],
             max_size=EVIDENCE_MAX_BYTES, allowed_types=EVIDENCE_TYPES,
         )
+    else:
+        # The file of the user's own closed request, already checked when that one
+        # was saved: keep what was recorded then, not what the form says now.
+        evidence['size'], evidence['content_type'] = source.evidence_size, source.evidence_type
     return evidence
 
 
@@ -214,6 +240,7 @@ def create_request(service, data, *, user, names, request=None):
                 amount_paid=data.get('amount_paid'),
                 submitted_by=user,
                 created_from=source,
+                client_token=data.get('client_token'),
                 status=Status.SUBMITTED,
             )
             if evidence:
@@ -226,6 +253,15 @@ def create_request(service, data, *, user, names, request=None):
             if data['payment_type'] == ServiceRequest.PaymentType.CREDIT:
                 # Lock the client so its balance cannot change until this request is saved.
                 client = CreditClient.objects.select_for_update().get(pk=data['client'].pk)
+                # The request was checked against the client as it was read then;
+                # refuse if it was deactivated or its currency changed since.
+                if client.status != CreditClient.Status.ACTIVE:
+                    raise Conflict('This client was set to inactive while the request was being submitted.')
+                if client.currency != data['client'].currency:
+                    raise Conflict(
+                        "This client's currency changed while the request was being submitted. "
+                        'Check the request again.'
+                    )
                 requested = data['foreign_amount'] if client.currency != 'NGN' else data['selling_price']
                 fields.update(
                     client=client, requested_amount=requested, requested_currency=client.currency,
@@ -236,9 +272,10 @@ def create_request(service, data, *, user, names, request=None):
 
             service_request = ServiceRequest.objects.create(**fields)
             _save_details(service, service_request, data)
+            moved = None
             if client and service_request.status == Status.SUBMITTED:
-                _move_utilization(
-                    client.pk, service_request.requested_amount, user=user,
+                moved = _move_utilization(
+                    client.pk, service_request.requested_amount, currency=client.currency, user=user,
                     note=f'{service_request.reference} submitted',
                 )
                 service_request.utilization_applied = True
@@ -250,9 +287,18 @@ def create_request(service, data, *, user, names, request=None):
                 action=RequestEvent.Action.SENT_FOR_APPROVAL if pending else RequestEvent.Action.SUBMITTED,
                 note='Over the credit limit: needs approval.' if pending else '',
             )
-            _audit(service_request, AuditAction.SERVICE_REQUEST_SUBMITTED, request, user)
+            _audit(service_request, AuditAction.SERVICE_REQUEST_SUBMITTED, request, user, utilization=moved)
             notify(service_request, 'approval_needed' if pending else 'submitted', actor=user)
     except IntegrityError:
+        # The same form was submitted twice at once: the first one won.
+        earlier = submitted_with_token(user, data.get('client_token'))
+        if earlier:
+            return earlier
+        # Another request took the same evidence file at the same moment.
+        if evidence and ServiceRequest.objects.filter(evidence_key=evidence['object_key']).exclude(
+            status__in=[Status.CANCELLED, Status.REJECTED],
+        ).exists():
+            raise ValidationError({'evidence': [EVIDENCE_IN_USE]})
         # Another request took one of the PNRs while this one was being saved.
         if service == Service.TICKET and PnrClaim.objects.filter(pnr=data['pnr']).exists():
             raise ValidationError({'pnr': ['Another request already uses this PNR.']})
@@ -266,6 +312,18 @@ def create_request(service, data, *, user, names, request=None):
                 raise ValidationError({'components': taken})
         raise
     return service_request
+
+
+def submitted_with_token(user, token):
+    """The request this user already submitted from the same form, if any.
+
+    The form sends one token for all its attempts, so a retry after a lost
+    response finds the request it already made instead of making (and
+    charging) another.
+    """
+    if not token:
+        return None
+    return ServiceRequest.objects.filter(submitted_by=user, client_token=token).first()
 
 
 def check_pnr_free(pnr):
@@ -305,15 +363,17 @@ def approve(service_request, *, user, request=None):
 
         service_request.status = Status.APPROVED
         service_request.approval_stage = ServiceRequest.ApprovalStage.NONE
+        moved = None
         if service_request.client_id and not service_request.utilization_applied:
-            _move_utilization(
-                service_request.client_id, service_request.requested_amount, user=user,
+            moved = _move_utilization(
+                service_request.client_id, service_request.requested_amount,
+                currency=service_request.requested_currency, user=user,
                 note=f'{service_request.reference} approved',
             )
             service_request.utilization_applied = True
         service_request.save(update_fields=['status', 'approval_stage', 'utilization_applied', 'updated_at'])
         RequestEvent.objects.create(request=service_request, actor=user, action=RequestEvent.Action.APPROVED)
-        _audit(service_request, AuditAction.SERVICE_REQUEST_APPROVED, request, user, stage='final')
+        _audit(service_request, AuditAction.SERVICE_REQUEST_APPROVED, request, user, stage='final', utilization=moved)
         notify(service_request, 'approved', actor=user)
         return service_request
 
@@ -377,9 +437,11 @@ def cancel(service_request, *, user, reason, request=None):
             raise PermissionDenied('Only the person who submitted this request can cancel it.')
         if service_request.status not in ServiceRequest.OPEN_STATUSES:
             raise Conflict(f'This request is {service_request.get_status_display().lower()} and cannot be cancelled.')
+        moved = None
         if service_request.utilization_applied:
-            _move_utilization(
-                service_request.client_id, -service_request.requested_amount, user=user,
+            moved = _move_utilization(
+                service_request.client_id, -service_request.requested_amount,
+                currency=service_request.requested_currency, user=user,
                 note=f'{service_request.reference} cancelled',
             )
             service_request.utilization_applied = False
@@ -389,7 +451,7 @@ def cancel(service_request, *, user, reason, request=None):
         service_request.save(update_fields=['status', 'approval_stage', 'closed_reason', 'utilization_applied', 'updated_at'])
         _free_pnr(service_request)
         RequestEvent.objects.create(request=service_request, actor=user, action=RequestEvent.Action.CANCELLED, note=reason)
-        _audit(service_request, AuditAction.SERVICE_REQUEST_CANCELLED, request, user)
+        _audit(service_request, AuditAction.SERVICE_REQUEST_CANCELLED, request, user, utilization=moved)
         notify(service_request, 'cancelled', actor=user)
         return service_request
 
@@ -400,11 +462,32 @@ def _free_pnr(service_request):
     PnrClaim.objects.filter(request=service_request).delete()
 
 
-def _audit(service_request, action, request, user, **extra):
+def _audit(service_request, action, request, user, *, utilization=None, **extra):
+    """An audit entry that tells the whole money story on its own: the request's
+    prices, the client and amount charged (credit), and how the client's
+    utilization moved if this action moved it."""
+    metadata = {
+        'reference': service_request.reference,
+        'title': service_request.title,
+        'service': service_request.service,
+        'payment_type': service_request.payment_type,
+        'client_name': service_request.client_name,
+        'selling_price': f'{service_request.selling_price:.2f}',
+        'cost_price': f'{service_request.cost_price:.2f}',
+        'revenue': f'{service_request.revenue:.2f}',
+        **extra,
+    }
+    if service_request.client_id:
+        metadata.update(
+            client_id=str(service_request.client_id),
+            requested_amount=f'{service_request.requested_amount:.2f}',
+            requested_currency=service_request.requested_currency,
+        )
+    if utilization:
+        metadata['utilization'] = utilization
     log_audit(
         action=action, request=request, actor_user=user, target_type='service_request',
-        target_id=service_request.id,
-        metadata={'reference': service_request.reference, 'title': service_request.title, **extra},
+        target_id=service_request.id, metadata=metadata,
     )
 
 

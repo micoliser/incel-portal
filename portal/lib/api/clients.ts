@@ -77,10 +77,20 @@ export type ImportNotice = {
     | "default_currency"
     | "default_credit_utilization"
     | "available_balance_ignored"
-    | "over_limit";
+    | "over_limit"
+    | "utilization_replaced";
   message: string;
   columns?: string[];
-  rows?: { row: number; name: string; available_balance: string; currency: string }[];
+  /** over_limit rows carry available_balance; utilization_replaced rows carry current, new and open_requests. */
+  rows?: {
+    row: number;
+    name: string;
+    currency: string;
+    available_balance?: string;
+    current?: string;
+    new?: string;
+    open_requests?: number;
+  }[];
 };
 
 export type DuplicateGroup = {
@@ -99,6 +109,8 @@ export type ImportPreview = {
   duplicates: DuplicateGroup[];
   rows: { row: number; values: ImportRowValues; duplicate_group: string | null }[];
   summary: { rows: number; new: number; duplicate_groups: number };
+  /** What the preview showed; confirm sends it back and is refused if the clients changed since. */
+  fingerprint?: string;
 };
 
 /** For a duplicate group: "reject", or the row number to import (or update the existing client with). */
@@ -134,8 +146,10 @@ export async function createClient(values: Partial<ClientFormValues>) {
   return response.data;
 }
 
-export async function updateClient(id: string, values: Partial<ClientFormValues>) {
-  const response = await apiClient.patch<CreditClient>(`/clients/${id}`, values);
+/** `updatedAt` is the client's updated_at when the form was opened: the API refuses
+ *  a change to its figures if the client has changed since. */
+export async function updateClient(id: string, values: Partial<ClientFormValues>, updatedAt: string) {
+  const response = await apiClient.patch<CreditClient>(`/clients/${id}`, { ...values, updated_at: updatedAt });
   return response.data;
 }
 
@@ -171,10 +185,10 @@ export async function previewImport(file: File) {
   return response.data;
 }
 
-export async function confirmImport(file: File, decisions: ImportDecisions) {
+export async function confirmImport(file: File, decisions: ImportDecisions, fingerprint: string) {
   const response = await apiClient.post<ClientImportRecord>(
     "/clients/imports/confirm",
-    fileForm(file, { confirmed: "true", decisions: JSON.stringify(decisions) }),
+    fileForm(file, { confirmed: "true", decisions: JSON.stringify(decisions), fingerprint }),
     multipart,
   );
   return response.data;

@@ -15,6 +15,9 @@ import {
   type ServiceRequestDetail,
 } from "@/lib/api/service-requests";
 
+/** The API refuses a bigger rate (no currency is worth more Naira than this). */
+const MAX_EXCHANGE_RATE = 1_000_000;
+
 export const STEPS = [
   { id: "service", label: "Service", short: "Service" },
   { id: "payment", label: "Payment type", short: "Type" },
@@ -390,7 +393,46 @@ export type ComponentFigures = {
   amount: number | null;
   converted: number | null;
   coverageShort: boolean;
+  coverageHigh: boolean;
 };
+
+/** Amount × rate above this many times the selling price is probably a typo
+ *  (USD 150,000 for 1,500). A warning only: a big amount can be right. */
+export const FAR_ABOVE_SELLING = 1.5;
+
+const farAbove = (converted: number | null, selling: number | null) =>
+  converted !== null && selling !== null && selling > 0 && converted > selling * FAR_ABOVE_SELLING;
+
+// Money maths ----------------------------------------------------------------
+//
+// The API works in exact decimals. Plain JavaScript numbers do not
+// (100.1 + 34000.2 - 50 - 34050.3 is -7e-12, not 0), so sums and differences
+// are done in whole kobo, and amount × rate is rounded to kobo the way the API
+// rounds it (half to even). Amounts have at most 2 decimals and rates 6, as
+// the API accepts.
+
+const kobo = (naira: number) => Math.round(naira * 100);
+const fromKobo = (value: number | bigint) => Number(value) / 100;
+
+/** The exact sum of Naira amounts. */
+export function moneySum(amounts: number[]): number {
+  return fromKobo(amounts.reduce((total, amount) => total + kobo(amount), 0));
+}
+
+/** a − b, exactly. */
+export function moneyMinus(a: number, b: number): number {
+  return fromKobo(kobo(a) - kobo(b));
+}
+
+/** amount × rate in Naira, rounded to kobo half to even, as the API does. */
+export function moneyTimesRate(amount: number, rate: number): number {
+  const product = BigInt(kobo(amount)) * BigInt(Math.round(rate * 1_000_000));
+  const scale = BigInt(1_000_000);
+  let whole = product / scale;
+  const twice = (product % scale) * BigInt(2);
+  if (twice > scale || (twice === scale && whole % BigInt(2) === BigInt(1))) whole += BigInt(1);
+  return fromKobo(whole);
+}
 
 /** A component's own numbers, worked out like a standalone request's. */
 export function componentFigures(component: ComponentValues, rate: number | null): ComponentFigures {
@@ -399,18 +441,19 @@ export function componentFigures(component: ComponentValues, rate: number | null
   const net = parseAmount(component.net_commission);
   const given = parseAmount(component.commission_given);
   const complete = discount && fare !== null && net !== null && given !== null;
-  const costFromDiscount = complete ? fare - given : null;
+  const costFromDiscount = complete ? moneyMinus(fare, given) : null;
   const selling = parseAmount(component.selling_price);
   const amount = parseAmount(component.foreign_amount);
-  const converted = amount !== null && rate !== null ? amount * rate : null;
+  const converted = amount !== null && rate !== null ? moneyTimesRate(amount, rate) : null;
   return {
     selling,
     cost: discount ? costFromDiscount : parseAmount(component.cost_price),
     costFromDiscount,
-    balanceCommission: complete ? net - given : null,
+    balanceCommission: complete ? moneyMinus(net, given) : null,
     amount,
     converted,
     coverageShort: converted !== null && selling !== null && converted < selling,
+    coverageHigh: farAbove(converted, selling),
   };
 }
 
@@ -428,6 +471,8 @@ export type Figures = {
   rate: number | null;
   converted: number | null;
   coverageShort: boolean;
+  /** Amount × rate is far above the selling price (the package's totals for a package). */
+  coverageHigh: boolean;
   requested: number | null;
   available: number | null;
   balanceAfter: number | null;
@@ -446,24 +491,24 @@ export function figures(values: TicketValues): Figures {
   const given = parseAmount(values.commission_given);
   const complete = discountUsed && fare !== null && net !== null && given !== null;
   // The formula Tourism uses (service_requests/validation.py: ticket_costs).
-  const costFromDiscount = complete ? fare - given : null;
-  const balanceCommission = complete ? net - given : null;
+  const costFromDiscount = complete ? moneyMinus(fare, given) : null;
+  const balanceCommission = complete ? moneyMinus(net, given) : null;
   const isPackage = values.service === "travel_package";
   const usesForeignSetting = foreignClient || values.foreign;
   const packageRate = isPackage && usesForeignSetting ? parseAmount(values.exchange_rate) : null;
   const parts = isPackage ? values.components.map((component) => componentFigures(component, packageRate)) : [];
-  const sum = (list: Array<number | null>) => (list.length && list.every((n) => n !== null) ? (list as number[]).reduce((a, b) => a + b, 0) : null);
+  const sum = (list: Array<number | null>) => (list.length && list.every((n) => n !== null) ? moneySum(list as number[]) : null);
   const selling = isPackage ? sum(parts.map((p) => p.selling)) : parseAmount(values.selling_price);
   const cost = isPackage ? sum(parts.map((p) => p.cost)) : discountUsed ? costFromDiscount : parseAmount(values.cost_price);
-  const revenue = selling !== null && cost !== null ? selling - cost : null;
+  const revenue = selling !== null && cost !== null ? moneyMinus(selling, cost) : null;
   const usesForeign = foreignClient || values.foreign;
   // A package's amount in the other currency is the sum of its components' amounts.
   const foreignAmount = !usesForeign ? null : isPackage ? sum(parts.map((p) => p.amount)) : parseAmount(values.foreign_amount);
   const rate = usesForeign ? parseAmount(values.exchange_rate) : null;
-  const converted = foreignAmount !== null && rate !== null ? foreignAmount * rate : null;
+  const converted = foreignAmount !== null && rate !== null ? moneyTimesRate(foreignAmount, rate) : null;
   const requested = credit ? (foreignClient ? foreignAmount : selling) : null;
   const available = credit ? Number(client.available_balance) : null;
-  const balanceAfter = requested !== null && available !== null ? available - requested : null;
+  const balanceAfter = requested !== null && available !== null ? moneyMinus(available, requested) : null;
   return {
     credit,
     foreignClient,
@@ -479,6 +524,7 @@ export function figures(values: TicketValues): Figures {
     converted,
     // A package's amounts are checked on each component, not on the total.
     coverageShort: !isPackage && converted !== null && selling !== null && converted < selling,
+    coverageHigh: farAbove(converted, selling),
     requested,
     available,
     balanceAfter,
@@ -536,6 +582,7 @@ export function checkStep(step: StepId, values: TicketValues): Errors {
       if (!f.foreignCurrency) errors.foreign_currency = "Choose the other currency.";
       const rate = amount("exchange_rate", "Exchange rate");
       if (rate !== null && rate <= 0) errors.exchange_rate = "Exchange rate must be more than 0.";
+      else if (rate !== null && rate > MAX_EXCHANGE_RATE) errors.exchange_rate = "Exchange rate must be at most 1,000,000.";
     }
   }
 
@@ -579,6 +626,7 @@ export function checkStep(step: StepId, values: TicketValues): Errors {
       const rate = amount("exchange_rate", "Exchange rate");
       if (foreign !== null && foreign <= 0) errors.foreign_amount = "Amount must be more than 0.";
       if (rate !== null && rate <= 0) errors.exchange_rate = "Exchange rate must be more than 0.";
+      else if (rate !== null && rate > MAX_EXCHANGE_RATE) errors.exchange_rate = "Exchange rate must be at most 1,000,000.";
       if (!errors.foreign_amount && !errors.exchange_rate && f.coverageShort) {
         errors.foreign_amount = "Amount × rate is less than the selling price.";
       }
@@ -687,7 +735,7 @@ function checkComponentPricing(
   if (usesForeign) {
     const amount = value("foreign_amount", `Amount in ${currency || "the other currency"}`);
     if (amount !== null && amount <= 0) put("foreign_amount", "Amount must be more than 0.");
-    else if (amount !== null && rate !== null && selling !== null && amount * rate < selling) {
+    else if (amount !== null && rate !== null && selling !== null && moneyTimesRate(amount, rate) < selling) {
       put("foreign_amount", "Amount × the package's rate is less than its selling price.");
     }
   }

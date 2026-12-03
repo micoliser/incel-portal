@@ -25,6 +25,7 @@ import {
 } from "@/lib/api/service-requests";
 import { hasNextPage } from "@/lib/api/types";
 import { extractApiErrorMessage } from "@/lib/api-errors";
+import { useMe } from "@/lib/use-me";
 
 const COLUMNS = 6;
 
@@ -40,6 +41,11 @@ type Props = {
 
 export function RequestList({ awaitingMe = false, empty }: Props) {
   const router = useRouter();
+  const me = useMe();
+  // Only the services this person is involved in (everything until /me loads).
+  const services = (Object.keys(SERVICES) as ServiceKind[]).filter(
+    (key) => !me?.request_services || me.request_services.includes(key),
+  );
   const [requests, setRequests] = useState<ServiceRequestSummary[]>([]);
   const [count, setCount] = useState(0);
   const [page, setPage] = useState(1);
@@ -150,7 +156,7 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All services</SelectItem>
-                {(Object.keys(SERVICES) as ServiceKind[]).map((key) => (
+                {services.map((key) => (
                   <SelectItem key={key} value={key}>
                     {SERVICES[key].label}
                   </SelectItem>

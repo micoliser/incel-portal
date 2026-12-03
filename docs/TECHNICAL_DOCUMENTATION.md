@@ -289,7 +289,7 @@ minute.
 | Manager | leads a department (`line_manager`), unit (`supervisor`) or team (`team_lead`); `tasks/hierarchy.py` |
 | Asset management | member of a department with `manages_inventory=True` (`inventory.permissions.can_manage_inventory`) |
 | Credit clients | `clients.permissions`: **manage** = superuser, a member of a unit with `credit_client_access=manage` (Tourism Accounts), or the supervisor of a unit with `supervisor_manages` (Tourism / Operations); **view** = anyone who manages, global access, members of a unit with any `credit_client_access` (Operations, Tourism Internal Control), or the line manager of a department with `manager_views_credit_clients` (Tourism). Set in Django admin on the unit or department; migration `organization/0006` set them by the production codes |
-| Service requests | `service_requests.access`: `Audience` rows per service (Django admin) name who **submits**, **views**, is **notified**, gives the **first approval** and the **final approval**: members of a unit, a unit's supervisor, a department's line manager, or a role. Everyone in any of them, and global access, sees every request. Migration `service_requests/0002` set the agreed ticket audiences by the production codes |
+| Service requests | `service_requests.access`: `Audience` rows per service (Django admin) name who **submits**, **views**, is **notified**, gives the **first approval** and the **final approval**: members of a unit, a unit's supervisor, a department's line manager, or a role. A person sees the requests of the services whose audiences name them (`viewable_services`; any other request is 404 everywhere: list, detail, history, evidence, actions, suggestions), plus every request they submitted. Global access sees every service. `/me` returns `request_services` and `submit_services`. Migration `service_requests/0002` set the agreed ticket audiences by the production codes and prints any it could not find; `manage.py check_service_requests_setup` (run after every deploy and audience edit) fails if a service has nobody active to submit, first-approve or final-approve |
 | Managing another user | `can_manage_user`: administrators may manage ordinary staff; superusers and executives can only be managed by a superuser |
 
 A deactivated role confers nothing.
@@ -758,7 +758,8 @@ allowlist).
   may be negative (utilization above the limit), which later makes requests
   need approval. Repayments are not recorded yet.
 - Import (`clients/importer.py`): .xlsx (first sheet) or UTF-8 .csv, at most
-  5 MB, 5000 rows. Headers match ignoring case, extra spaces, underscores and
+  5 MB, 5000 rows. An .xlsx is refused before it is read if it unpacks to
+  more than 50 MB or 500 entries; only the first 101 columns are read. Headers match ignoring case, extra spaces, underscores and
   hyphens. In order: (1) a missing required column (Name, TIN, Contact
   Person, Phone, Email, Credit Limit, Credit Days) or a repeated column rejects the file; (2) any field error
   rejects it, listed by row and column; (3) only then the review: unrecognised
@@ -769,6 +770,20 @@ allowlist).
   uploader picks one row to import (or update the existing client with), or
   rejects the group. A row matching two different existing clients is an
   error. Confirming re-checks the same file and saves everything or nothing.
+  The review also lists existing clients whose credit utilization the file
+  replaces (current and new figure, open requests). The preview returns a
+  `fingerprint` of its duplicate groups and matched clients (with their
+  `updated_at`); confirm must send it back and is refused (409) if a matched
+  client changed or a client was added since. Matched clients are locked
+  while the import saves.
+- Editing (`PATCH /clients/<id>`) locks the client and saves only the fields
+  sent. The form sends the `updated_at` it loaded: a change to the credit
+  utilization, limit or currency from a form older than the client's last
+  change is refused (409); `updated_at` is required when the utilization is
+  set.
+- The currency cannot change (form or import) while the client has open
+  requests, and a change must restate the credit utilization unless it is 0
+  (`CreditClient.currency_change_problem`).
 - Every create, edit and import is in the client's history and the audit log
   (`CREDIT_CLIENT_CREATED`, `CREDIT_CLIENT_UPDATED`, `CREDIT_CLIENTS_IMPORTED`).
 
@@ -794,6 +809,12 @@ allowlist).
   dates, primary vendor) until those fields are changed by hand.
 - PNRs are held in `PnrClaim` (one row per PNR, for a ticket or a package
   flight), so no two live requests share one; cancelling or rejecting frees it.
+- After `migrate` on a deploy, run `python manage.py check_service_requests_setup`
+  (`--people` lists names). It exits with an error if any service has nobody
+  active who can submit, give the first approval or give the final approval,
+  or no unit can manage credit clients, and warns about audiences naming an
+  inactive unit, department or role, or a unit or department with nobody in
+  charge. Fix gaps in Django admin; no redeploy is needed.
 - Each service has its own `Audience` rows; migration `service_requests/0004`
   copied the ticket audiences to the three new services.
 - A request starts with **cash or credit**. Cash: client name typed, amount
@@ -813,6 +834,10 @@ allowlist).
   uploads the file to `SERVICE_REQUEST_EVIDENCE_S3_PREFIX/<user id>/`
   (`development/service-request-evidence` locally), then saves the request.
   A form with mistakes or one that is abandoned leaves nothing in storage.
+  One evidence file belongs to at most one live request (a database
+  constraint; cancelled and rejected requests give it up). A copy of the
+  user's own closed request reuses its file with the size and type recorded
+  then.
 - PNR: 5 to 8 letters and digits, unique among requests that are not cancelled
   or rejected (`TicketDetails.active_pnr`). Route: `LOS-ABV` style codes.
 - Credit: the client row is locked; within the balance the request is
@@ -820,7 +845,22 @@ allowlist).
   approval**: first stage (any first-stage approver), then the final stage
   (ED); the utilization rises on the final approval. Nobody approves their own
   request. A rejection (with reason) closes it and frees the PNR; the balance
-  does not change.
+  does not change. Credit only moves in the currency the request was made in
+  (`requested_currency`); if the client's currency differs, approving or
+  cancelling is refused (409). Submitting re-checks under the lock that the
+  client is still active and in the same currency. A give-back larger than the
+  utilization stops at 0 and the client's history notes the shortfall.
+- Audit entries for submit, approve, reject, complete and cancel record the
+  service, payment type, client, prices, the requested amount and currency
+  (credit) and, when the action moved it, the client's utilization before and
+  after.
+- The wizard warns (does not block) when amount × rate is over 1.5 × the
+  selling price: a likely typo in the amount, which for a credit client billed
+  in that currency is what is charged.
+- The form sends a `client_token` (one UUID per form, the same on every
+  attempt). If this user already has a request with that token, the endpoint
+  returns it (200) instead of checking or creating another, so a retry after
+  a lost response never charges twice. Unique per (submitter, token).
 - Only the submitter marks it **Completed** (the ticket is issued) or
   **Cancelled** (reason required, any open status; a credit request's amount
   goes back). No editing after submitting: a cancelled or rejected request can

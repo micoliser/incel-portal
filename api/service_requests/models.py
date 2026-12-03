@@ -160,10 +160,26 @@ class ServiceRequest(TimeStampedModel):
     created_from = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     completed_at = models.DateTimeField(null=True, blank=True)
     closed_reason = models.TextField(blank=True)  # why it was cancelled or rejected
+    # Made by the form once and sent with every attempt, so a retry after a lost
+    # response returns the request already made instead of making another.
+    client_token = models.UUIDField(null=True, blank=True, editable=False)
 
     class Meta:
         ordering = ['-created_at']
         indexes = [models.Index(fields=['status', '-created_at']), models.Index(fields=['service', '-created_at'])]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['submitted_by', 'client_token'], condition=models.Q(client_token__isnull=False),
+                name='service_request_unique_client_token',
+            ),
+            # One payment evidence file belongs to one live request; a cancelled or
+            # rejected one gives it up (a copy of that request reuses it).
+            models.UniqueConstraint(
+                fields=['evidence_key'],
+                condition=~models.Q(evidence_key='') & ~models.Q(status__in=['cancelled', 'rejected']),
+                name='service_request_unique_live_evidence',
+            ),
+        ]
 
     def __str__(self):
         return f'{self.reference} {self.title}'

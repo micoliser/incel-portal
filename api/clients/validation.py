@@ -113,12 +113,12 @@ def _money(value, field_label):
         raise FieldError(f'{field_label} must be an amount, e.g. 1500000.00 (no currency symbols).')
     if not amount.is_finite():
         raise FieldError(f'{field_label} must be an amount, e.g. 1500000.00.')
-    if amount.as_tuple().exponent < -2 and amount != amount.quantize(Decimal('0.01')):
-        raise FieldError(f'{field_label} can have at most 2 decimal places.')
-    amount = amount.quantize(Decimal('0.01'))
+    # Size first: rounding a huge value (1e30) to 2 places would raise instead.
     if abs(amount) > MAX_MONEY:
         raise FieldError(f'{field_label} is too large.')
-    return amount
+    if amount.as_tuple().exponent < -2 and amount != amount.quantize(Decimal('0.01')):
+        raise FieldError(f'{field_label} can have at most 2 decimal places.')
+    return amount.quantize(Decimal('0.01'))
 
 
 def clean_credit_limit(value):

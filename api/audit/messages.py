@@ -272,7 +272,14 @@ def build_message(action, metadata, target_type='', target_id=''):
             'SERVICE_REQUEST_COMPLETED': 'was marked completed',
             'SERVICE_REQUEST_CANCELLED': 'was cancelled',
         }.get(action, 'changed')
-        return f'{reference} {verb}: {_clean_text(payload.get("title"), fallback="")}'.rstrip(': ') + '.'
+        message = f'{reference} {verb}: {_clean_text(payload.get("title"), fallback="")}'.rstrip(': ') + '.'
+        moved = payload.get('utilization')
+        if isinstance(moved, dict) and moved.get('before') is not None:
+            message += (
+                f' Client credit utilization {_clean_text(moved.get("currency"), fallback="")} '
+                f'{_clean_text(moved.get("before"), "")} → {_clean_text(moved.get("after"), "")}.'
+            )
+        return message
 
     if action == 'CREDIT_CLIENT_CREATED':
         return f'Credit client added: {_clean_text(payload.get("name"), fallback="a client")}.'

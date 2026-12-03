@@ -13,11 +13,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { fetchClient } from "@/lib/api/clients";
 import { SERVICES, fetchRequest, type ServiceKind } from "@/lib/api/service-requests";
 import { extractApiErrorMessage } from "@/lib/api-errors";
+import { useMe } from "@/lib/use-me";
 
 const isService = (value: string | null): value is ServiceKind => value !== null && value in SERVICES;
 
 function NewRequest() {
   const router = useRouter();
+  const me = useMe();
   const params = useSearchParams();
   const fromId = params.get("from");
   const serviceParam = params.get("service");
@@ -74,6 +76,7 @@ function NewRequest() {
           initial={initial}
           createdFrom={fromId}
           serviceChosen={Boolean(chosen)}
+          allowedServices={me?.submit_services}
           onSubmitted={(created) => {
             toast.success(
               created.status === "pending_approval" ? `${created.reference} sent for approval.` : `${created.reference} submitted.`,

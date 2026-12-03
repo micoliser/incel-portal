@@ -3,6 +3,7 @@ import json
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.http import HttpResponse
+from django.utils.dateparse import parse_datetime
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import MultiPartParser
@@ -34,6 +35,32 @@ from .serializers import (
 )
 
 DUPLICATE_MESSAGE = 'A client with this name or TIN already exists.'
+STALE_MESSAGE = (
+    'This client changed while you were editing it (for example a request was charged to it). '
+    'Close the form, open it again and re-enter your change.'
+)
+# Fields whose meaning depends on the client's current figures, so a change made
+# from an out-of-date form must be refused rather than written over them.
+FIGURE_FIELDS = ('credit_utilization', 'credit_limit', 'currency')
+
+
+def _check_unchanged(client, data, sent_updated_at):
+    """Refuse a change to the client's figures made from a form opened before its last change.
+
+    The form sends the `updated_at` it loaded. It is required when the
+    utilization is set, since that is an absolute figure.
+    """
+    if not any(field in data for field in FIGURE_FIELDS):
+        return
+    if not sent_updated_at:
+        if 'credit_utilization' in data:
+            raise ValidationError({'updated_at': ['Send the updated_at of the client you edited.']})
+        return
+    loaded = parse_datetime(str(sent_updated_at))
+    if loaded is None:
+        raise ValidationError({'updated_at': ['Not a valid date and time.']})
+    if loaded != client.updated_at:
+        raise Conflict(STALE_MESSAGE)
 
 
 class CreditClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, PartialUpdateModelMixin, GenericViewSet):
@@ -84,13 +111,26 @@ class CreditClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, 
         return Response(CreditClientSerializer(client).data, status=201)
 
     def partial_update(self, request, *args, **kwargs):
-        client = self.get_object()
-        serializer = self.get_serializer(client, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        before = importer.client_values(client)
+        unlocked = self.get_object()  # permission and 404 checks
         try:
             with transaction.atomic():
-                client = serializer.save(updated_by=request.user)
+                # Lock the client and work from its current values, so a request
+                # charged while the form was open is never written over.
+                client = CreditClient.objects.select_for_update().get(pk=unlocked.pk)
+                serializer = self.get_serializer(client, data=request.data, partial=True)
+                serializer.is_valid(raise_exception=True)
+                data = serializer.validated_data
+                _check_unchanged(client, data, request.data.get('updated_at'))
+                if 'currency' in data and data['currency'] != client.currency:
+                    problem = client.currency_change_problem(sets_utilization='credit_utilization' in data)
+                    if problem:
+                        raise ValidationError({'currency': [problem]})
+                before = importer.client_values(client)
+                for field, value in data.items():
+                    setattr(client, field, value)
+                client.updated_by = request.user
+                # Only the fields that were sent: nothing else is written back.
+                client.save(update_fields=[*data, 'updated_by', 'updated_at'])
                 changes = importer.changes_between(before, importer.client_values(client))
                 if changes:
                     CreditClientChange.objects.create(
@@ -157,7 +197,10 @@ class CreditClientImportConfirmView(APIView):
         if str(request.data.get('confirmed', '')).lower() != 'true':
             raise ValidationError({'confirmed': 'Confirm the notices before importing.'})
         try:
-            record = importer.apply(_upload(request), decisions=_decisions(request), user=request.user)
+            record = importer.apply(
+                _upload(request), decisions=_decisions(request), user=request.user,
+                expected_fingerprint=str(request.data.get('fingerprint') or ''),
+            )
         except importer.ImportFileError as error:
             raise ValidationError({'file': str(error)})
         except importer.ImportNotReady as error:

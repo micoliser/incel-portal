@@ -70,6 +70,27 @@ class CreditClient(TimeStampedModel):
     def available_balance(self):
         return self.credit_limit - self.credit_utilization
 
+    def currency_change_problem(self, *, sets_utilization=False):
+        """Why this client's currency cannot be changed now, or ''.
+
+        Requests store their amount in the client's currency, so the currency is
+        fixed while any request is still open. The utilization is a figure in the
+        current currency too, so a change must also set it (unless it is 0).
+        """
+        from service_requests.models import ServiceRequest
+
+        if self.service_requests.filter(status__in=ServiceRequest.OPEN_STATUSES).exists():
+            return (
+                'The currency cannot be changed while this client has open requests. '
+                'Complete or cancel them first.'
+            )
+        if self.credit_utilization and not sets_utilization:
+            return (
+                'This client has a credit utilization in its current currency. '
+                'Enter the credit utilization in the new currency in the same change.'
+            )
+        return ''
+
 
 class CreditClientChange(CreatedAtModel):
     """One change to a client: who made it, how (by hand or by an import), and old and new values."""

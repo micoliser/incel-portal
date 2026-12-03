@@ -16,7 +16,7 @@ Pricing:
 
 import re
 from collections.abc import Mapping
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 
@@ -51,6 +51,18 @@ def money(**kwargs):
     kwargs.setdefault('decimal_places', 2)
     kwargs.setdefault('min_value', Decimal('0'))
     return serializers.DecimalField(**kwargs)
+
+
+# The largest amount a money column holds (18 digits, 2 after the point).
+MAX_MONEY = Decimal('9999999999999999.99')
+# No currency is worth more than this many Naira; a bigger rate is a typo.
+MAX_EXCHANGE_RATE = Decimal('1000000')
+
+
+def converted(amount, rate):
+    """amount × rate in Naira, rounded to kobo, with room for any accepted inputs."""
+    with localcontext(prec=60):
+        return (amount * rate).quantize(Decimal('0.01'))
 
 
 def naira(amount):
@@ -255,7 +267,8 @@ class RequestSerializer(serializers.Serializer):
     foreign_currency = serializers.CharField(max_length=3, required=False, allow_blank=True)
     foreign_amount = money(required=False, allow_null=True)
     exchange_rate = serializers.DecimalField(
-        max_digits=18, decimal_places=6, min_value=Decimal('0'), required=False, allow_null=True,
+        max_digits=18, decimal_places=6, min_value=Decimal('0'), max_value=MAX_EXCHANGE_RATE,
+        required=False, allow_null=True,
     )
 
     amount_paid = money(required=False, allow_null=True)
@@ -265,6 +278,8 @@ class RequestSerializer(serializers.Serializer):
     # Check everything but save nothing. The portal does this before uploading
     # the payment evidence, so a form with mistakes never puts a file in storage.
     check_only = serializers.BooleanField(required=False, default=False)
+    # One per form, the same on every attempt (see services.submitted_with_token).
+    client_token = serializers.UUIDField(required=False, allow_null=True)
 
     def to_internal_value(self, data):
         if not isinstance(data, Mapping):
@@ -357,10 +372,10 @@ class RequestSerializer(serializers.Serializer):
         if rate is not None and rate <= 0 and 'exchange_rate' not in errors:
             errors['exchange_rate'] = 'Exchange rate must be more than 0.'
         if typed and amount and rate and amount > 0 and rate > 0 and data.get('selling_price') and 'selling_price' not in errors:
-            converted = (amount * rate).quantize(Decimal('0.01'))
-            if converted < data['selling_price']:
+            converted_amount = converted(amount, rate)
+            if converted_amount < data['selling_price']:
                 errors['foreign_amount'] = (
-                    f'{currency} {amount:,.2f} × {rate:,} = {naira(converted)}, which is less than the '
+                    f'{currency} {amount:,.2f} × {rate:,} = {naira(converted_amount)}, which is less than the '
                     f'selling price of {naira(data["selling_price"])}.'
                 )
         uses_foreign = amount is not None or (client is not None and client.currency != Currency.NGN) or (
@@ -451,10 +466,10 @@ class ComponentPricing(serializers.Serializer):
         elif amount <= 0:
             errors['foreign_amount'] = 'Amount must be more than 0.'
         elif selling and rate and 'selling_price' not in errors:
-            converted = (amount * rate).quantize(Decimal('0.01'))
-            if converted < selling:
+            converted_amount = converted(amount, rate)
+            if converted_amount < selling:
                 errors['foreign_amount'] = (
-                    f'{currency} {amount:,.2f} × {rate:,} = {naira(converted)}, which is less than its '
+                    f'{currency} {amount:,.2f} × {rate:,} = {naira(converted_amount)}, which is less than its '
                     f'selling price of {naira(selling)}.'
                 )
 
@@ -532,7 +547,8 @@ class TravelPackageSerializer(RequestSerializer):
             return
         cleaned, problems, pnrs = [], {}, {}
         for index, item in enumerate(raw):
-            cls = COMPONENTS.get(item.get('kind'))
+            kind = item.get('kind')
+            cls = COMPONENTS.get(kind) if isinstance(kind, str) else None
             if cls is None:
                 problems[str(index)] = {'kind': ['Choose flight, hotel, visa or other service.']}
                 continue
@@ -540,7 +556,7 @@ class TravelPackageSerializer(RequestSerializer):
             values, item_errors = collect(serializer, item)
             own = {}
             serializer.check(values, own, item_errors, currency=currency, uses_foreign=uses_foreign, rate=valid_rate)
-            if item.get('kind') == 'ticket' and values.get('pnr'):
+            if kind == 'ticket' and values.get('pnr'):
                 pnr = values['pnr']
                 if pnr in pnrs:
                     own['pnr'] = f'Flight {pnrs[pnr] + 1} in this package already uses this PNR.'
@@ -551,7 +567,7 @@ class TravelPackageSerializer(RequestSerializer):
                 item_errors.setdefault(field, [message])
             if item_errors:
                 problems[str(index)] = item_errors
-            cleaned.append((item.get('kind'), values))
+            cleaned.append((kind, values))
         if problems:
             errors['components'] = problems
             return
@@ -565,6 +581,12 @@ class TravelPackageSerializer(RequestSerializer):
         else:
             data['foreign_amount'] = None
             data['foreign_currency'] = ''
+        # Each price fits, but the package's totals must fit too.
+        totals = (data['selling_price'], data['cost_price'], data['foreign_amount'] or Decimal('0'))
+        if any(total > MAX_MONEY for total in totals):
+            errors['components'] = (
+                f'The package total is too large: it can be at most {naira(MAX_MONEY)}. Check the prices.'
+            )
 
 
 SERIALIZERS['travel_package'] = TravelPackageSerializer

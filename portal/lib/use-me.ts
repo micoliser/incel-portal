@@ -12,6 +12,10 @@ export type Me = {
   can_view_requests?: boolean;
   can_submit_requests?: boolean;
   can_approve_requests?: boolean;
+  /** The services whose requests the user sees (their own are always shown too). */
+  request_services?: string[];
+  /** The services the user may submit. */
+  submit_services?: string[];
 };
 
 /** GET /me once per page; null until it has loaded (or if it fails). */

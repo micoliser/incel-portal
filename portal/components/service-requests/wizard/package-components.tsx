@@ -293,7 +293,13 @@ export function PackageComponents({ values, errors, usesForeign, currency, rate,
                       required: true,
                       hint:
                         f.converted !== null
-                          ? `× ${rate?.toLocaleString("en-NG")} = ${naira(f.converted)}${f.coverageShort ? ": less than its selling price" : ""}`
+                          ? `× ${rate?.toLocaleString("en-NG")} = ${naira(f.converted)}${
+                              f.coverageShort
+                                ? ": less than its selling price"
+                                : f.coverageHigh
+                                  ? ": far more than its selling price. Check the amount."
+                                  : ""
+                            }`
                           : "At the package's rate.",
                     })
                   : null}

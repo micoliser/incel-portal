@@ -32,6 +32,7 @@ import {
   amountOrNull,
   parseAmount,
   SERVICES,
+  checkRequest,
   submitRequest,
   uploadEvidence,
   type Evidence,
@@ -61,6 +62,8 @@ type Props = {
   createdFrom: string | null;
   /** Whether the service was already chosen (a link with ?service=, or a copy): it is then shown as selected. */
   serviceChosen?: boolean;
+  /** The services this person may submit; the service step offers only these (all when unknown). */
+  allowedServices?: string[];
   onSubmitted: (request: ServiceRequestDetail) => void;
 };
 
@@ -87,7 +90,32 @@ function serverErrors(error: unknown): Errors {
   return flat;
 }
 
-export function TicketWizard({ initial, createdFrom, serviceChosen = false, onSubmitted }: Props) {
+const FAR_ABOVE_NOTE = " (far more than the selling price: check it)";
+
+/** Amount × rate is far above the selling price: probably a typo, but it may be right. */
+function FarAboveWarning({ currency, credit }: { currency: string; credit: boolean }) {
+  return (
+    <p role="status" className="flex gap-1.5 text-xs text-amber-800 dark:text-amber-200">
+      <AlertTriangle className="mt-px size-3.5 shrink-0" aria-hidden="true" />
+      <span>
+        This is far more than the selling price. Check the amount in {currency || "the other currency"}
+        {credit ? ": it is what the client's credit is charged." : "."}
+      </span>
+    </p>
+  );
+}
+
+function newToken() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  // Older browsers and plain-http hosts: a v4-shaped id from getRandomValues.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function TicketWizard({ initial, createdFrom, serviceChosen = false, allowedServices, onSubmitted }: Props) {
   const [values, setValues] = useState<TicketValues>(initial);
   const [chosen, setChosen] = useState(serviceChosen || Boolean(createdFrom));
   const [step, setStep] = useState<StepId>(createdFrom ? "review" : "service");
@@ -98,6 +126,9 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, onSu
   const [serverError, setServerError] = useState("");
   const [pickingClient, setPickingClient] = useState(!initial.client);
   const submitted = useRef(false);
+  // One per form, sent with every attempt, so a retry after a lost response
+  // gets back the request already made instead of making (and charging) another.
+  const clientToken = useRef<string>(newToken());
   const heading = useRef<HTMLHeadingElement | null>(null);
   const top = useRef<HTMLDivElement | null>(null);
   const f = figures(values);
@@ -240,6 +271,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, onSu
         amount_paid: values.payment_type === "cash" ? money(values.amount_paid) : null,
         evidence: values.payment_type === "cash" ? evidence : null,
         created_from: createdFrom,
+        client_token: clientToken.current,
       };
     }
     const details: Partial<RequestPayload> =
@@ -288,6 +320,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, onSu
       amount_paid: values.payment_type === "cash" ? amountOrNull(values.amount_paid) : null,
       evidence: values.payment_type === "cash" ? evidence : null,
       created_from: createdFrom,
+      client_token: clientToken.current,
     };
   }
 
@@ -311,7 +344,13 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, onSu
       const described: Evidence | null = file
         ? { object_key: "", file_name: file.name, content_type: file.type, size: file.size }
         : values.evidence;
-      await submitRequest(values.service, { ...payload(cash ? described : null), check_only: true });
+      const checked = await checkRequest(values.service, payload(cash ? described : null));
+      if ("id" in checked) {
+        // Already submitted by an earlier attempt whose response never arrived.
+        submitted.current = true;
+        onSubmitted(checked);
+        return;
+      }
       // 2. Only now upload the chosen file, and keep the result so a retry does not upload it again.
       let evidence = values.evidence;
       if (file) {
@@ -447,7 +486,9 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, onSu
             ["Cost price", naira(f.cost)],
             ["Revenue", naira(f.revenue)],
             ...(f.foreignClient || values.foreign
-              ? ([[`In ${f.foreignCurrency}`, `${f.foreignAmount ?? "—"} at ₦${f.rate ?? "—"}`]] as Array<[string, string]>)
+              ? ([[`In ${f.foreignCurrency}`, `${f.foreignAmount ?? "—"} at ₦${f.rate ?? "—"}${f.coverageHigh ? FAR_ABOVE_NOTE : ""}`]] as Array<
+                  [string, string]
+                >)
               : []),
           ],
         },
@@ -512,7 +553,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, onSu
           ["Total cost price", naira(f.cost)],
           ["Total revenue", naira(f.revenue)],
           ...((f.foreignClient || values.foreign
-            ? [[`In ${f.foreignCurrency}`, `${f.foreignAmount ?? "—"} at ₦${f.rate ?? "—"}`]]
+            ? [[`In ${f.foreignCurrency}`, `${f.foreignAmount ?? "—"} at ₦${f.rate ?? "—"}${f.coverageHigh ? FAR_ABOVE_NOTE : ""}`]]
             : []) as Array<[string, string]>),
         ],
       },
@@ -577,7 +618,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, onSu
             {/* 1. Service */}
             {step === "service" ? (
               <div role="radiogroup" aria-label="Service" className="grid gap-3 sm:grid-cols-2">
-                {SERVICE_CHOICES.map((option) => {
+                {SERVICE_CHOICES.filter((option) => !allowedServices || allowedServices.includes(option.service)).map((option) => {
                   const Icon = SERVICE_ICONS[option.service];
                   const selected = chosen && values.service === option.service;
                   return (
@@ -1148,6 +1189,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, onSu
                               : ""}
                         </p>
                       ) : null}
+                      {f.coverageHigh ? <FarAboveWarning currency={f.foreignCurrency} credit={f.foreignClient} /> : null}
                     </div>
                   ) : (
                     <p className="text-sm text-muted-foreground">Only when the client pays in USD, AED, GBP or EUR.</p>

@@ -17,8 +17,11 @@ the uploader's decisions, or nothing.
 """
 
 import csv
+import hashlib
 import io
+import json
 import re
+import zipfile
 from decimal import Decimal
 
 from django.db import IntegrityError, transaction
@@ -31,6 +34,10 @@ from .validation import CLEANERS, FieldError
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 5000
 MAX_COLUMNS = 100
+# An .xlsx is a zip: 5 MB of it can unpack to far more. Refuse a workbook whose
+# contents are bigger than this once unpacked (a real 5000-row file is a few MB).
+MAX_XLSX_UNPACKED_BYTES = 50 * 1024 * 1024
+MAX_XLSX_ENTRIES = 500
 
 # (field, header in the template, required)
 COLUMNS = [
@@ -76,9 +83,24 @@ _FIELD_BY_HEADER = {normalise_header(header): field for field, header, _required
 
 # Reading -------------------------------------------------------------------
 
+def _check_unpacked_size(data):
+    """Refuse a workbook built to unpack into far more than it looks (a zip bomb),
+    before openpyxl reads any of it into memory."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = archive.infolist()
+    except (zipfile.BadZipFile, ValueError):
+        raise ImportFileError('This file could not be read as an Excel workbook (.xlsx).')
+    if len(entries) > MAX_XLSX_ENTRIES or sum(entry.file_size for entry in entries) > MAX_XLSX_UNPACKED_BYTES:
+        raise ImportFileError(
+            'This workbook is too large once opened. Copy just the client rows into a new workbook and upload that.'
+        )
+
+
 def _read_xlsx(data):
     from openpyxl import load_workbook
 
+    _check_unpacked_size(data)
     try:
         workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     except Exception:
@@ -86,10 +108,22 @@ def _read_xlsx(data):
     try:
         sheet = workbook.worksheets[0]
         rows = []
-        for row in sheet.iter_rows(values_only=True):
+        # Only the columns and rows an import can use: a sheet that claims to be
+        # 16,384 columns wide is not padded out to that.
+        declared = sheet.max_column or 0
+        width = min(declared, MAX_COLUMNS + 1) if declared > 0 else MAX_COLUMNS + 1
+        for row in sheet.iter_rows(max_col=width, max_row=MAX_ROWS + 3, values_only=True):
             if len(rows) > MAX_ROWS + 1:
                 raise ImportFileError(f'The file has more than {MAX_ROWS} rows. Split it into smaller files.')
-            rows.append(list(row[:MAX_COLUMNS + 1]))
+            cells = list(row)
+            while cells and cells[-1] is None:  # empty cells at the end say nothing
+                cells.pop()
+            rows.append(cells)
+        if rows:
+            # The header as wide as the widest row, so data under a column with no
+            # name is still noticed.
+            widest = max(len(row) for row in rows)
+            rows[0].extend([None] * (widest - len(rows[0])))
         return rows
     finally:
         workbook.close()
@@ -206,6 +240,7 @@ class Analysis:
             {'row': number, 'values': _row_values(values), 'duplicate_group': self.grouped_rows.get(number)}
             for number, values in self.rows
         ]
+        result['fingerprint'] = fingerprint(self)
         result['summary'] = {
             'rows': len(self.rows),
             'new': sum(1 for number, _values in self.rows if number not in self.grouped_rows),
@@ -273,8 +308,26 @@ def analyse(upload):
     _find_duplicates(analysis)
     if analysis.row_errors:
         return analysis
+    _check_currency_changes(analysis)
+    if analysis.row_errors:
+        return analysis
     _build_notices(analysis)
     return analysis
+
+
+def _check_currency_changes(analysis):
+    """A row may not change an existing client's currency while that is not allowed
+    (open requests, or a utilization in the old currency the row does not replace)."""
+    for number, values in analysis.rows:
+        existing = _existing_for_row(analysis, number)
+        if existing is None or 'currency' not in values or values['currency'] == existing.currency:
+            continue
+        problem = existing.currency_change_problem(sets_utilization='credit_utilization' in values)
+        if problem:
+            analysis.row_errors.append({
+                'row': number, 'field': 'currency', 'column': HEADER_LABELS['currency'],
+                'message': f'"{existing.name}" is {existing.currency}. {problem}',
+            })
 
 
 def _find_duplicates(analysis):
@@ -383,6 +436,25 @@ def _build_notices(analysis):
             'message': 'The Available Balance column will be ignored. The system calculates it as '
                        'credit limit minus credit utilization.',
         })
+    replaced = []
+    for number, values in analysis.rows:
+        existing = _existing_for_row(analysis, number)
+        if existing is None or 'credit_utilization' not in values:
+            continue
+        if values['credit_utilization'] != existing.credit_utilization:
+            replaced.append({
+                'row': number, 'name': existing.name, 'currency': str(values.get('currency') or existing.currency),
+                'current': _money_text(existing.credit_utilization), 'new': _money_text(values['credit_utilization']),
+                'open_requests': existing.service_requests.filter(status__in=_open_statuses()).count(),
+            })
+    if replaced:
+        notices.append({
+            'code': 'utilization_replaced',
+            'message': f'{len(replaced)} existing client{"s" if len(replaced) != 1 else ""} will have their credit '
+                       'utilization replaced by the figure in the file. The current figure already includes every '
+                       'request charged to the client, so check the file is not older than those requests.',
+            'rows': replaced,
+        })
     over = []
     for number, values in analysis.rows:
         existing = _existing_for_row(analysis, number)
@@ -406,6 +478,30 @@ def _build_notices(analysis):
         })
 
 
+def _open_statuses():
+    from service_requests.models import ServiceRequest
+
+    return ServiceRequest.OPEN_STATUSES
+
+
+def fingerprint(analysis, clients=None):
+    """What the preview showed: the duplicate groups and the existing clients as they were.
+
+    Confirm sends it back, and the import is refused if it no longer matches, so
+    nobody imports over changes (a request charged, a client added) they never saw.
+    """
+    clients = clients if clients is not None else analysis.existing
+    shown = {
+        'groups': [
+            [group['id'], [number for number, _values in group['rows']],
+             str(group['existing'].id) if group['existing'] else None]
+            for group in analysis.groups
+        ],
+        'clients': sorted([str(pk), client.updated_at.isoformat()] for pk, client in clients.items()),
+    }
+    return hashlib.sha256(json.dumps(shown, sort_keys=True).encode()).hexdigest()
+
+
 # Saving --------------------------------------------------------------------
 
 def changes_between(before, after):
@@ -417,7 +513,7 @@ def changes_between(before, after):
     }
 
 
-def apply(upload, *, decisions, user):
+def apply(upload, *, decisions, user, expected_fingerprint=None):
     """Save the file with the uploader's decisions ({group id: 'reject' or a row number}).
 
     Returns the CreditClientImport. Raises ImportNotReady when the file has errors
@@ -427,6 +523,14 @@ def apply(upload, *, decisions, user):
         analysis = analyse(upload)
         if analysis.has_errors:
             raise ImportNotReady('The file has errors. Check it again and correct them first.')
+        # Hold the matched clients until the import is saved, and make sure they
+        # are still as the preview showed them.
+        locked = {client.pk: client for client in CreditClient.objects.select_for_update().filter(pk__in=list(analysis.existing))}
+        if not expected_fingerprint or fingerprint(analysis, locked) != expected_fingerprint:
+            raise ImportNotReady(
+                'Clients in this file have changed since you checked it (for example a request was charged '
+                'or a client was added). Check the file again.'
+            )
 
         chosen = {}  # row number -> existing client or None, for rows to save
         rejected = 0
@@ -468,7 +572,11 @@ def apply(upload, *, decisions, user):
                     )
                     created += 1
                     continue
-                client = CreditClient.objects.select_for_update().get(pk=existing.pk)
+                client = locked[existing.pk]
+                if 'currency' in values and values['currency'] != client.currency:
+                    problem = client.currency_change_problem(sets_utilization='credit_utilization' in values)
+                    if problem:
+                        raise ImportNotReady(f'Row {number}: "{client.name}" is {client.currency}. {problem}')
                 before = client_values(client)
                 for field, value in values.items():
                     setattr(client, field, value)

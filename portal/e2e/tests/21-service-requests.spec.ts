@@ -167,8 +167,17 @@ test.describe("service requests for a submitter", () => {
     await field(body, "Selling price").fill("100000");
     await field(body, "Cost price").fill("120000");
     await continueButton(page).click();
-    await expect(body.getByText("Selling price is below the cost price.")).toBeVisible();
+    await expect(body.getByText("Selling price is below the cost price.", { exact: true })).toBeVisible();
     await field(body, "Cost price").fill("90000");
+    // An amount in another currency far above the selling price is flagged, not blocked (a likely typo).
+    await body.getByRole("switch", { name: "Client pays in another currency" }).click();
+    await page.locator("#ticket-foreign_currency").click();
+    await page.getByRole("option", { name: "USD" }).click();
+    await page.locator("#ticket-foreign_amount").fill("1000");
+    await page.locator("#ticket-exchange_rate").fill("1600");
+    await expect(body.getByText(/This is far more than the selling price\. Check the amount in USD/)).toBeVisible();
+    await page.locator("#ticket-foreign_amount").fill("70");
+    await expect(body.getByText(/This is far more than the selling price/)).toHaveCount(0);
     await continueButton(page).click();
 
     await expectStep(page, "Payment");
@@ -619,6 +628,28 @@ test.describe("travel packages", () => {
     await expect(body.getByText("Components (2)")).toBeVisible();
     await expect(body.getByText("₦15,002.00")).toBeVisible();
     await expect(body.getByRole("button", { name: "Mark completed" })).toBeVisible();
+  });
+
+  test("a package with exactly zero revenue is not blocked by rounding", async ({ page }) => {
+    // 100.10 + 34,000.20 − (50.00 + 34,050.30) is exactly 0; float maths made it −0.000000000007.
+    await toComponents(page);
+    const body = main(page);
+    await body.getByRole("button", { name: "Flight", exact: true }).click();
+    const flight = body.getByRole("region", { name: "Flight 1" });
+    await flight.getByLabel(/^Airline \*/).fill("VALUEJET");
+    await flight.getByLabel(/^PNR/).fill(uniquePnr());
+    await flight.getByLabel(/^Route/).fill("abv-los-abv");
+    await flight.getByLabel(/^Selling price/).fill("100.10");
+    await flight.getByLabel(/^Cost price/).fill("50");
+    await body.getByRole("button", { name: "Hotel", exact: true }).click();
+    const hotel = body.getByRole("region", { name: "Hotel 1" });
+    await hotel.getByLabel(/^Hotel name/).fill("Avenue Suites");
+    await hotel.getByLabel(/^Location/).fill("Abuja, Nigeria");
+    await hotel.getByLabel(/^Selling price/).fill("34000.20");
+    await hotel.getByLabel(/^Cost price/).fill("34050.30");
+    await continueButton(page).click();
+    await expectStep(page, "Payment");
+    await expect(body.getByText("The package's total selling price is below its total cost")).toHaveCount(0);
   });
 
   test("checks each component by its own service's rules", async ({ page }) => {

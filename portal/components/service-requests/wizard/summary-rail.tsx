@@ -4,7 +4,7 @@ import { formatMoney } from "@/lib/api/clients";
 import { SERVICES } from "@/lib/api/service-requests";
 import { cn } from "@/lib/utils";
 
-import { COMPONENT_LABEL, PEOPLE, componentFigures, figures, type TicketValues } from "./model";
+import { COMPONENT_LABEL, PEOPLE, componentFigures, figures, moneyMinus, type TicketValues } from "./model";
 
 function naira(value: number | null) {
   return value === null ? "—" : formatMoney(value, "NGN");
@@ -161,7 +161,7 @@ function Breakdown({ values }: { values: TicketValues }) {
         {values.components.map((component) => {
           counts[component.kind] = (counts[component.kind] ?? 0) + 1;
           const f = componentFigures(component, null);
-          const revenue = f.selling !== null && f.cost !== null ? f.selling - f.cost : null;
+          const revenue = f.selling !== null && f.cost !== null ? moneyMinus(f.selling, f.cost) : null;
           return (
             <li key={component.key} className="px-3 py-2.5">
               <div className="flex items-baseline justify-between gap-3">

@@ -133,7 +133,7 @@ export function ClientFormDialog({ open, onOpenChange, client, onSaved }: Props)
           return;
         }
       }
-      const saved = client ? await updateClient(client.id, payload) : await createClient(payload);
+      const saved = client ? await updateClient(client.id, payload, client.updated_at) : await createClient(payload);
       toast.success(client ? "Client updated." : "Client added.");
       onSaved(saved);
       onOpenChange(false);

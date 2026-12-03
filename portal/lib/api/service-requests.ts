@@ -209,6 +209,8 @@ export type RequestPayload = {
   created_from?: string | null;
   /** Check the form without saving it (done before the evidence is uploaded). */
   check_only?: boolean;
+  /** Made once per form and sent with every attempt: a retry returns the request already made. */
+  client_token?: string;
 };
 
 export async function fetchRequests(params: Record<string, string | number | boolean>) {
@@ -233,6 +235,16 @@ export async function fetchAwaitingCount() {
 
 export async function submitRequest(service: ServiceKind, payload: RequestPayload) {
   const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${SERVICES[service].endpoint}`, payload);
+  return response.data;
+}
+
+/** The check before submitting: {ok: true}, or the request itself when this form
+ *  was already submitted (an earlier attempt's response was lost). */
+export async function checkRequest(service: ServiceKind, payload: RequestPayload) {
+  const response = await apiClient.post<{ ok: true } | ServiceRequestDetail>(
+    `/service-requests/${SERVICES[service].endpoint}`,
+    { ...payload, check_only: true },
+  );
   return response.data;
 }
 
