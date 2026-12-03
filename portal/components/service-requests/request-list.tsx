@@ -16,8 +16,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatMoney } from "@/lib/api/clients";
 import {
+  SERVICES,
   STATUS_LABELS,
   fetchRequests,
+  type ServiceKind,
   type RequestStatus,
   type ServiceRequestSummary,
 } from "@/lib/api/service-requests";
@@ -48,6 +50,7 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("all");
   const [paymentType, setPaymentType] = useState("all");
+  const [service, setService] = useState("all");
   const [mine, setMine] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const sentinel = useRef<HTMLDivElement | null>(null);
@@ -67,6 +70,7 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
       if (search) params.search = search;
       if (status !== "all") params.status = status;
       if (paymentType !== "all") params.payment_type = paymentType;
+      if (service !== "all") params.service = service;
       if (mine) params.mine = true;
       if (awaitingMe) params.awaiting_me = true;
       setLoading(true);
@@ -87,7 +91,7 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [page, search, status, paymentType, mine, awaitingMe, reloadKey]);
+  }, [page, search, status, paymentType, service, mine, awaitingMe, reloadKey]);
 
   useEffect(() => {
     const node = sentinel.current;
@@ -99,11 +103,12 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
     return () => observer.disconnect();
   }, [hasMore, loading]);
 
-  const filtersActive = Boolean(search) || status !== "all" || paymentType !== "all" || mine;
+  const filtersActive = Boolean(search) || status !== "all" || paymentType !== "all" || service !== "all" || mine;
   const reset = () => {
     setSearchInput("");
     setStatus("all");
     setPaymentType("all");
+    setService("all");
     setMine(false);
     setPage(1);
   };
@@ -118,7 +123,7 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
               aria-label="Search requests"
               value={searchInput}
               onChange={(event) => setSearchInput(event.target.value)}
-              placeholder="Search by reference, client, passenger or PNR"
+              placeholder="Search by reference, client, any passenger or PNR"
               className="h-10 pl-9 pr-9 rounded-lg text-xs sm:text-sm"
             />
             {searchInput ? (
@@ -133,6 +138,25 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
             ) : null}
           </div>
           <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5">
+            <Select
+              value={service}
+              onValueChange={(value) => {
+                setService(value);
+                setPage(1);
+              }}
+            >
+              <SelectTrigger aria-label="Filter by service" className="h-10 w-full sm:w-40 rounded-lg text-xs sm:text-sm">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All services</SelectItem>
+                {(Object.keys(SERVICES) as ServiceKind[]).map((key) => (
+                  <SelectItem key={key} value={key}>
+                    {SERVICES[key].label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
             {!awaitingMe ? (
               <Select
                 value={status}
@@ -214,7 +238,7 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
               <thead className="bg-muted/40 text-muted-foreground text-xs uppercase tracking-wider font-semibold border-b border-border">
                 <tr>
                   <th className="px-4 py-3">Request</th>
-                  <th className="px-4 py-3">PNR</th>
+                  <th className="px-4 py-3">Service</th>
                   <th className="px-4 py-3 text-right">Selling price</th>
                   <th className="px-4 py-3">Payment</th>
                   <th className="px-4 py-3">Status</th>
@@ -267,7 +291,10 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
                         </Link>
                         <span className="text-xs text-muted-foreground font-mono">{request.reference}</span>
                       </td>
-                      <td className="px-4 py-3.5 font-mono text-xs whitespace-nowrap">{request.pnr}</td>
+                      <td className="px-4 py-3.5 whitespace-nowrap">
+                        <span className="block text-sm">{SERVICES[request.service].label}</span>
+                        {request.pnr ? <span className="font-mono text-xs text-muted-foreground">{request.pnr}</span> : null}
+                      </td>
                       <td className="px-4 py-3.5 text-right tabular-nums whitespace-nowrap">
                         {formatMoney(request.selling_price, "NGN")}
                       </td>

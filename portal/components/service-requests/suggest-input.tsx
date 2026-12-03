@@ -3,22 +3,23 @@
 import { useEffect, useId, useRef, useState } from "react";
 
 import { Input } from "@/components/ui/input";
-import { fetchSuggestions } from "@/lib/api/service-requests";
+import { fetchSuggestions, type ServiceKind, type SuggestedField } from "@/lib/api/service-requests";
 import { hasNextPage } from "@/lib/api/types";
 import { cn } from "@/lib/utils";
 
 type Props = Omit<React.ComponentProps<typeof Input>, "onChange" | "value"> & {
-  field: "airline" | "vendor";
+  service: ServiceKind;
+  field: SuggestedField;
   value: string;
   onValueChange: (value: string) => void;
 };
 
 /**
- * A text field that offers values used on earlier requests (most used first),
- * so the same airline or vendor is not typed three different ways. Typing
+ * A text field that offers values used on earlier requests of the service (most
+ * used first), so the same airline, hotel or vendor is not typed three ways. Typing
  * anything else is still allowed.
  */
-export function SuggestInput({ field, value, onValueChange, className, ...props }: Props) {
+export function SuggestInput({ service, field, value, onValueChange, className, ...props }: Props) {
   const listId = useId();
   const [open, setOpen] = useState(false);
   const [options, setOptions] = useState<string[]>([]);
@@ -40,7 +41,7 @@ export function SuggestInput({ field, value, onValueChange, className, ...props 
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    fetchSuggestions(field, query, page)
+    fetchSuggestions(service, field, query, page)
       .then((data) => {
         if (cancelled) return;
         setOptions((current) => (page === 1 ? data.results : [...current, ...data.results]));
@@ -50,7 +51,7 @@ export function SuggestInput({ field, value, onValueChange, className, ...props 
     return () => {
       cancelled = true;
     };
-  }, [field, query, page, open]);
+  }, [service, field, query, page, open]);
 
   const shown = options.filter((option) => option.toLowerCase() !== value.trim().toLowerCase());
 

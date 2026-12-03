@@ -6,6 +6,10 @@ import { useParams } from "next/navigation";
 import {
   ArrowLeft,
   ArrowRight,
+  BedDouble,
+  FileCheck2,
+  Plane,
+  Sparkles,
   Ban,
   Check,
   CheckCircle2,
@@ -47,7 +51,10 @@ import {
   fetchRequest,
   fetchRequestHistory,
   rejectRequest,
+  SERVICES,
+  type PackageComponent,
   type RequestEvent,
+  type ServiceKind,
   type ServiceRequestDetail,
 } from "@/lib/api/service-requests";
 import { hasNextPage } from "@/lib/api/types";
@@ -60,7 +67,7 @@ const EVENT_TEXT: Record<RequestEvent["action"], string> = {
   first_approved: "gave the first approval",
   approved: "gave the final approval",
   rejected: "rejected it",
-  completed: "marked the ticket issued",
+  completed: "marked it done",
   cancelled: "cancelled it",
 };
 const EVENT_ICON: Record<RequestEvent["action"], typeof Send> = {
@@ -80,6 +87,25 @@ function when(iso: string) {
 function day(date: string) {
   return new Date(`${date}T00:00:00`).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" });
 }
+
+/** What "completed" means for each service, in its own words. */
+const COMPLETE: Record<ServiceKind, { button: string; title: string; toast: string; event: string }> = {
+  ticket: { button: "Mark ticket issued", title: "Mark the ticket as issued?", toast: "Ticket marked issued.", event: "marked the ticket issued" },
+  visa: { button: "Mark visa issued", title: "Mark the visa as issued?", toast: "Visa marked issued.", event: "marked the visa issued" },
+  hotel: { button: "Mark hotel booked", title: "Mark the hotel as booked?", toast: "Hotel marked booked.", event: "marked the hotel booked" },
+  travel_package: {
+    button: "Mark completed",
+    title: "Mark the package as completed?",
+    toast: "Package marked completed.",
+    event: "marked the package completed",
+  },
+  other_service: {
+    button: "Mark service delivered",
+    title: "Mark the service as delivered?",
+    toast: "Service marked delivered.",
+    event: "marked the service delivered",
+  },
+};
 
 const naira = (value: string | null) => (value === null ? "—" : formatMoney(value, "NGN"));
 
@@ -107,7 +133,7 @@ function Detail({ label, children, className }: { label: string; children: React
 
 type Stage = { label: string; state: "done" | "current" | "todo" | "stopped"; who?: string; at?: string };
 
-/** Where the request is: submitted, the approvals it needed, and the ticket being issued (or where it stopped). */
+/** Where the request is: submitted, the approvals it needed, and the service being delivered (or where it stopped). */
 function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[] {
   const find = (action: RequestEvent["action"]) => history.find((event) => event.action === action);
   const decided = (stage: "first" | "final") => request.decisions.find((d) => d.stage === stage);
@@ -140,9 +166,9 @@ function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[]
     const event = find("cancelled");
     list.push({ label: "Cancelled", state: "stopped", who: event?.actor?.full_name, at: event?.created_at });
   } else if (request.status === "completed") {
-    list.push({ label: "Ticket issued", state: "done", who: request.submitted_by.full_name, at: request.completed_at ?? undefined });
+    list.push({ label: SERVICES[request.service].done, state: "done", who: request.submitted_by.full_name, at: request.completed_at ?? undefined });
   } else if (request.status !== "rejected") {
-    list.push({ label: "Ticket issued", state: request.status === "pending_approval" ? "todo" : "current" });
+    list.push({ label: SERVICES[request.service].done, state: request.status === "pending_approval" ? "todo" : "current" });
   }
   return list;
 }
@@ -220,6 +246,221 @@ function ProgressTrack({ items }: { items: Stage[] }) {
       })}
     </ol>
   );
+}
+
+function PeopleList({ label, names }: { label: [string, string]; names: string[] }) {
+  return (
+    <div className="mt-5 border-t border-border pt-5">
+      <p className="text-xs text-muted-foreground">{names.length === 1 ? label[0] : `${label[1]} (${names.length})`}</p>
+      <ol className="mt-2 grid gap-x-6 gap-y-1.5 sm:grid-cols-2">
+        {names.map((name, index) => (
+          <li key={`${name}-${index}`} className="flex items-baseline gap-2.5 text-sm text-foreground">
+            <span className="w-4 shrink-0 text-right text-xs tabular-nums text-muted-foreground">{index + 1}</span>
+            {name}
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+const COMPONENT_NAME: Record<PackageComponent["kind"], string> = {
+  ticket: "Flight",
+  hotel: "Hotel",
+  visa: "Visa",
+  other_service: "Other service",
+};
+const COMPONENT_ICON = { ticket: Plane, hotel: BedDouble, visa: FileCheck2, other_service: Sparkles } as const;
+
+/** A component's own fields, labelled as on its standalone request. */
+function componentRows(component: PackageComponent): Array<[string, string]> {
+  const d = component.details;
+  const t = (name: string) => (typeof d[name] === "string" ? (d[name] as string) : "");
+  const names = (name: string) => (Array.isArray(d[name]) ? (d[name] as string[]).join(", ") : "");
+  const dates = (a: string, b: string) => [t(a), t(b)].filter(Boolean).map(day).join(" – ");
+  if (component.kind === "ticket") {
+    return [
+      ["Passengers", names("passengers")],
+      ["Airline", t("airline")],
+      ["PNR", t("pnr")],
+      ["Route", t("route")],
+      ["Travel", dates("departure_date", "return_date")],
+      ["Vendor / processing agent", t("vendor")],
+      ...((t("published_fare")
+        ? [
+            ["Published fare", naira(t("published_fare"))],
+            ["Commission given", naira(t("commission_given"))],
+            ["Balance commission", naira(t("balance_commission"))],
+          ]
+        : []) as Array<[string, string]>),
+    ];
+  }
+  if (component.kind === "hotel") {
+    return [
+      ["Hotel", t("hotel_name")],
+      ["Location", t("location")],
+      ["Stay", dates("check_in", "check_out")],
+      ["Room type", t("room_type")],
+      ["Guests", names("guests")],
+      ["Vendor / booking platform", t("vendor")],
+    ];
+  }
+  if (component.kind === "visa") {
+    return [
+      ["Visa", [t("country"), t("visa_type")].filter(Boolean).join(", ")],
+      ["Applicants", names("applicants")],
+      ["Vendor / processing agent", t("vendor")],
+    ];
+  }
+  return [
+    ["Service type", t("service_type")],
+    ["Provider", t("provider")],
+    ["Date", [t("service_date") ? day(t("service_date")) : "", t("duration")].filter(Boolean).join(" · ")],
+    ["Vendor / supplier", t("vendor")],
+  ];
+}
+
+function PackageDetailsPanel({ request }: { request: ServiceRequestDetail }) {
+  const pkg = request.package!;
+  const counts: Record<string, number> = {};
+  return (
+    <>
+      <Panel title="Travel package">
+        <p className="text-2xl font-semibold tracking-tight text-foreground">{pkg.package_name}</p>
+        <p className="mt-1 text-sm text-muted-foreground">
+          {day(pkg.travel_start)}
+          {pkg.travel_end ? ` – ${day(pkg.travel_end)}` : " · one way"}
+        </p>
+        <dl className="mt-6 grid gap-x-6 gap-y-5 border-t border-border pt-5 sm:grid-cols-3">
+          <Detail label="Client">{request.client_name}</Detail>
+          <Detail label="Total travellers">{String(pkg.travellers.length)}</Detail>
+          <Detail label="Primary vendor / coordinator">{pkg.primary_vendor}</Detail>
+        </dl>
+        <PeopleList label={["Traveller", "Travellers"]} names={pkg.travellers} />
+      </Panel>
+
+      <Panel title={`Components (${request.components.length})`}>
+        <ol className="space-y-4">
+          {request.components.map((component) => {
+            counts[component.kind] = (counts[component.kind] ?? 0) + 1;
+            const Icon = COMPONENT_ICON[component.kind];
+            return (
+              <li key={component.id} className="rounded-lg border border-border">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2.5">
+                  <span className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                    <span className="flex size-7 items-center justify-center rounded-md bg-[#0d47a1]/10 text-[#0d47a1] dark:text-[#38bdf8]">
+                      <Icon className="size-4" aria-hidden="true" />
+                    </span>
+                    {COMPONENT_NAME[component.kind]} {counts[component.kind]}
+                  </span>
+                  <span className="text-xs tabular-nums text-muted-foreground">
+                    Selling <span className="font-semibold text-foreground">{naira(component.selling_price)}</span> · Cost{" "}
+                    {naira(component.cost_price)}
+                    {component.foreign_amount !== null
+                      ? ` · ${formatMoney(component.foreign_amount, request.foreign_currency || "USD")}`
+                      : ""}
+                  </span>
+                </div>
+                <dl className="grid gap-x-6 gap-y-3 p-4 sm:grid-cols-2 xl:grid-cols-3">
+                  {componentRows(component).map(([label, value]) => (
+                    <Detail key={label} label={label}>
+                      {value}
+                    </Detail>
+                  ))}
+                </dl>
+              </li>
+            );
+          })}
+        </ol>
+      </Panel>
+    </>
+  );
+}
+
+/** The service's own details: the ticket, the visa, the hotel stay or the service. */
+function ServiceDetails({ request }: { request: ServiceRequestDetail }) {
+  const party = <Detail label={request.party_type === "affiliate" ? "Affiliate" : "Client"}>{request.client_name}</Detail>;
+  const big = "text-2xl font-semibold tracking-tight text-foreground";
+  if (request.ticket) {
+    const ticket = request.ticket;
+    const stops = ticket.route.split("-");
+    return (
+      <Panel title="Ticket">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2" aria-label={`Route ${ticket.route}`}>
+          {stops.map((stop, index) => (
+            <Fragment key={`${stop}-${index}`}>
+              <span className="font-mono text-2xl font-semibold tracking-wide text-foreground">{stop}</span>
+              {index < stops.length - 1 ? <ArrowRight className="size-4 text-muted-foreground" aria-hidden="true" /> : null}
+            </Fragment>
+          ))}
+        </div>
+        <p className="mt-1 text-sm text-muted-foreground">
+          {day(ticket.departure_date)}
+          {ticket.return_date ? ` – ${day(ticket.return_date)}` : " · one way"}
+        </p>
+        <dl className="mt-6 grid gap-x-6 gap-y-5 border-t border-border pt-5 sm:grid-cols-2 xl:grid-cols-4">
+          {party}
+          <Detail label="Airline">{ticket.airline}</Detail>
+          <Detail label="PNR">
+            <span className="font-mono tracking-wide">{ticket.pnr}</span>
+          </Detail>
+          <Detail label="Vendor / processing agent">{ticket.vendor}</Detail>
+        </dl>
+        <PeopleList label={["Passenger", "Passengers"]} names={ticket.passengers} />
+      </Panel>
+    );
+  }
+  if (request.visa) {
+    const visa = request.visa;
+    return (
+      <Panel title="Visa">
+        <p className={big}>{visa.country}</p>
+        <p className="mt-1 text-sm text-muted-foreground">{visa.visa_type}</p>
+        <dl className="mt-6 grid gap-x-6 gap-y-5 border-t border-border pt-5 sm:grid-cols-2">
+          {party}
+          <Detail label="Vendor / processing agent">{visa.vendor}</Detail>
+        </dl>
+        <PeopleList label={["Applicant", "Applicants"]} names={visa.applicants} />
+      </Panel>
+    );
+  }
+  if (request.hotel) {
+    const hotel = request.hotel;
+    return (
+      <Panel title="Hotel booking">
+        <p className={big}>{hotel.hotel_name}</p>
+        <p className="mt-1 text-sm text-muted-foreground">{hotel.location}</p>
+        <dl className="mt-6 grid gap-x-6 gap-y-5 border-t border-border pt-5 sm:grid-cols-2 xl:grid-cols-4">
+          {party}
+          <Detail label="Check-in">{day(hotel.check_in)}</Detail>
+          <Detail label="Check-out">{day(hotel.check_out)}</Detail>
+          <Detail label="Vendor / booking platform">{hotel.vendor}</Detail>
+          {hotel.room_type ? <Detail label="Room type">{hotel.room_type}</Detail> : null}
+        </dl>
+        <PeopleList label={["Guest", "Guests"]} names={hotel.guests} />
+      </Panel>
+    );
+  }
+  if (request.package) {
+    return <PackageDetailsPanel request={request} />;
+  }
+  if (request.other_service) {
+    const other = request.other_service;
+    return (
+      <Panel title="Service">
+        <p className={big}>{other.service_type}</p>
+        <p className="mt-1 text-sm text-muted-foreground">
+          {day(other.service_date)} · {other.duration}
+        </p>
+        <dl className="mt-6 grid gap-x-6 gap-y-5 border-t border-border pt-5 sm:grid-cols-2 xl:grid-cols-3">
+          {party}
+          <Detail label="Service provider / company">{other.provider}</Detail>
+          <Detail label="Vendor / supplier">{other.vendor}</Detail>
+        </dl>
+      </Panel>
+    );
+  }
+  return null;
 }
 
 type ReasonAction = "reject" | "cancel";
@@ -336,8 +577,8 @@ export default function RequestDetailPage() {
   const credit = request.credit;
   const pending = request.status === "pending_approval";
   const closed = request.status === "cancelled" || request.status === "rejected";
-  const stops = ticket.route.split("-");
   const EvidenceIcon = request.evidence?.content_type === "application/pdf" ? FileText : ImageIcon;
+  const complete = COMPLETE[request.service];
 
   return (
     <div className="space-y-6 max-w-full">
@@ -366,7 +607,7 @@ export default function RequestDetailPage() {
           {allowed.complete ? (
             <Button onClick={() => setConfirmComplete(true)} disabled={busy !== null} className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
               <CheckCircle2 className="mr-1.5 size-4" />
-              Mark ticket issued
+              {complete.button}
             </Button>
           ) : null}
           {allowed.cancel ? (
@@ -400,7 +641,7 @@ export default function RequestDetailPage() {
               {request.approval_stage === "first"
                 ? "The Sales supervisor, the Operations supervisor or the Tourism manager approves first, then the ED."
                 : "The first approval is given. The ED approves last; the client's balance changes then."}
-              {allowed.approve ? "" : " The ticket is not issued until then."}
+              {allowed.approve ? "" : ` The ${SERVICES[request.service].noun} is not started until then.`}
             </p>
           </div>
           {allowed.approve ? (
@@ -430,45 +671,9 @@ export default function RequestDetailPage() {
       ) : null}
 
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem] lg:items-start">
-        {/* Main column: the ticket and its money */}
+        {/* Main column: the service and its money */}
         <div className="min-w-0 space-y-6">
-          <Panel title="Ticket">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-2" aria-label={`Route ${ticket.route}`}>
-              {stops.map((stop, index) => (
-                <Fragment key={`${stop}-${index}`}>
-                  <span className="font-mono text-2xl font-semibold tracking-wide text-foreground">{stop}</span>
-                  {index < stops.length - 1 ? <ArrowRight className="size-4 text-muted-foreground" aria-hidden="true" /> : null}
-                </Fragment>
-              ))}
-            </div>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {day(ticket.departure_date)}
-              {ticket.return_date ? ` – ${day(ticket.return_date)}` : " · one way"}
-            </p>
-
-            <dl className="mt-6 grid gap-x-6 gap-y-5 border-t border-border pt-5 sm:grid-cols-2 xl:grid-cols-4">
-              <Detail label={request.party_type === "affiliate" ? "Affiliate" : "Client"}>{request.client_name}</Detail>
-              <Detail label="Airline">{ticket.airline}</Detail>
-              <Detail label="PNR">
-                <span className="font-mono tracking-wide">{ticket.pnr}</span>
-              </Detail>
-              <Detail label="Vendor / processing agent">{ticket.vendor}</Detail>
-            </dl>
-
-            <div className="mt-5 border-t border-border pt-5">
-              <p className="text-xs text-muted-foreground">
-                {ticket.passengers.length === 1 ? "Passenger" : `Passengers (${ticket.passengers.length})`}
-              </p>
-              <ol className="mt-2 grid gap-x-6 gap-y-1.5 sm:grid-cols-2">
-                {ticket.passengers.map((name, index) => (
-                  <li key={`${name}-${index}`} className="flex items-baseline gap-2.5 text-sm text-foreground">
-                    <span className="w-4 shrink-0 text-right text-xs tabular-nums text-muted-foreground">{index + 1}</span>
-                    {name}
-                  </li>
-                ))}
-              </ol>
-            </div>
-          </Panel>
+          <ServiceDetails request={request} />
 
           <Panel title="Pricing">
             <dl className="grid gap-4 sm:grid-cols-3">
@@ -497,9 +702,9 @@ export default function RequestDetailPage() {
                 </dd>
               </div>
             </dl>
-            {ticket.published_fare !== null || request.foreign_amount !== null ? (
+            {(ticket && ticket.published_fare !== null) || request.foreign_amount !== null ? (
               <dl className="mt-5 grid gap-x-6 gap-y-4 border-t border-border pt-5 sm:grid-cols-2 xl:grid-cols-4">
-                {ticket.published_fare !== null ? (
+                {ticket && ticket.published_fare !== null ? (
                   <>
                     <Detail label="Published fare">{naira(ticket.published_fare)}</Detail>
                     <Detail label="Net commission (after WHT)">{naira(ticket.net_commission)}</Detail>
@@ -593,7 +798,8 @@ export default function RequestDetailPage() {
                       </span>
                       <div className="min-w-0 pt-0.5">
                         <p className="text-sm text-foreground">
-                          <span className="font-medium">{event.actor?.full_name ?? "Someone"}</span> {EVENT_TEXT[event.action]}
+                          <span className="font-medium">{event.actor?.full_name ?? "Someone"}</span>{" "}
+                          {event.action === "completed" ? complete.event : EVENT_TEXT[event.action]}
                         </p>
                         <p className="text-xs text-muted-foreground">{when(event.created_at)}</p>
                         {event.note ? <p className="mt-1 text-xs text-foreground/80 break-words">{event.note}</p> : null}
@@ -665,7 +871,7 @@ export default function RequestDetailPage() {
             <DialogDescription>
               {request.approval_stage === "first"
                 ? "The request then goes to the ED for the final approval. Everyone involved is told."
-                : "The ticket can then be issued, and the amount is added to the client's credit utilization now. Everyone involved is told."}
+                : `The ${SERVICES[request.service].noun} can then go ahead, and the amount is added to the client's credit utilization now. Everyone involved is told.`}
             </DialogDescription>
           </DialogHeader>
           <dl className="space-y-2 rounded-lg bg-muted/50 px-4 py-3 text-sm">
@@ -719,7 +925,7 @@ export default function RequestDetailPage() {
       <Dialog open={confirmComplete} onOpenChange={(open) => !busy && setConfirmComplete(open)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Mark the ticket as issued?</DialogTitle>
+            <DialogTitle>{complete.title}</DialogTitle>
             <DialogDescription>
               This completes the request. Everyone involved is told, and it can no longer be cancelled.
             </DialogDescription>
@@ -730,13 +936,13 @@ export default function RequestDetailPage() {
             </Button>
             <Button
               onClick={async () => {
-                if (await act("complete", () => completeRequest(request.id), "Ticket marked issued.")) setConfirmComplete(false);
+                if (await act("complete", () => completeRequest(request.id), complete.toast)) setConfirmComplete(false);
               }}
               disabled={busy !== null}
               className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
             >
               {busy === "complete" ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : null}
-              Mark ticket issued
+              {complete.button}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -58,16 +58,20 @@ def has_purpose(user, service, *purposes):
     return users_for(service, *purposes).filter(pk=user.pk).exists()
 
 
-def can_submit(user, service=Service.TICKET):
-    return has_purpose(user, service, Audience.Purpose.SUBMIT)
+def can_submit(user, service=None):
+    """For one service, or (no service given) for any of them."""
+    services = [service] if service else Service.values
+    return any(has_purpose(user, each, Audience.Purpose.SUBMIT) for each in services)
 
 
-def can_approve(user, stage=None, service=Service.TICKET):
+def can_approve(user, stage=None, service=None):
+    """At one stage or either, for one service or (no service given) any of them."""
     purposes = {
         'first': [Audience.Purpose.FIRST_APPROVAL],
         'final': [Audience.Purpose.FINAL_APPROVAL],
     }.get(stage, [Audience.Purpose.FIRST_APPROVAL, Audience.Purpose.FINAL_APPROVAL])
-    return has_purpose(user, service, *purposes)
+    services = [service] if service else Service.values
+    return any(has_purpose(user, each, *purposes) for each in services)
 
 
 def can_view_requests(user):

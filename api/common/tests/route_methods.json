@@ -694,6 +694,18 @@
       "post"
     ]
   },
+  "api/v1/service-requests/hotels": {
+    "name": "service-request-hotels",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/other-services": {
+    "name": "service-request-other-services",
+    "methods": [
+      "post"
+    ]
+  },
   "api/v1/service-requests/suggestions": {
     "name": "service-request-suggestions",
     "methods": [
@@ -702,6 +714,18 @@
   },
   "api/v1/service-requests/tickets": {
     "name": "service-request-tickets",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/travel-packages": {
+    "name": "service-request-travel-packages",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/visas": {
+    "name": "service-request-visas",
     "methods": [
       "post"
     ]

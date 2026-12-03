@@ -1,7 +1,8 @@
 from uuid import uuid4
 
 from django.conf import settings
-from django.db.models import Count, Q
+from django.db.models import Count, Q, TextField
+from django.db.models.functions import Cast
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import BasePermission, IsAuthenticated
@@ -15,7 +16,7 @@ from common.storage import file_suffix, presigned_download_url, s3_client
 from common.viewsets import GenericViewSet, ListModelMixin, RetrieveModelMixin
 
 from . import access, services
-from .models import RequestEvent, Service, ServiceRequest, TicketDetails
+from .models import HotelDetails, OtherServiceDetails, RequestEvent, Service, ServiceRequest, TicketDetails, VisaDetails
 from .serializers import (
     EvidenceUploadSerializer,
     ReasonSerializer,
@@ -23,7 +24,7 @@ from .serializers import (
     ServiceRequestDetailSerializer,
     ServiceRequestListSerializer,
 )
-from .validation import EVIDENCE_MAX_BYTES, EVIDENCE_TYPES, TicketRequestSerializer
+from .validation import EVIDENCE_MAX_BYTES, EVIDENCE_TYPES, SERIALIZERS
 
 
 class CanViewRequests(BasePermission):
@@ -32,18 +33,24 @@ class CanViewRequests(BasePermission):
 
 
 def awaiting(user):
-    """Requests at a stage this user approves, not their own."""
-    stages = [stage for stage in ('first', 'final') if access.can_approve(user, stage)]
-    if not stages:
+    """Requests at a stage this user approves (per service), not their own."""
+    condition = Q()
+    for service in Service.values:
+        for stage in ('first', 'final'):
+            if access.can_approve(user, stage, service):
+                condition |= Q(service=service, approval_stage=stage)
+    if not condition:
         return ServiceRequest.objects.none()
-    return ServiceRequest.objects.filter(
-        status=ServiceRequest.Status.PENDING_APPROVAL, approval_stage__in=stages,
-    ).exclude(submitted_by=user)
+    return ServiceRequest.objects.filter(condition, status=ServiceRequest.Status.PENDING_APPROVAL).exclude(submitted_by=user)
+
+
+DETAILS = ('ticket', 'visa', 'hotel', 'other_service', 'package')
 
 
 class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
-    """Every request, for everyone involved. Creating goes through the
-    service's own endpoint (`tickets`); changes are the actions below."""
+    """Every request, for everyone involved. Creating goes through each
+    service's own endpoint (`tickets`, `visas`, `hotels`, `other-services`);
+    changes are the actions below."""
 
     permission_classes = [IsAuthenticated, CanViewRequests]
     pagination_class = StandardPagination
@@ -52,18 +59,30 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
     def get_queryset(self):
         if self.action != 'list':
             # Opening or acting on a request ignores the list's filters.
-            return ServiceRequest.objects.select_related('submitted_by', 'ticket', 'client').prefetch_related(
-                'decisions__decided_by',
+            return ServiceRequest.objects.select_related('submitted_by', 'client', *DETAILS).prefetch_related(
+                'decisions__decided_by', 'components',
             )
         params = self.request.query_params
         queryset = awaiting(self.request.user) if bool_param(params, 'awaiting_me') else ServiceRequest.objects.all()
-        queryset = queryset.select_related('submitted_by', 'ticket')
+        queryset = queryset.select_related('submitted_by', *DETAILS)
         search = (params.get('search') or '').strip()
         if search:
-            queryset = queryset.filter(
+            # Every passenger, applicant and guest, not only the first one in the
+            # title: each list is searched as text (["OKAFOR/NGOZI MRS", ...]).
+            queryset = queryset.annotate(
+                passenger_text=Cast('ticket__passengers', TextField()),
+                applicant_text=Cast('visa__applicants', TextField()),
+                guest_text=Cast('hotel__guests', TextField()),
+                traveller_text=Cast('package__travellers', TextField()),
+            ).filter(
                 Q(reference__icontains=search) | Q(client_name__icontains=search) | Q(title__icontains=search)
-                | Q(ticket__pnr__icontains=search.replace(' ', ''))
-            )
+                | Q(ticket__pnr__icontains=search.replace(' ', '')) | Q(passenger_text__icontains=search)
+                | Q(applicant_text__icontains=search) | Q(guest_text__icontains=search)
+                | Q(traveller_text__icontains=search) | Q(pnr_claims__pnr__icontains=search.replace(' ', ''))
+            ).distinct()
+        service = choice_param(params, 'service', set(Service.values))
+        if service:
+            queryset = queryset.filter(service=service)
         status = choice_param(params, 'status', set(ServiceRequest.Status.values))
         if status:
             queryset = queryset.filter(status=status)
@@ -78,24 +97,46 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         return ServiceRequestDetailSerializer if self.action != 'list' else ServiceRequestListSerializer
 
     def _detail(self, obj):
-        obj = ServiceRequest.objects.select_related('submitted_by', 'ticket', 'client').prefetch_related(
-            'decisions__decided_by',
+        obj = ServiceRequest.objects.select_related('submitted_by', 'client', *DETAILS).prefetch_related(
+            'decisions__decided_by', 'components',
         ).get(pk=obj.pk)
         return Response(ServiceRequestDetailSerializer(obj, context={'request': self.request}).data)
 
-    @action(detail=False, methods=['post'])
-    def tickets(self, request):
-        if not access.can_submit(request.user, Service.TICKET):
-            raise PermissionDenied('Only Tourism / Operations can submit ticket requests.')
-        serializer = TicketRequestSerializer(data=request.data)
+    def _submit(self, request, service):
+        if not access.can_submit(request.user, service):
+            raise PermissionDenied(f'Only Tourism / Operations can submit {Service(service).label.lower()} requests.')
+        serializer = SERIALIZERS[service](data=request.data)
         serializer.is_valid(raise_exception=True)
-        services.check_pnr_free(serializer.validated_data['pnr'])
-        if serializer.validated_data.get('check_only'):
+        data = serializer.validated_data
+        if service == Service.TICKET:
+            services.check_pnr_free(data['pnr'])
+        if data.get('check_only'):
             return Response({'ok': True})
-        created = services.create_ticket(serializer.validated_data, user=request.user, request=request)
+        names = data.get(serializer.names_field, []) if serializer.names_field else []
+        created = services.create_request(service, data, user=request.user, request=request, names=names)
         response = self._detail(created)
         response.status_code = 201
         return response
+
+    @action(detail=False, methods=['post'])
+    def tickets(self, request):
+        return self._submit(request, Service.TICKET)
+
+    @action(detail=False, methods=['post'])
+    def visas(self, request):
+        return self._submit(request, Service.VISA)
+
+    @action(detail=False, methods=['post'])
+    def hotels(self, request):
+        return self._submit(request, Service.HOTEL)
+
+    @action(detail=False, methods=['post'], url_path='other-services', url_name='other-services')
+    def other_services(self, request):
+        return self._submit(request, Service.OTHER)
+
+    @action(detail=False, methods=['post'], url_path='travel-packages', url_name='travel-packages')
+    def travel_packages(self, request):
+        return self._submit(request, Service.PACKAGE)
 
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
@@ -149,8 +190,8 @@ class EvidenceUploadUrlView(APIView):
     throttle_scope = 'service_request_upload'
 
     def post(self, request):
-        if not access.can_submit(request.user, Service.TICKET):
-            raise PermissionDenied('Only Tourism / Operations can submit ticket requests.')
+        if not any(access.can_submit(request.user, service) for service in Service.values):
+            raise PermissionDenied('Only Tourism / Operations can submit service requests.')
         body = EvidenceUploadSerializer(data=request.data)
         body.is_valid(raise_exception=True)
         content_type = body.validated_data['content_type'].split(';')[0].strip().lower()
@@ -173,16 +214,34 @@ class EvidenceUploadUrlView(APIView):
         return Response({'upload_url': url, 'object_key': key, 'content_type': content_type})
 
 
+# Fields the forms offer earlier values for: (service, field) -> details model.
+SUGGESTED = {
+    ('ticket', 'airline'): TicketDetails,
+    ('ticket', 'vendor'): TicketDetails,
+    ('visa', 'country'): VisaDetails,
+    ('visa', 'visa_type'): VisaDetails,
+    ('visa', 'vendor'): VisaDetails,
+    ('hotel', 'hotel_name'): HotelDetails,
+    ('hotel', 'location'): HotelDetails,
+    ('hotel', 'vendor'): HotelDetails,
+    ('other_service', 'service_type'): OtherServiceDetails,
+    ('other_service', 'provider'): OtherServiceDetails,
+    ('other_service', 'vendor'): OtherServiceDetails,
+}
+
+
 class SuggestionsView(APIView):
-    """Airlines or vendors used on earlier requests, most used first, for the form's suggestions."""
+    """Values used on earlier requests of a service, most used first, for the form's suggestions."""
 
     permission_classes = [IsAuthenticated, CanViewRequests]
 
     def get(self, request):
-        field = choice_param(request.query_params, 'field', {'airline', 'vendor'})
-        if not field:
-            raise ValidationError({'field': 'Must be airline or vendor.'})
-        queryset = TicketDetails.objects.all()
+        service = request.query_params.get('service') or 'ticket'
+        field = request.query_params.get('field') or ''
+        model = SUGGESTED.get((service, field))
+        if model is None:
+            raise ValidationError({'field': 'There are no suggestions for this field.'})
+        queryset = model.objects.all()
         search = (request.query_params.get('search') or '').strip()
         if search:
             queryset = queryset.filter(**{f'{field}__icontains': search})

@@ -4,9 +4,11 @@ import { Check } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 
-import { STEPS, type StepId } from "./model";
+import { type Step, type StepId } from "./model";
 
 type Props = {
+  /** The steps, named for the service (the third step differs). */
+  steps: Step[];
   current: StepId;
   /** The furthest step reached; any step up to it can be revisited. */
   reached: number;
@@ -18,7 +20,7 @@ type Props = {
  * go back to any of them; later ones are shown but not reachable yet. On a
  * phone it collapses to "Step 3 of 6" and a progress bar.
  */
-export function Stepper({ current, reached, onGo }: Props) {
+export function Stepper({ steps: STEPS, current, reached, onGo }: Props) {
   const index = STEPS.findIndex((step) => step.id === current);
   return (
     <nav aria-label="Request steps">

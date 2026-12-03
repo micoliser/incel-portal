@@ -3,7 +3,17 @@ from rest_framework import serializers
 from common.serializers import UserSummarySerializer
 
 from . import services
-from .models import ApprovalDecision, RequestEvent, ServiceRequest, TicketDetails
+from .models import (
+    ApprovalDecision,
+    HotelDetails,
+    OtherServiceDetails,
+    PackageComponent,
+    PackageDetails,
+    RequestEvent,
+    ServiceRequest,
+    TicketDetails,
+    VisaDetails,
+)
 
 
 def _money(value):
@@ -36,6 +46,57 @@ class TicketDetailsSerializer(serializers.ModelSerializer):
         return _money(obj.balance_commission)
 
 
+class VisaDetailsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = VisaDetails
+        fields = ['applicants', 'country', 'visa_type', 'vendor']
+
+
+class HotelDetailsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = HotelDetails
+        fields = ['guests', 'check_in', 'check_out', 'hotel_name', 'location', 'room_type', 'vendor']
+
+
+class OtherServiceDetailsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OtherServiceDetails
+        fields = ['service_type', 'provider', 'service_date', 'duration', 'vendor']
+
+
+class PackageComponentSerializer(serializers.ModelSerializer):
+    selling_price = serializers.SerializerMethodField()
+    cost_price = serializers.SerializerMethodField()
+    foreign_amount = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PackageComponent
+        fields = ['id', 'position', 'kind', 'details', 'selling_price', 'cost_price', 'foreign_amount']
+
+    def get_selling_price(self, obj):
+        return _money(obj.selling_price)
+
+    def get_cost_price(self, obj):
+        return _money(obj.cost_price)
+
+    def get_foreign_amount(self, obj):
+        return _money(obj.foreign_amount)
+
+
+class PackageDetailsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PackageDetails
+        fields = ['travellers', 'travel_start', 'travel_end', 'package_name', 'primary_vendor']
+
+
+def _details(obj, name):
+    """A request's details of one service, or None (the reverse one-to-one raises when absent)."""
+    try:
+        return getattr(obj, name)
+    except Exception:
+        return None
+
+
 class ServiceRequestListSerializer(serializers.ModelSerializer):
     submitted_by = UserSummarySerializer(read_only=True)
     selling_price = serializers.SerializerMethodField()
@@ -54,9 +115,19 @@ class ServiceRequestListSerializer(serializers.ModelSerializer):
         return _money(obj.selling_price)
 
     def _ticket(self, obj):
-        return getattr(obj, 'ticket', None)
+        return _details(obj, 'ticket') if obj.service == 'ticket' else None
 
     def get_passengers(self, obj):
+        """The people the request is for: passengers, applicants or guests."""
+        if obj.service == 'visa':
+            visa = _details(obj, 'visa')
+            return visa.applicants if visa else []
+        if obj.service == 'hotel':
+            hotel = _details(obj, 'hotel')
+            return hotel.guests if hotel else []
+        if obj.service == 'travel_package':
+            package = _details(obj, 'package')
+            return package.travellers if package else []
         ticket = self._ticket(obj)
         return ticket.passengers if ticket else []
 
@@ -75,7 +146,12 @@ class ApprovalDecisionSerializer(serializers.ModelSerializer):
 
 
 class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
-    ticket = TicketDetailsSerializer(read_only=True)
+    ticket = serializers.SerializerMethodField()
+    visa = serializers.SerializerMethodField()
+    hotel = serializers.SerializerMethodField()
+    other_service = serializers.SerializerMethodField()
+    package = serializers.SerializerMethodField()
+    components = serializers.SerializerMethodField()
     client_id = serializers.UUIDField(read_only=True)
     cost_price = serializers.SerializerMethodField()
     revenue = serializers.SerializerMethodField()
@@ -89,11 +165,36 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
 
     class Meta(ServiceRequestListSerializer.Meta):
         fields = ServiceRequestListSerializer.Meta.fields + [
-            'ticket', 'client_id', 'cost_price', 'revenue', 'foreign_currency', 'foreign_amount', 'exchange_rate',
+            'ticket', 'visa', 'hotel', 'other_service', 'package', 'components', 'client_id', 'cost_price', 'revenue', 'foreign_currency', 'foreign_amount', 'exchange_rate',
             'amount_paid', 'evidence', 'credit', 'decisions', 'closed_reason', 'completed_at', 'created_from',
             'allowed',
         ]
         read_only_fields = fields
+
+    def get_package(self, obj):
+        details = _details(obj, 'package') if obj.service == 'travel_package' else None
+        return PackageDetailsSerializer(details).data if details else None
+
+    def get_components(self, obj):
+        if obj.service != 'travel_package':
+            return []
+        return PackageComponentSerializer(obj.components.all(), many=True).data
+
+    def get_ticket(self, obj):
+        details = self._ticket(obj)
+        return TicketDetailsSerializer(details).data if details else None
+
+    def get_visa(self, obj):
+        details = _details(obj, 'visa') if obj.service == 'visa' else None
+        return VisaDetailsSerializer(details).data if details else None
+
+    def get_hotel(self, obj):
+        details = _details(obj, 'hotel') if obj.service == 'hotel' else None
+        return HotelDetailsSerializer(details).data if details else None
+
+    def get_other_service(self, obj):
+        details = _details(obj, 'other_service') if obj.service == 'other_service' else None
+        return OtherServiceDetailsSerializer(details).data if details else None
 
     def get_cost_price(self, obj):
         return _money(obj.cost_price)

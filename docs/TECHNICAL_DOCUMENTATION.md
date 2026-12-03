@@ -563,8 +563,10 @@ All paths are under `/api/v1`. Generated from the URL configuration on
 
 | Methods | Path | Notes |
 |---|---|---|
-| GET | `/service-requests` | `search` (reference, client, title, PNR), `status`, `payment_type`, `mine`, `awaiting_me` |
+| GET | `/service-requests` | `search` (reference, client, title, PNR, any passenger, applicant or guest), `service`, `status`, `payment_type`, `mine`, `awaiting_me` |
 | POST | `/service-requests/tickets` | the ticket form; 400 lists every field problem at once; `confirm_zero_revenue` when revenue is 0; `check_only` checks without saving |
+| POST | `/service-requests/visas`, `/hotels`, `/other-services` | the same as tickets, with each service's own fields; no discount, always a client |
+| POST | `/service-requests/travel-packages` | travellers, travel dates, package name, primary vendor, `components` (each a `kind` with that service's fields and its prices); errors on a component come back under `components.<n>` |
 | GET | `/service-requests/{pk}` | includes `allowed` (approve, reject, complete, cancel, copy) for the signed-in user |
 | POST | `/service-requests/{pk}/approve` | first-stage approver or ED, never the submitter |
 | POST | `/service-requests/{pk}/reject` | `{reason}` |
@@ -575,7 +577,7 @@ All paths are under `/api/v1`. Generated from the URL configuration on
 | GET | `/service-requests/awaiting-count` | requests waiting for the user's approval |
 | POST | `/service-requests/evidence-upload-url` | submitters; `{file_name, content_type, size}`; images and PDF, 5 MB |
 
-| GET | `/service-requests/suggestions` | `field=airline` or `vendor`, `search`; earlier values, most used first |
+| GET | `/service-requests/suggestions` | `service`, `field` (airline, vendor, country, visa_type, hotel_name, location, service_type, provider), `search`; earlier values, most used first |
 
 ### Notifications
 
@@ -770,11 +772,30 @@ allowlist).
 - Every create, edit and import is in the client's history and the audit log
   (`CREDIT_CLIENT_CREATED`, `CREDIT_CLIENT_UPDATED`, `CREDIT_CLIENTS_IMPORTED`).
 
-### 8.6b Service requests (tickets)
+### 8.6b Service requests
 
-- Replaces the emailed approval templates. Ticket and affiliate ticket share
-  one form (`party_type`); the other services (visa, hotel, other service,
-  travel package, refund) and part payment are not built yet.
+- Replaces the emailed approval templates. Built: ticket and affiliate ticket
+  (one form, `party_type`), visa (`VSA-`), hotel booking (`HTL-`) and other
+  service (`SVC-`). Each has exactly the fields of its Excel template
+  (`VisaDetails`, `HotelDetails`, `OtherServiceDetails`); the last three have
+  no discount section and no affiliate version, and work like tickets in every
+  other way. Hotels also have an optional room type. Not built yet: refund,
+  part payment.
+- Travel package (`PKG-`): its own fields (travellers, travel dates, package
+  name, primary vendor; `PackageDetails`) and any number of components
+  (`PackageComponent`: a flight, hotel, visa or other service), each checked
+  by the same field rules as the standalone service (`*Fields` classes in
+  `validation.py`) with its own selling and cost price. The package's prices
+  are the components' sums; the revenue rules apply to the total only. One
+  other currency for the whole package: its currency and rate are set once,
+  each component gives its amount (amount x rate must cover its own selling
+  price), and a credit client billed in that currency is charged the sum.
+  In the portal, components are filled in from the package (travellers,
+  dates, primary vendor) until those fields are changed by hand.
+- PNRs are held in `PnrClaim` (one row per PNR, for a ticket or a package
+  flight), so no two live requests share one; cancelling or rejecting frees it.
+- Each service has its own `Audience` rows; migration `service_requests/0004`
+  copied the ticket audiences to the three new services.
 - A request starts with **cash or credit**. Cash: client name typed, amount
   paid (at least the selling price) and payment evidence (image or PDF, 5 MB)
   required. Credit: an active credit client is chosen; no evidence.

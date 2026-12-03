@@ -6,19 +6,23 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import { toast } from "sonner";
 
-import { EMPTY_VALUES, valuesFrom, type TicketValues } from "@/components/service-requests/wizard/model";
+import { emptyValues, valuesFrom, type TicketValues } from "@/components/service-requests/wizard/model";
 import { TicketWizard } from "@/components/service-requests/wizard/ticket-wizard";
 import { PageErrorCard } from "@/components/page-error-card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { fetchClient } from "@/lib/api/clients";
-import { fetchRequest } from "@/lib/api/service-requests";
+import { SERVICES, fetchRequest, type ServiceKind } from "@/lib/api/service-requests";
 import { extractApiErrorMessage } from "@/lib/api-errors";
+
+const isService = (value: string | null): value is ServiceKind => value !== null && value in SERVICES;
 
 function NewRequest() {
   const router = useRouter();
-  const fromId = useSearchParams().get("from");
-  const [initial, setInitial] = useState<TicketValues | null>(fromId ? null : EMPTY_VALUES);
-  const [sourceReference, setSourceReference] = useState("");
+  const params = useSearchParams();
+  const fromId = params.get("from");
+  const serviceParam = params.get("service");
+  const chosen = isService(serviceParam) ? serviceParam : null;
+  const [copied, setCopied] = useState<{ values: TicketValues; reference: string } | null>(null);
   const [error, setError] = useState("");
 
   // "New request from this one": start from the cancelled or rejected request.
@@ -29,9 +33,7 @@ function NewRequest() {
       try {
         const source = await fetchRequest(id);
         const client = source.payment_type === "credit" && source.client_id ? await fetchClient(source.client_id) : null;
-        if (cancelled) return;
-        setSourceReference(source.reference);
-        setInitial(valuesFrom(source, client));
+        if (!cancelled) setCopied({ values: valuesFrom(source, client), reference: source.reference });
       } catch (err) {
         if (!cancelled) setError(extractApiErrorMessage(err, "The earlier request could not be loaded."));
       }
@@ -46,6 +48,8 @@ function NewRequest() {
     return <PageErrorCard title="Cannot copy that request" message={error} onRetry={() => router.refresh()} />;
   }
 
+  const initial = fromId ? copied?.values ?? null : emptyValues(chosen ?? "ticket");
+
   return (
     <div className="space-y-6 max-w-full">
       <Link
@@ -57,11 +61,11 @@ function NewRequest() {
       </Link>
 
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-foreground">New ticket request</h1>
+        <h1 className="text-2xl font-bold tracking-tight text-foreground">New service request</h1>
         <p className="mt-1 text-sm text-muted-foreground">
           {fromId
-            ? `Copied from ${sourceReference || "an earlier request"}. Change what was wrong, then submit.`
-            : "Six short steps. You can go back to any step you have done."}
+            ? `Copied from ${copied?.reference ?? "an earlier request"}. Change what was wrong, then submit.`
+            : "Seven short steps, starting with the service. You can go back to any step you have done."}
         </p>
       </div>
 
@@ -69,6 +73,7 @@ function NewRequest() {
         <TicketWizard
           initial={initial}
           createdFrom={fromId}
+          serviceChosen={Boolean(chosen)}
           onSubmitted={(created) => {
             toast.success(
               created.status === "pending_approval" ? `${created.reference} sent for approval.` : `${created.reference} submitted.`,

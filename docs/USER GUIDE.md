@@ -346,32 +346,42 @@ to them under My Assets.
 - View a dedicated list of all physical assets (laptops, phones, etc.) assigned to you
 - Review assignment dates and item details
 
-### SERVICE REQUESTS (TICKETS)
+### SERVICE REQUESTS
 
-Ticket requests replace the approval emails. Open Service Requests in the
-sidebar; the Requests tab lists every request.
+Service requests replace the approval emails for tickets, visas, hotel
+bookings and other services (car hire, insurance, certificates and so on).
+Open Service Requests in the sidebar; the Requests tab lists every request and
+can be filtered by service.
 
 Who can do what: Tourism Operations submits. Tourism Internal Control, Tourism
 Accounts, the Tourism manager, the ED and the MD can see every request.
 
 **Submitting a ticket request (Tourism Operations):**
 
-Click "New request". The request is made in six short steps; the step list at
+Click "New request". The request is made in seven short steps; the step list at
 the top shows where you are, and you can go back to any step you have done
 (with Back, the browser's back button, or by clicking the step). A summary of
 the request stays beside every step.
 
-1. **Payment type:** Cash or Credit.
-2. **Client:** for credit, search for and pick the credit client (its limit,
+1. **Service:** Ticket, Visa, Hotel booking, Other service or Travel package.
+2. **Payment type:** Cash or Credit.
+3. **Client:** for credit, search for and pick the credit client (its limit,
    use and balance are shown); for cash, type the client's name. Choose Client
    or Affiliate; affiliates need the full discount section.
-3. **Passengers & flight.**
-4. **Pricing:** the discount (when the airline gives a commission), the selling
+4. **Details:** passengers and flight, applicants and visa, guests and hotel,
+   or the service, depending on the service.
+5. **Pricing:** the discount (when the airline gives a commission), the selling
    and cost prices, and any amount in another currency. Revenue is worked out.
-5. **Payment:** for cash, the amount received and the payment evidence (an
+6. **Payment:** for cash, the amount received and the payment evidence (an
    image or a PDF); for credit, a bar shows what the request takes from the
    client's credit.
-6. **Review & submit:** check everything, change any section, then submit.
+7. **Review & submit:** check everything, change any section, then submit.
+
+**Travel packages:** step 4 is the package itself (travellers, travel dates,
+package name, the primary vendor, and the other currency for the whole
+package). Step 5 is where you add its flights, hotels, visas and other
+services, each with its prices. Travellers, dates and the primary vendor are
+filled in for each one; you can change them. The totals are worked out.
 
 Each step is checked before you continue. If the server still refuses
 something (for example a PNR already used), you are taken back to that step.

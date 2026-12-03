@@ -60,6 +60,13 @@ class RequestTestBase(BaseAPITestCase):
         audience('first_approval', 'unit_supervisor', unit=self.operations)
         audience('first_approval', 'department_manager', department=self.tourism)
         audience('final_approval', 'role', role=self.role_ed)
+        # Visas, hotels and other services involve the same people (migration 0004 copies them).
+        for row in list(Audience.objects.filter(service='ticket')):
+            for service in ('visa', 'hotel', 'other_service', 'travel_package'):
+                Audience.objects.create(
+                    service=service, purpose=row.purpose, kind=row.kind,
+                    unit=row.unit, department=row.department, role=row.role,
+                )
 
         self.client_ngn = CreditClient.objects.create(
             name='Beamco', tin='12345678', credit_limit=Decimal('1000000'), credit_utilization=Decimal('200000'),
@@ -378,10 +385,14 @@ class NotificationTests(RequestTestBase):
         self.as_user(self.controller)
         self.assertEqual(self.client.get(BASE, {'payment_type': 'credit'}).data['count'], 1)
         self.assertEqual(self.client.get(BASE, {'search': 'qwe123'}).data['count'], 1)
-        self.assertEqual(self.client.get(BASE, {'status': 'submitted'}).data['count'], 2)
+        # Any passenger, not only the first one shown in the title.
+        self.submit(self.ticket(pnr='PAX123', passengers=['FIRST/ONE', 'SECOND/PERSON'], evidence=self.evidence(key='p.pdf')))
+        self.as_user(self.controller)
+        self.assertEqual(self.client.get(BASE, {'search': 'second/pers'}).data['count'], 1)
+        self.assertEqual(self.client.get(BASE, {'status': 'submitted'}).data['count'], 3)
         self.assertEqual(self.client.get(BASE, {'status': 'nope'}).status_code, 400)
         suggestions = self.client.get(f'{BASE}/suggestions', {'field': 'airline', 'search': 'air'}).data
-        self.assertEqual(suggestions['results'], ['AIR PEACE', 'ENUGU AIR'])
+        self.assertEqual(suggestions['results'], ['ENUGU AIR', 'AIR PEACE'])  # most used first
 
 
 class TitleTests(BaseAPITestCase):
@@ -391,3 +402,201 @@ class TitleTests(BaseAPITestCase):
             '[TICKET] Client: [AFRIWINGS_STELLA | Amount: ₦149,300.50]',
         )
         self.assertEqual(date(2026, 1, 1).year, 2026)
+
+
+class OtherServicesTests(RequestTestBase):
+    """Visa, hotel and other-service requests: their own fields, the shared flow."""
+
+    def common(self, **overrides):
+        data = {
+            'payment_type': 'cash', 'client_name': 'PRIVATE', 'selling_price': '12000', 'cost_price': '6324.80',
+            'amount_paid': '12000', 'evidence': self.evidence(key=f'{overrides.pop("key", "x")}.pdf'),
+        }
+        data.update(overrides)
+        return {key: value for key, value in data.items() if value is not ...}
+
+    def post(self, path, data, user=None):
+        self.as_user(user or self.agent)
+        return self.client.post(f'{BASE}/{path}', data, format='json')
+
+    def test_visa(self):
+        response = self.post('visas', self.common(
+            key='v', applicants=['KEHINDE/SEGUN JOEL', 'KEHINDE/ADA'], country='United Kingdom',
+            visa_type='Standard visitor', vendor='VFS',
+        ))
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertRegex(response.data['reference'], r'^VSA-\d{4}-00001$')
+        self.assertEqual(response.data['title'], '[VISA] Client: [PRIVATE_KEHINDE/SEGUN JOEL +1 | Amount: ₦12,000]')
+        self.assertEqual(response.data['visa']['country'], 'United Kingdom')
+        self.assertIsNone(response.data['ticket'])
+        self.assertEqual(response.data['revenue'], '5675.20')
+        # No discount and no affiliate: the cost price is required, the party is always a client.
+        details = self.post('visas', self.common(key='v2', applicants=[], country='', visa_type='', vendor='',
+                                                 cost_price=..., party_type='affiliate')).data['error']['details']
+        self.assertEqual({'applicants', 'country', 'visa_type', 'vendor', 'cost_price'} - set(details), set())
+
+    def test_hotel(self):
+        details = self.post('hotels', self.common(
+            key='h', guests=['A'], check_in='2026-10-10', check_out='2026-10-05', hotel_name='Avenue Suites',
+            location='Lagos, Nigeria', vendor='Hotels.ng',
+        )).data['error']['details']
+        self.assertEqual(details['check_out'][0], 'Check-out must be after check-in.')
+        response = self.post('hotels', self.common(
+            key='h', guests=['KEHINDE/SEGUN JOEL'], check_in='2026-10-05', check_out='2026-10-10',
+            hotel_name='Avenue Suites', location='Lagos, Nigeria', vendor='Hotels.ng',
+        ))
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertRegex(response.data['reference'], r'^HTL-')
+        self.assertEqual(response.data['hotel']['location'], 'Lagos, Nigeria')
+
+    def test_other_service_on_credit_over_the_limit(self):
+        response = self.post('other-services', {
+            'payment_type': 'credit', 'client_id': str(self.client_ngn.id), 'service_type': 'Travel insurance',
+            'provider': 'AXA', 'service_date': '2026-10-01', 'duration': '30 days', 'vendor': 'AXA Mansard',
+            'selling_price': '900000', 'cost_price': '850000',
+        })
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertRegex(response.data['reference'], r'^SVC-')
+        self.assertEqual(response.data['title'], '[SERVICE] Client: [Beamco | Amount: ₦900,000]')
+        self.assertEqual((response.data['status'], response.data['approval_stage']), ('pending_approval', 'first'))
+        self.assertEqual(response.data['other_service']['duration'], '30 days')
+        # The same approvers as tickets, and it shows under their approvals.
+        self.as_user(self.sales_head)
+        self.assertEqual(self.client.get(BASE, {'awaiting_me': 'true'}).data['count'], 1)
+        self.assertEqual(self.client.post(f'{BASE}/{response.data["id"]}/approve').data['approval_stage'], 'final')
+
+    def test_filter_search_and_suggestions_by_service(self):
+        self.post('visas', self.common(key='a', applicants=['ZARA/ONE', 'YUSUF/TWO'], country='Ghana', visa_type='Tourist', vendor='VFS'))
+        self.submit(self.ticket())
+        self.as_user(self.controller)
+        self.assertEqual(self.client.get(BASE, {'service': 'visa'}).data['count'], 1)
+        self.assertEqual(self.client.get(BASE, {'search': 'yusuf'}).data['count'], 1)  # second applicant
+        self.assertEqual(self.client.get(f'{BASE}/suggestions', {'service': 'visa', 'field': 'country'}).data['results'], ['Ghana'])
+        self.assertEqual(self.client.get(f'{BASE}/suggestions', {'service': 'visa', 'field': 'airline'}).status_code, 400)
+
+    def test_only_submitters_of_that_service(self):
+        Audience.objects.filter(service='hotel', purpose='submit').delete()
+        response = self.post('hotels', self.common(
+            key='h', guests=['A'], check_in='2026-10-05', check_out='2026-10-06', hotel_name='X', location='Y', vendor='Z',
+        ))
+        self.assertEqual(response.status_code, 403)
+
+
+class TravelPackageTests(RequestTestBase):
+    def flight(self, **overrides):
+        data = {
+            'kind': 'ticket', 'passengers': ['LADI ADUWAK'], 'airline': 'VALUEJET', 'pnr': 'MJJGRN',
+            'departure_date': '2026-09-08', 'return_date': '2026-09-09', 'route': 'abv-los-abv', 'vendor': 'INCEL/KIU',
+            'selling_price': '328000', 'cost_price': '322998',
+        }
+        data.update(overrides)
+        return data
+
+    def hotel(self, **overrides):
+        data = {
+            'kind': 'hotel', 'guests': ['LADI ADUWAK'], 'check_in': '2026-09-08', 'check_out': '2026-09-09',
+            'hotel_name': 'Avenue Suites', 'location': 'Lagos, Nigeria', 'room_type': 'Deluxe', 'vendor': 'Hotels.ng',
+            'selling_price': '175000', 'cost_price': '165000',
+        }
+        data.update(overrides)
+        return data
+
+    def package(self, components=None, **overrides):
+        data = {
+            'payment_type': 'cash', 'client_name': 'LADI ADUWAK', 'travellers': ['LADI ADUWAK'],
+            'travel_start': '2026-09-08', 'travel_end': '2026-09-09', 'package_name': 'Abuja weekend',
+            'primary_vendor': 'INCEL', 'components': components if components is not None else [self.flight(), self.hotel()],
+            'amount_paid': '503000', 'evidence': self.evidence(key='pkg.pdf'),
+        }
+        data.update(overrides)
+        return {key: value for key, value in data.items() if value is not ...}
+
+    def post(self, data, user=None):
+        self.as_user(user or self.agent)
+        return self.client.post(f'{BASE}/travel-packages', data, format='json')
+
+    def test_the_excel_example(self):
+        response = self.post(self.package())
+        self.assertEqual(response.status_code, 201, response.data)
+        data = response.data
+        self.assertRegex(data['reference'], r'^PKG-\d{4}-00001$')
+        self.assertEqual(data['title'], '[TRAVEL PACKAGE] Client: [LADI ADUWAK_LADI ADUWAK | Amount: ₦503,000]')
+        # Totals from the components, as in the Excel: 503,000 / 487,998 / 15,002.
+        self.assertEqual((data['selling_price'], data['cost_price'], data['revenue']), ('503000.00', '487998.00', '15002.00'))
+        self.assertEqual([c['kind'] for c in data['components']], ['ticket', 'hotel'])
+        self.assertEqual(data['components'][0]['details']['route'], 'ABV-LOS-ABV')
+        self.assertEqual(data['components'][1]['details']['room_type'], 'Deluxe')
+        self.assertEqual(data['package']['primary_vendor'], 'INCEL')
+        # The package's flight holds its PNR: a ticket cannot use it.
+        self.assertEqual(self.submit(self.ticket(pnr='MJJGRN', evidence=self.evidence(key='t.pdf'))).status_code, 400)
+
+    def test_every_problem_is_on_its_component(self):
+        details = self.post(self.package(components=[
+            self.flight(pnr='x', route='LOS ABV'), self.hotel(check_out='2026-09-01'), {'kind': 'visa'},
+        ])).data['error']['details']
+        components = details['components']
+        self.assertEqual(set(components['0']), {'pnr', 'route'})
+        self.assertIn('check_out', components['1'])
+        self.assertEqual({'applicants', 'country', 'visa_type', 'vendor', 'selling_price', 'cost_price'} - set(components['2']), set())
+        details = self.post(self.package(components=[], travel_end='2026-09-01')).data['error']['details']
+        self.assertIn('components', details)
+        self.assertIn('travel_end', details)
+
+    def test_pnr_twice_in_one_package(self):
+        components = self.post(self.package(components=[self.flight(), self.flight(selling_price='1', cost_price='1')])).data['error']['details']['components']
+        self.assertIn('Flight 1', components['1']['pnr'][0])
+
+    def test_revenue_rules_on_the_total_only(self):
+        # The hotel is sold at a loss, but the package still makes money.
+        response = self.post(self.package(components=[
+            self.flight(selling_price='300000', cost_price='200000'), self.hotel(selling_price='100000', cost_price='150000'),
+        ], amount_paid='400000'))
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['revenue'], '50000.00')
+        details = self.post(self.package(components=[self.hotel(selling_price='100', cost_price='150')], amount_paid='100')).data['error']['details']
+        self.assertIn('selling_price', details)
+
+    def test_one_other_currency_for_the_whole_package(self):
+        hotel = self.hotel(foreign_amount='100')
+        details = self.post(self.package(
+            components=[self.flight(), hotel], foreign_currency='USD', exchange_rate='1500',
+        )).data['error']['details']['components']
+        self.assertIn('foreign_amount', details['0'])  # every component needs its amount
+        self.assertIn('less than its selling price', details['1']['foreign_amount'][0])  # 100 x 1500 < 175,000
+        response = self.post(self.package(
+            components=[self.flight(foreign_amount='219'), self.hotel(foreign_amount='117')],
+            foreign_currency='usd', exchange_rate='1500',
+        ))
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual((response.data['foreign_currency'], response.data['foreign_amount']), ('USD', '336.00'))
+
+    def test_credit_client_in_usd_is_charged_the_sum(self):
+        response = self.post(self.package(
+            payment_type='credit', client_id=str(self.client_usd.id), client_name=..., amount_paid=..., evidence=...,
+            components=[self.flight(foreign_amount='219'), self.hotel(foreign_amount='117')], exchange_rate='1500',
+        ))
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['credit']['requested_amount'], '336.00')
+        self.client_usd.refresh_from_db()
+        self.assertEqual(self.client_usd.credit_utilization, Decimal('336.00'))
+
+    def test_cancelling_frees_the_flight_pnrs(self):
+        created = self.post(self.package()).data
+        self.client.post(f'{BASE}/{created["id"]}/cancel', {'reason': 'Trip moved'}, format='json')
+        self.assertEqual(self.submit(self.ticket(pnr='MJJGRN', evidence=self.evidence(key='t2.pdf'))).status_code, 201)
+
+    def test_search_by_traveller_and_component_pnr(self):
+        self.post(self.package(travellers=['LADI ADUWAK', 'SECOND TRAVELLER']))
+        self.as_user(self.controller)
+        self.assertEqual(self.client.get(BASE, {'search': 'second trav'}).data['count'], 1)
+        self.assertEqual(self.client.get(BASE, {'search': 'mjjgrn'}).data['count'], 1)
+        self.assertEqual(self.client.get(BASE, {'service': 'travel_package'}).data['count'], 1)
+
+    def test_standalone_hotel_keeps_its_room_type(self):
+        self.as_user(self.agent)
+        hotel = {k: v for k, v in self.hotel().items() if k != 'kind'}
+        response = self.client.post(f'{BASE}/hotels', {
+            **hotel, 'payment_type': 'cash', 'client_name': 'X', 'amount_paid': '175000', 'evidence': self.evidence(key='h.pdf'),
+        }, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['hotel']['room_type'], 'Deluxe')

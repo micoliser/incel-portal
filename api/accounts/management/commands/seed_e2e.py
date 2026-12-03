@@ -593,7 +593,7 @@ class Seeder:
     # ------------------------------------------------------------------
 
     def seed_service_requests(self):
-        """Who takes part in ticket requests (no requests are seeded): Logistics
+        """Who takes part in service requests (no requests are seeded): Logistics
         submits; Wale, Sam, Mary and the ED are told; Sam or Mary gives the
         first approval and the ED the final one."""
         from service_requests.models import Audience
@@ -608,5 +608,7 @@ class Seeder:
             ('first_approval', 'department_manager', {'department': self.dept_ops}),
             ('final_approval', 'role', {'role': self.role_ed}),
         ]
-        for purpose, kind, target in rows:
-            Audience.objects.create(service='ticket', purpose=purpose, kind=kind, **target)
+        # Visas, hotels and other services involve the same people as tickets.
+        for service in ('ticket', 'visa', 'hotel', 'other_service', 'travel_package'):
+            for purpose, kind, target in rows:
+                Audience.objects.create(service=service, purpose=purpose, kind=kind, **target)

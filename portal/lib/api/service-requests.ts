@@ -1,6 +1,18 @@
 import { apiClient } from "@/lib/api-client";
 import type { Paginated, UserSummary } from "@/lib/api/types";
 
+export type ServiceKind = "ticket" | "visa" | "hotel" | "other_service" | "travel_package";
+/** What a travel package can contain: the other four services. */
+export type ComponentKind = Exclude<ServiceKind, "travel_package">;
+
+export const SERVICES: Record<ServiceKind, { label: string; noun: string; endpoint: string; done: string }> = {
+  ticket: { label: "Ticket", noun: "ticket", endpoint: "tickets", done: "Ticket issued" },
+  visa: { label: "Visa", noun: "visa", endpoint: "visas", done: "Visa issued" },
+  hotel: { label: "Hotel booking", noun: "hotel booking", endpoint: "hotels", done: "Hotel booked" },
+  other_service: { label: "Other service", noun: "service", endpoint: "other-services", done: "Service delivered" },
+  travel_package: { label: "Travel package", noun: "travel package", endpoint: "travel-packages", done: "Completed" },
+};
+
 export type RequestStatus = "submitted" | "pending_approval" | "approved" | "rejected" | "completed" | "cancelled";
 export type PaymentType = "cash" | "credit";
 export type PartyType = "client" | "affiliate";
@@ -33,7 +45,7 @@ export type Evidence = { object_key: string; file_name: string; content_type: st
 
 export type ServiceRequestSummary = {
   id: string;
-  service: "ticket";
+  service: ServiceKind;
   reference: string;
   title: string;
   status: RequestStatus;
@@ -42,6 +54,7 @@ export type ServiceRequestSummary = {
   party_type: PartyType;
   client_name: string;
   selling_price: string;
+  /** The people it is for: passengers, applicants or guests (empty for other services). */
   passengers: string[];
   pnr: string;
   submitted_by: UserSummary;
@@ -63,8 +76,50 @@ export type TicketDetails = {
   balance_commission: string | null;
 };
 
+export type VisaDetails = { applicants: string[]; country: string; visa_type: string; vendor: string };
+export type HotelDetails = {
+  guests: string[];
+  check_in: string;
+  check_out: string;
+  hotel_name: string;
+  location: string;
+  room_type: string;
+  vendor: string;
+};
+export type OtherServiceDetails = {
+  service_type: string;
+  provider: string;
+  service_date: string;
+  duration: string;
+  vendor: string;
+};
+
+export type PackageDetails = {
+  travellers: string[];
+  travel_start: string;
+  travel_end: string | null;
+  package_name: string;
+  primary_vendor: string;
+};
+
+export type PackageComponent = {
+  id: string;
+  position: number;
+  kind: ComponentKind;
+  /** That service's own fields, as on a standalone request of it. */
+  details: Record<string, string | string[] | null>;
+  selling_price: string;
+  cost_price: string;
+  foreign_amount: string | null;
+};
+
 export type ServiceRequestDetail = ServiceRequestSummary & {
-  ticket: TicketDetails;
+  ticket: TicketDetails | null;
+  visa: VisaDetails | null;
+  hotel: HotelDetails | null;
+  other_service: OtherServiceDetails | null;
+  package: PackageDetails | null;
+  components: PackageComponent[];
   client_id: string | null;
   cost_price: string;
   revenue: string;
@@ -103,23 +158,47 @@ export type RequestEvent = {
   created_at: string;
 };
 
-/** What the ticket form sends. Amounts are text, as typed (commas removed). */
-export type TicketPayload = {
+/** What a request form sends. Amounts are text, as typed (commas removed). */
+export type RequestPayload = {
   payment_type: PaymentType;
-  party_type: PartyType;
+  party_type?: PartyType;
   client_id?: string | null;
   client_name?: string;
-  passengers: string[];
-  airline: string;
-  pnr: string;
-  departure_date: string;
+  // Ticket
+  passengers?: string[];
+  airline?: string;
+  pnr?: string;
+  departure_date?: string;
   return_date?: string | null;
-  route: string;
-  vendor: string;
+  route?: string;
+  // Visa
+  applicants?: string[];
+  country?: string;
+  visa_type?: string;
+  // Hotel
+  guests?: string[];
+  check_in?: string;
+  check_out?: string;
+  hotel_name?: string;
+  location?: string;
+  room_type?: string;
+  // Other service
+  service_type?: string;
+  provider?: string;
+  service_date?: string;
+  duration?: string;
+  // Travel package
+  travellers?: string[];
+  travel_start?: string;
+  travel_end?: string | null;
+  package_name?: string;
+  primary_vendor?: string;
+  components?: Array<Record<string, unknown>>;
+  vendor?: string;
   published_fare?: string | null;
   net_commission?: string | null;
   commission_given?: string | null;
-  selling_price: string;
+  selling_price?: string;
   cost_price?: string | null;
   confirm_zero_revenue?: boolean;
   foreign_currency?: string;
@@ -152,8 +231,8 @@ export async function fetchAwaitingCount() {
   return response.data.count;
 }
 
-export async function submitTicket(payload: TicketPayload) {
-  const response = await apiClient.post<ServiceRequestDetail>("/service-requests/tickets", payload);
+export async function submitRequest(service: ServiceKind, payload: RequestPayload) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${SERVICES[service].endpoint}`, payload);
   return response.data;
 }
 
@@ -182,9 +261,19 @@ export async function evidenceLink(id: string) {
   return response.data.url;
 }
 
-export async function fetchSuggestions(field: "airline" | "vendor", search: string, page = 1) {
+export type SuggestedField =
+  | "airline"
+  | "vendor"
+  | "country"
+  | "visa_type"
+  | "hotel_name"
+  | "location"
+  | "service_type"
+  | "provider";
+
+export async function fetchSuggestions(service: ServiceKind, field: SuggestedField, search: string, page = 1) {
   const response = await apiClient.get<Paginated<string>>("/service-requests/suggestions", {
-    params: { field, search, page },
+    params: { service, field, search, page },
   });
   return response.data;
 }

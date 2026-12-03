@@ -17,7 +17,7 @@ export default function RequestsPage() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-foreground">Requests</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Every ticket request, from submission to issue. Open one to see its details and history.
+            Every ticket, visa, hotel and other service request, from submission to completion. Open one to see its details and history.
           </p>
         </div>
         {canSubmit ? (

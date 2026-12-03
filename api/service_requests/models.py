@@ -5,8 +5,9 @@ credit request that would take the client below zero, which needs two
 approvals (first stage, then the ED). The submitter marks it completed once
 the service is delivered (for a ticket: once it is issued).
 
-Only tickets exist so far (client and affiliate tickets share one form). Each
-service has its own details model (TicketDetails) next to the shared
+Tickets (client and affiliate tickets share one form), visas, hotel bookings
+and other services exist so far. Each service has its own details model, with
+exactly the fields of its approval email template, next to the shared
 ServiceRequest.
 """
 
@@ -22,11 +23,19 @@ MONEY = {'max_digits': 18, 'decimal_places': 2}
 
 class Service(models.TextChoices):
     TICKET = 'ticket', 'Ticket'
+    VISA = 'visa', 'Visa'
+    HOTEL = 'hotel', 'Hotel booking'
+    OTHER = 'other_service', 'Other service'
+    PACKAGE = 'travel_package', 'Travel package'
 
 
 # Reference prefix and title label for each service: TKT-2026-00042, [TICKET].
 SERVICE_CODES = {
     Service.TICKET: ('TKT', 'TICKET'),
+    Service.VISA: ('VSA', 'VISA'),
+    Service.HOTEL: ('HTL', 'HOTEL'),
+    Service.OTHER: ('SVC', 'SERVICE'),
+    Service.PACKAGE: ('PKG', 'TRAVEL PACKAGE'),
 }
 
 
@@ -193,6 +202,97 @@ class TicketDetails(models.Model):
 
     def __str__(self):
         return f'{self.pnr} ({self.route})'
+
+
+class VisaDetails(models.Model):
+    request = models.OneToOneField(ServiceRequest, on_delete=models.CASCADE, primary_key=True, related_name='visa')
+    applicants = models.JSONField(default=list)
+    country = models.CharField(max_length=100)
+    visa_type = models.CharField(max_length=100)
+    vendor = models.CharField(max_length=150)
+
+    def __str__(self):
+        return f'{self.country} {self.visa_type}'
+
+
+class HotelDetails(models.Model):
+    request = models.OneToOneField(ServiceRequest, on_delete=models.CASCADE, primary_key=True, related_name='hotel')
+    guests = models.JSONField(default=list)
+    check_in = models.DateField()
+    check_out = models.DateField()
+    hotel_name = models.CharField(max_length=150)
+    location = models.CharField('Location (city, country)', max_length=150)
+    room_type = models.CharField(max_length=150, blank=True)
+    vendor = models.CharField('Vendor / booking platform', max_length=150)
+
+    def __str__(self):
+        return f'{self.hotel_name}, {self.location}'
+
+
+class OtherServiceDetails(models.Model):
+    request = models.OneToOneField(ServiceRequest, on_delete=models.CASCADE, primary_key=True, related_name='other_service')
+    service_type = models.CharField(max_length=100)
+    provider = models.CharField('Service provider / company', max_length=150)
+    service_date = models.DateField()
+    duration = models.CharField(max_length=100)
+    vendor = models.CharField('Vendor / supplier', max_length=150)
+
+    def __str__(self):
+        return self.service_type
+
+
+class PackageDetails(models.Model):
+    """The travel package template's own part: who travels, when, and the package."""
+
+    request = models.OneToOneField(ServiceRequest, on_delete=models.CASCADE, primary_key=True, related_name='package')
+    travellers = models.JSONField(default=list)
+    travel_start = models.DateField()
+    travel_end = models.DateField(null=True, blank=True)
+    package_name = models.CharField('Package name / description', max_length=200)
+    primary_vendor = models.CharField('Primary vendor / coordinator', max_length=150)
+
+    def __str__(self):
+        return self.package_name
+
+
+class PackageComponent(models.Model):
+    """One flight, hotel, visa or other service in a travel package. `details`
+    holds that service's own fields, checked by the same rules as a standalone
+    request of it (service_requests/validation.py)."""
+
+    class Kind(models.TextChoices):
+        TICKET = 'ticket', 'Flight'
+        HOTEL = 'hotel', 'Hotel'
+        VISA = 'visa', 'Visa'
+        OTHER = 'other_service', 'Other service'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    request = models.ForeignKey(ServiceRequest, on_delete=models.CASCADE, related_name='components')
+    position = models.PositiveSmallIntegerField()
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    details = models.JSONField(default=dict)
+    selling_price = models.DecimalField(**MONEY)
+    cost_price = models.DecimalField(**MONEY)
+    # In the package's other currency, when it uses one.
+    foreign_amount = models.DecimalField(**MONEY, null=True, blank=True)
+
+    class Meta:
+        ordering = ['request', 'position']
+
+    def __str__(self):
+        return f'{self.get_kind_display()} {self.position + 1}'
+
+
+class PnrClaim(models.Model):
+    """A PNR held by a live request (a ticket, or a flight in a package). One
+    row per PNR, so two live requests can never share one; the row goes when
+    its request is cancelled or rejected."""
+
+    pnr = models.CharField('PNR', max_length=8, primary_key=True)
+    request = models.ForeignKey(ServiceRequest, on_delete=models.CASCADE, related_name='pnr_claims')
+
+    def __str__(self):
+        return self.pnr
 
 
 class ApprovalDecision(CreatedAtModel):

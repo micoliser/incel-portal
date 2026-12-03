@@ -25,6 +25,12 @@ from notifications.services import create_notification
 from . import access
 from .models import (
     SERVICE_CODES,
+    PackageComponent,
+    PackageDetails,
+    PnrClaim,
+    HotelDetails,
+    OtherServiceDetails,
+    VisaDetails,
     ApprovalDecision,
     Audience,
     ReferenceCounter,
@@ -33,7 +39,7 @@ from .models import (
     ServiceRequest,
     TicketDetails,
 )
-from .validation import EVIDENCE_MAX_BYTES, EVIDENCE_TYPES
+from .validation import COMPONENT_DETAIL_FIELDS, EVIDENCE_MAX_BYTES, EVIDENCE_TYPES
 
 logger = logging.getLogger(__name__)
 Status = ServiceRequest.Status
@@ -110,9 +116,78 @@ def _check_evidence(evidence, user):
 
 # Creating ------------------------------------------------------------------
 
+def _save_details(service, service_request, data):
+    """Each service's own fields, exactly as its approval template has them."""
+    if service == Service.TICKET:
+        TicketDetails.objects.create(
+            request=service_request,
+            passengers=data['passengers'],
+            airline=data['airline'],
+            pnr=data['pnr'],
+            active_pnr=data['pnr'],
+            departure_date=data['departure_date'],
+            return_date=data.get('return_date'),
+            route=data['route'],
+            vendor=data['vendor'],
+            published_fare=data.get('published_fare'),
+            net_commission=data.get('net_commission'),
+            commission_given=data.get('commission_given'),
+            balance_commission=data.get('balance_commission'),
+        )
+        PnrClaim.objects.create(pnr=data['pnr'], request=service_request)
+    elif service == Service.VISA:
+        VisaDetails.objects.create(
+            request=service_request, applicants=data['applicants'], country=data['country'],
+            visa_type=data['visa_type'], vendor=data['vendor'],
+        )
+    elif service == Service.HOTEL:
+        HotelDetails.objects.create(
+            request=service_request, guests=data['guests'], check_in=data['check_in'], check_out=data['check_out'],
+            hotel_name=data['hotel_name'], location=data['location'], room_type=data.get('room_type', ''),
+            vendor=data['vendor'],
+        )
+    elif service == Service.OTHER:
+        OtherServiceDetails.objects.create(
+            request=service_request, service_type=data['service_type'], provider=data['provider'],
+            service_date=data['service_date'], duration=data['duration'], vendor=data['vendor'],
+        )
+    elif service == Service.PACKAGE:
+        PackageDetails.objects.create(
+            request=service_request, travellers=data['travellers'], travel_start=data['travel_start'],
+            travel_end=data.get('travel_end'), package_name=data['package_name'], primary_vendor=data['primary_vendor'],
+        )
+        for position, (kind, values) in enumerate(data['components']):
+            details = {name: _json(values.get(name)) for name in COMPONENT_DETAIL_FIELDS[kind]}
+            if kind == 'ticket':
+                details['balance_commission'] = _json(values.get('balance_commission'))
+            PackageComponent.objects.create(
+                request=service_request, position=position, kind=kind, details=details,
+                selling_price=values['selling_price'], cost_price=values['cost_price'],
+                foreign_amount=values.get('foreign_amount'),
+            )
+            if kind == 'ticket':
+                PnrClaim.objects.create(pnr=values['pnr'], request=service_request)
+
+
+def _json(value):
+    """A component detail as stored: dates as YYYY-MM-DD, amounts as text with 2 decimals."""
+    if value is None:
+        return None
+    if hasattr(value, 'isoformat'):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return f'{value:.2f}'
+    return value
+
+
 def create_ticket(data, *, user, request=None):
-    if not access.can_submit(user, Service.TICKET):
-        raise PermissionDenied('Only Tourism / Operations can submit ticket requests.')
+    return create_request(Service.TICKET, data, user=user, request=request, names=data['passengers'])
+
+
+def create_request(service, data, *, user, names, request=None):
+    """Save a checked request of any service: its credit check, details, history, audit and notices."""
+    if not access.can_submit(user, service):
+        raise PermissionDenied(f'Only Tourism / Operations can submit {Service(service).label.lower()} requests.')
     evidence = _check_evidence(data['evidence'], user) if data.get('evidence') else None
 
     source = None
@@ -124,9 +199,9 @@ def create_ticket(data, *, user, request=None):
     try:
         with transaction.atomic():
             fields = dict(
-                service=Service.TICKET,
-                reference=next_reference(Service.TICKET),
-                title=request_title(Service.TICKET, data['client_name'], data['passengers'], data['selling_price']),
+                service=service,
+                reference=next_reference(service),
+                title=request_title(service, data['client_name'], names, data['selling_price']),
                 payment_type=data['payment_type'],
                 party_type=data['party_type'],
                 client_name=data['client_name'],
@@ -160,21 +235,7 @@ def create_ticket(data, *, user, request=None):
                     fields.update(status=Status.PENDING_APPROVAL, approval_stage=ServiceRequest.ApprovalStage.FIRST)
 
             service_request = ServiceRequest.objects.create(**fields)
-            TicketDetails.objects.create(
-                request=service_request,
-                passengers=data['passengers'],
-                airline=data['airline'],
-                pnr=data['pnr'],
-                active_pnr=data['pnr'],
-                departure_date=data['departure_date'],
-                return_date=data.get('return_date'),
-                route=data['route'],
-                vendor=data['vendor'],
-                published_fare=data.get('published_fare'),
-                net_commission=data.get('net_commission'),
-                commission_given=data.get('commission_given'),
-                balance_commission=data.get('balance_commission'),
-            )
+            _save_details(service, service_request, data)
             if client and service_request.status == Status.SUBMITTED:
                 _move_utilization(
                     client.pk, service_request.requested_amount, user=user,
@@ -192,14 +253,23 @@ def create_ticket(data, *, user, request=None):
             _audit(service_request, AuditAction.SERVICE_REQUEST_SUBMITTED, request, user)
             notify(service_request, 'approval_needed' if pending else 'submitted', actor=user)
     except IntegrityError:
-        if TicketDetails.objects.filter(active_pnr=data['pnr']).exists():
+        # Another request took one of the PNRs while this one was being saved.
+        if service == Service.TICKET and PnrClaim.objects.filter(pnr=data['pnr']).exists():
             raise ValidationError({'pnr': ['Another request already uses this PNR.']})
+        if service == Service.PACKAGE:
+            taken = {
+                str(index): {'pnr': ['Another request already uses this PNR.']}
+                for index, (kind, values) in enumerate(data['components'])
+                if kind == 'ticket' and PnrClaim.objects.filter(pnr=values['pnr']).exists()
+            }
+            if taken:
+                raise ValidationError({'components': taken})
         raise
     return service_request
 
 
 def check_pnr_free(pnr):
-    if TicketDetails.objects.filter(active_pnr=pnr).exists():
+    if PnrClaim.objects.filter(pnr=pnr).exists():
         raise ValidationError({'pnr': ['Another request already uses this PNR.']})
 
 
@@ -325,7 +395,9 @@ def cancel(service_request, *, user, reason, request=None):
 
 
 def _free_pnr(service_request):
+    """A cancelled or rejected request gives up its PNRs (its ticket's or its package's flights')."""
     TicketDetails.objects.filter(request=service_request).update(active_pnr=None)
+    PnrClaim.objects.filter(request=service_request).delete()
 
 
 def _audit(service_request, action, request, user, **extra):
@@ -411,7 +483,7 @@ def notify(service_request, event, *, actor):
 
 
 def email_context(service_request):
-    ticket = getattr(service_request, 'ticket', None)
+    ticket = getattr(service_request, 'ticket', None) if service_request.service == Service.TICKET else None
     rows = [
         ('Reference', service_request.reference),
         ('Status', service_request.get_status_display()),
@@ -427,6 +499,7 @@ def email_context(service_request):
                 + (f' – {ticket.return_date.strftime("%d %b %Y")}' if ticket.return_date else '')),
             ('Route', ticket.route),
         ]
+    rows += service_detail_rows(service_request)
     rows += [
         ('Selling price', format_amount(service_request.selling_price)),
         ('Revenue', format_amount(service_request.revenue)),
@@ -440,3 +513,49 @@ def email_context(service_request):
         'rows': rows,
         'link_url': f'{getattr(settings, "PORTAL_BASE_URL", "")}/service-requests/requests/{service_request.id}',
     }
+
+
+def _day(value):
+    return value.strftime('%d %b %Y')
+
+
+def service_detail_rows(service_request):
+    """The visa, hotel or other-service fields, for emails (tickets are listed above)."""
+    service = service_request.service
+    if service == Service.VISA:
+        visa = service_request.visa
+        return [('Applicants', ', '.join(visa.applicants)), ('Visa', f'{visa.country}, {visa.visa_type}'),
+                ('Vendor', visa.vendor)]
+    if service == Service.HOTEL:
+        hotel = service_request.hotel
+        return [('Guests', ', '.join(hotel.guests)), ('Hotel', f'{hotel.hotel_name}, {hotel.location}'),
+                *([('Room type', hotel.room_type)] if hotel.room_type else []),
+                ('Stay', f'{_day(hotel.check_in)} – {_day(hotel.check_out)}'), ('Vendor', hotel.vendor)]
+    if service == Service.PACKAGE:
+        package = service_request.package
+        dates = _day(package.travel_start) + (f' – {_day(package.travel_end)}' if package.travel_end else '')
+        rows = [('Package', package.package_name), ('Travellers', ', '.join(package.travellers)),
+                ('Travel dates', dates), ('Primary vendor', package.primary_vendor)]
+        for component in service_request.components.all():
+            rows.append((
+                f'{component.get_kind_display()} {component.position + 1}',
+                f'{component_summary(component)} · {format_amount(component.selling_price)}',
+            ))
+        return rows
+    if service == Service.OTHER:
+        other = service_request.other_service
+        return [('Service', other.service_type), ('Provider', other.provider),
+                ('Date', f'{_day(other.service_date)}, {other.duration}'), ('Vendor', other.vendor)]
+    return []
+
+
+def component_summary(component):
+    """A package component in a few words, for emails and the audit log."""
+    details = component.details
+    if component.kind == 'ticket':
+        return f"{details.get('airline', '')} {details.get('route', '')} ({details.get('pnr', '')})".strip()
+    if component.kind == 'hotel':
+        return f"{details.get('hotel_name', '')}, {details.get('location', '')}"
+    if component.kind == 'visa':
+        return f"{details.get('country', '')} {details.get('visa_type', '')}".strip()
+    return details.get('service_type', '')

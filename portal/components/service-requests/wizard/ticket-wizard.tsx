@@ -1,16 +1,21 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import axios from "axios";
 import Link from "next/link";
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Banknote,
+  BedDouble,
   Briefcase,
+  FileCheck2,
+  Luggage,
+  Plane,
+  Sparkles,
   Check,
   Loader2,
-  Lock,
   Pencil,
   Plus,
   Trash2,
@@ -20,24 +25,27 @@ import { CreditClientPicker } from "@/components/service-requests/credit-client-
 import { SuggestInput } from "@/components/service-requests/suggest-input";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { fieldErrors, formatMoney } from "@/lib/api/clients";
 import {
   FOREIGN_CURRENCIES,
   amountOrNull,
-  submitTicket,
+  parseAmount,
+  SERVICES,
+  submitRequest,
   uploadEvidence,
   type Evidence,
   type ServiceRequestDetail,
-  type TicketPayload,
+  type RequestPayload,
 } from "@/lib/api/service-requests";
 import { extractApiErrorMessage } from "@/lib/api-errors";
 import { cn } from "@/lib/utils";
 
 import { CreditMeter } from "./credit-meter";
+import { Computed, Field, Group, Segmented, Toggle } from "./parts";
 import { EvidenceDrop, type AttachedEvidence } from "./evidence-drop";
-import { FIELD_STEP, STEPS, checkStep, figures, type Errors, type StepId, type TicketValues } from "./model";
+import { PackageComponents } from "./package-components";
+import { COMPONENT_LABEL, FIELD_STEP, PEOPLE, SERVICE_CHOICES, STEPS, checkStep, componentFigures, figures, stepsFor, withPrefills, type Errors, type StepId, type TicketValues } from "./model";
 import { Stepper } from "./stepper";
 import { SummaryRail } from "./summary-rail";
 
@@ -45,162 +53,44 @@ const naira = (value: number | null) => (value === null ? "—" : formatMoney(va
 const stepIndex = (step: StepId) => STEPS.findIndex((s) => s.id === step);
 const day = (date: string) => new Date(`${date}T00:00:00`).toLocaleDateString("en-GB", { dateStyle: "medium" });
 
-// Small building blocks ------------------------------------------------------
-
-function Field({
-  id,
-  label,
-  required,
-  hint,
-  error,
-  className,
-  children,
-}: {
-  id: string;
-  label: string;
-  required?: boolean;
-  hint?: string;
-  error?: string;
-  className?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className={cn("space-y-1.5", className)}>
-      <Label htmlFor={id}>
-        <span>
-          {label}
-          {required ? <span className="text-destructive-text"> *</span> : null}
-        </span>
-      </Label>
-      {children}
-      {error ? (
-        <p id={`${id}-error`} className="text-xs text-destructive-text">
-          {error}
-        </p>
-      ) : hint ? (
-        <p id={`${id}-hint`} className="text-xs text-muted-foreground">
-          {hint}
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-/** A group inside a step: a small heading, then its fields. Groups are separated by a rule, not boxed. */
-function Group({ title, aside, children }: { title: string; aside?: React.ReactNode; children: React.ReactNode }) {
-  return (
-    <section className="border-t border-border pt-6 first:border-t-0 first:pt-0">
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold text-foreground">{title}</h3>
-        {aside}
-      </div>
-      {children}
-    </section>
-  );
-}
-
-function Toggle({
-  checked,
-  onChange,
-  label,
-  disabled,
-}: {
-  checked: boolean;
-  onChange: (value: boolean) => void;
-  label: string;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className="inline-flex items-center gap-2 rounded-md text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-    >
-      <span
-        className={cn(
-          "relative h-5 w-9 shrink-0 rounded-full transition-colors",
-          checked ? "bg-[#0d47a1] dark:bg-[#38bdf8]" : "bg-muted-foreground/30",
-        )}
-      >
-        <span
-          className={cn(
-            "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.25)] transition-[left] duration-200 ease-out",
-            checked ? "left-[18px]" : "left-0.5",
-          )}
-        />
-      </span>
-      {label}
-    </button>
-  );
-}
-
-function Segmented<T extends string>({
-  name,
-  value,
-  options,
-  onChange,
-}: {
-  name: string;
-  value: T;
-  options: Array<{ value: T; label: string }>;
-  onChange: (value: T) => void;
-}) {
-  return (
-    <div role="radiogroup" aria-label={name} className="inline-flex rounded-lg border border-border bg-muted/60 p-1">
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          role="radio"
-          aria-checked={value === option.value}
-          onClick={() => onChange(option.value)}
-          className={cn(
-            "rounded-md px-4 py-1.5 text-sm font-semibold outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
-            value === option.value ? "bg-[#0d47a1] text-white shadow-xs" : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          {option.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function Computed({ label, value, tone, hint }: { label: string; value: string; tone?: "bad" | "warn"; hint?: string }) {
-  return (
-    <div className="space-y-1.5">
-      <span className="flex items-center gap-1.5 text-sm font-medium">
-        {label}
-        <Lock className="size-3 text-muted-foreground" aria-label="Worked out for you" />
-      </span>
-      <p
-        className={cn(
-          "flex h-9 items-center rounded-md bg-muted/60 px-3 text-sm tabular-nums",
-          tone === "bad" ? "text-destructive-text" : tone === "warn" ? "text-amber-800 dark:text-amber-200" : "text-foreground",
-        )}
-      >
-        {value}
-      </p>
-      {hint ? <p className="text-xs text-muted-foreground">{hint}</p> : null}
-    </div>
-  );
-}
-
 // The wizard -----------------------------------------------------------------
 
 type Props = {
   initial: TicketValues;
   /** The cancelled or rejected request this copies, if any. Copies open on the review step. */
   createdFrom: string | null;
+  /** Whether the service was already chosen (a link with ?service=, or a copy): it is then shown as selected. */
+  serviceChosen?: boolean;
   onSubmitted: (request: ServiceRequestDetail) => void;
 };
 
-export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
+const SERVICE_ICONS = { ticket: Plane, visa: FileCheck2, hotel: BedDouble, other_service: Sparkles, travel_package: Luggage } as const;
+// Package fields that components are filled in from.
+const PACKAGE_SOURCES = new Set(["travellers", "travel_start", "travel_end", "primary_vendor"]);
+
+/** Every field message from a 400, with a package's component problems as `components.<n>.<field>`. */
+function serverErrors(error: unknown): Errors {
+  const flat: Errors = { ...fieldErrors(error) };
+  const details = axios.isAxiosError(error)
+    ? (error.response?.data as { error?: { details?: Record<string, unknown> } } | undefined)?.error?.details
+    : undefined;
+  const components = details?.components;
+  if (components && typeof components === "object" && !Array.isArray(components)) {
+    delete flat.components;
+    for (const [index, problems] of Object.entries(components as Record<string, Record<string, unknown>>)) {
+      for (const [field, value] of Object.entries(problems ?? {})) {
+        const message = Array.isArray(value) ? value.find((item) => typeof item === "string") : value;
+        if (typeof message === "string") flat[`components.${index}.${field}`] = message;
+      }
+    }
+  }
+  return flat;
+}
+
+export function TicketWizard({ initial, createdFrom, serviceChosen = false, onSubmitted }: Props) {
   const [values, setValues] = useState<TicketValues>(initial);
-  const [step, setStep] = useState<StepId>(createdFrom ? "review" : "payment");
+  const [chosen, setChosen] = useState(serviceChosen || Boolean(createdFrom));
+  const [step, setStep] = useState<StepId>(createdFrom ? "review" : "service");
   const [reached, setReached] = useState(createdFrom ? STEPS.length - 1 : 0);
   const [errors, setErrors] = useState<Errors>({});
   const [submitting, setSubmitting] = useState(false);
@@ -218,7 +108,14 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
       : null;
 
   const set = useCallback(<K extends keyof TicketValues>(field: K, value: TicketValues[K]) => {
-    setValues((current) => ({ ...current, [field]: value }));
+    setValues((current) => {
+      const next = { ...current, [field]: value };
+      // A package's components follow its travellers, dates and primary vendor until changed there.
+      if (PACKAGE_SOURCES.has(field as string)) {
+        next.components = next.components.map((component) => withPrefills(component, next));
+      }
+      return next;
+    });
     setErrors((current) => {
       const key = field === "client" ? "client_id" : (field as string);
       if (!current[key]) return current;
@@ -279,20 +176,105 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
     if (stepIndex(step) > 0) window.history.back();
   }
 
-  function payload(evidence: Evidence | null): TicketPayload {
+  function payload(evidence: Evidence | null): RequestPayload {
     const credit = values.payment_type === "credit" && values.client;
     const usesForeign = f.foreignClient || values.foreign;
+    const names = (list: string[]) => list.map((name) => name.trim()).filter(Boolean);
+    const money = (value: string) => amountOrNull(value);
+    const component = (c: (typeof values.components)[number]): Record<string, unknown> => {
+      const common = {
+        kind: c.kind,
+        vendor: c.vendor.trim(),
+        selling_price: money(c.selling_price) ?? "",
+        cost_price: c.kind === "ticket" && c.discount ? null : money(c.cost_price),
+        foreign_amount: usesForeign ? money(c.foreign_amount) : null,
+      };
+      if (c.kind === "visa") return { ...common, applicants: names(c.applicants), country: c.country.trim(), visa_type: c.visa_type.trim() };
+      if (c.kind === "hotel") {
+        return {
+          ...common,
+          guests: names(c.guests),
+          check_in: c.check_in,
+          check_out: c.check_out,
+          hotel_name: c.hotel_name.trim(),
+          location: c.location.trim(),
+          room_type: c.room_type.trim(),
+        };
+      }
+      if (c.kind === "other_service") {
+        return {
+          ...common,
+          service_type: c.service_type.trim(),
+          provider: c.provider.trim(),
+          service_date: c.service_date,
+          duration: c.duration.trim(),
+        };
+      }
+      return {
+        ...common,
+        passengers: names(c.passengers),
+        airline: c.airline.trim(),
+        pnr: c.pnr.replace(/\s/g, "").toUpperCase(),
+        departure_date: c.departure_date,
+        return_date: c.return_date || null,
+        route: c.route.replace(/\s/g, "").toUpperCase(),
+        published_fare: c.discount ? money(c.published_fare) : null,
+        net_commission: c.discount ? money(c.net_commission) : null,
+        commission_given: c.discount ? money(c.commission_given) : null,
+      };
+    };
+    if (values.service === "travel_package") {
+      return {
+        payment_type: values.payment_type ?? "cash",
+        client_id: credit ? values.client!.id : null,
+        client_name: credit ? undefined : values.client_name.trim(),
+        travellers: names(values.travellers),
+        travel_start: values.travel_start,
+        travel_end: values.travel_end || null,
+        package_name: values.package_name.trim(),
+        primary_vendor: values.primary_vendor.trim(),
+        components: values.components.map(component),
+        confirm_zero_revenue: values.confirm_zero_revenue,
+        foreign_currency: usesForeign ? f.foreignCurrency : "",
+        exchange_rate: usesForeign ? money(values.exchange_rate) : null,
+        amount_paid: values.payment_type === "cash" ? money(values.amount_paid) : null,
+        evidence: values.payment_type === "cash" ? evidence : null,
+        created_from: createdFrom,
+      };
+    }
+    const details: Partial<RequestPayload> =
+      values.service === "visa"
+        ? { applicants: names(values.applicants), country: values.country.trim(), visa_type: values.visa_type.trim() }
+        : values.service === "hotel"
+          ? {
+              guests: names(values.guests),
+              check_in: values.check_in,
+              check_out: values.check_out,
+              hotel_name: values.hotel_name.trim(),
+              location: values.location.trim(),
+              room_type: values.room_type.trim(),
+            }
+          : values.service === "other_service"
+            ? {
+                service_type: values.service_type.trim(),
+                provider: values.provider.trim(),
+                service_date: values.service_date,
+                duration: values.duration.trim(),
+              }
+            : {
+                party_type: values.party_type,
+                passengers: names(values.passengers),
+                airline: values.airline.trim(),
+                pnr: values.pnr.replace(/\s/g, "").toUpperCase(),
+                departure_date: values.departure_date,
+                return_date: values.return_date || null,
+                route: values.route.replace(/\s/g, "").toUpperCase(),
+              };
     return {
       payment_type: values.payment_type ?? "cash",
-      party_type: values.party_type,
       client_id: credit ? values.client!.id : null,
       client_name: credit ? undefined : values.client_name.trim(),
-      passengers: values.passengers.map((name) => name.trim()).filter(Boolean),
-      airline: values.airline.trim(),
-      pnr: values.pnr.replace(/\s/g, "").toUpperCase(),
-      departure_date: values.departure_date,
-      return_date: values.return_date || null,
-      route: values.route.replace(/\s/g, "").toUpperCase(),
+      ...details,
       vendor: values.vendor.trim(),
       published_fare: f.discountUsed ? amountOrNull(values.published_fare) : null,
       net_commission: f.discountUsed ? amountOrNull(values.net_commission) : null,
@@ -329,7 +311,7 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
       const described: Evidence | null = file
         ? { object_key: "", file_name: file.name, content_type: file.type, size: file.size }
         : values.evidence;
-      await submitTicket({ ...payload(cash ? described : null), check_only: true });
+      await submitRequest(values.service, { ...payload(cash ? described : null), check_only: true });
       // 2. Only now upload the chosen file, and keep the result so a retry does not upload it again.
       let evidence = values.evidence;
       if (file) {
@@ -339,15 +321,21 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
       }
       // 3. Save the request.
       setSubmitStage("saving");
-      const created = await submitTicket(payload(cash ? evidence : null));
+      const created = await submitRequest(values.service, payload(cash ? evidence : null));
       submitted.current = true;
       onSubmitted(created);
     } catch (error) {
-      const byField = fieldErrors(error);
+      const byField = serverErrors(error);
       const fields = Object.keys(byField);
       if (fields.length) {
         // Send them to the first step with a problem, with every message on it.
-        const first = STEPS.find((s) => fields.some((field) => FIELD_STEP[field] === s.id))?.id ?? "review";
+        const stepOf = (field: string): StepId | undefined => {
+          if (field.startsWith("components.")) return "pricing";
+          // A package's currency and rate are set on its own step.
+          if (values.service === "travel_package" && (field === "foreign_currency" || field === "exchange_rate")) return "details";
+          return FIELD_STEP[field];
+        };
+        const first = STEPS.find((s) => fields.some((field) => stepOf(field) === s.id))?.id ?? "review";
         go(first);
         setErrors(byField);
         setServerError("The request was not submitted. Correct the fields marked in red and continue.");
@@ -380,16 +368,181 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
       className={cn(invalid(field).className, props.className)}
     />
   );
+  const suggest = (field: "country" | "visa_type" | "vendor" | "hotel_name" | "location" | "service_type" | "provider", max: number) => (
+    <SuggestInput
+      id={`ticket-${field}`}
+      service={values.service}
+      field={field}
+      value={values[field]}
+      onValueChange={(value) => set(field, value)}
+      maxLength={max}
+      {...invalid(field)}
+    />
+  );
+  const list = (names: string[]) => names.map((p) => p.trim()).filter(Boolean).join(", ");
+  const detailRows = (): Array<[string, string]> => {
+    if (values.service === "travel_package") {
+      return [
+        ["Travellers", list(values.travellers)],
+        ["Total travellers", String(values.travellers.filter((name) => name.trim()).length)],
+        ["Travel dates", [values.travel_start, values.travel_end].filter(Boolean).map(day).join(" to ")],
+        ["Package", values.package_name],
+        ["Primary vendor", values.primary_vendor],
+      ];
+    }
+    if (values.service === "visa") {
+      return [
+        ["Applicants", list(values.applicants)],
+        ["Visa country", values.country],
+        ["Visa type", values.visa_type],
+        ["Vendor", values.vendor],
+      ];
+    }
+    if (values.service === "hotel") {
+      return [
+        ["Guests", list(values.guests)],
+        ["Hotel", values.hotel_name],
+        ["Location", values.location],
+        ...(values.room_type ? ([["Room type", values.room_type]] as Array<[string, string]>) : []),
+        ["Stay", [values.check_in, values.check_out].filter(Boolean).map(day).join(" to ")],
+        ["Vendor", values.vendor],
+      ];
+    }
+    if (values.service === "other_service") {
+      return [
+        ["Service type", values.service_type],
+        ["Provider", values.provider],
+        ["Service date", values.service_date ? day(values.service_date) : ""],
+        ["Duration", values.duration],
+        ["Vendor", values.vendor],
+      ];
+    }
+    return [
+      ["Passengers", list(values.passengers)],
+      ["Airline", values.airline],
+      ["PNR", values.pnr.toUpperCase()],
+      ["Travel", [values.departure_date, values.return_date].filter(Boolean).map(day).join(" to ")],
+      ["Route", values.route.toUpperCase()],
+      ["Vendor", values.vendor],
+    ];
+  };
+  type ReviewSection = { title: string; step: StepId; rows: Array<[string, string]> };
+  /** The review's sections between the client and the payment: the service's own, then its prices. */
+  const middleSections = (): ReviewSection[] => {
+    const detailsTitle = steps.find((s) => s.id === "details")?.label ?? "Details";
+    if (values.service !== "travel_package") {
+      return [
+        { title: detailsTitle, step: "details", rows: detailRows() },
+        {
+          title: "Pricing",
+          step: "pricing",
+          rows: [
+            ...(f.discountUsed
+              ? ([
+                  ["Published fare", naira(Number(values.published_fare.replace(/,/g, "")) || 0)],
+                  ["Balance commission", naira(f.balanceCommission)],
+                ] as Array<[string, string]>)
+              : []),
+            ["Selling price", naira(f.selling)],
+            ["Cost price", naira(f.cost)],
+            ["Revenue", naira(f.revenue)],
+            ...(f.foreignClient || values.foreign
+              ? ([[`In ${f.foreignCurrency}`, `${f.foreignAmount ?? "—"} at ₦${f.rate ?? "—"}`]] as Array<[string, string]>)
+              : []),
+          ],
+        },
+      ];
+    }
+    const rate = f.foreignClient || values.foreign ? parseAmount(values.exchange_rate) : null;
+    const counts: Record<string, number> = {};
+    const componentSections: ReviewSection[] = values.components.map((component) => {
+      counts[component.kind] = (counts[component.kind] ?? 0) + 1;
+      const cf = componentFigures(component, rate);
+      const own: Array<[string, string]> =
+        component.kind === "ticket"
+          ? [
+              ["Passengers", list(component.passengers)],
+              ["Airline", component.airline],
+              ["PNR", component.pnr.toUpperCase()],
+              ["Travel", [component.departure_date, component.return_date].filter(Boolean).map(day).join(" to ")],
+              ["Route", component.route.toUpperCase()],
+            ]
+          : component.kind === "hotel"
+            ? [
+                ["Guests", list(component.guests)],
+                ["Hotel", component.hotel_name],
+                ["Location", component.location],
+                ["Room type", component.room_type],
+                ["Stay", [component.check_in, component.check_out].filter(Boolean).map(day).join(" to ")],
+              ]
+            : component.kind === "visa"
+              ? [
+                  ["Applicants", list(component.applicants)],
+                  ["Visa country", component.country],
+                  ["Visa type", component.visa_type],
+                ]
+              : [
+                  ["Service type", component.service_type],
+                  ["Provider", component.provider],
+                  ["Service date", component.service_date ? day(component.service_date) : ""],
+                  ["Duration", component.duration],
+                ];
+      return {
+        title: `${COMPONENT_LABEL[component.kind]} ${counts[component.kind]}`,
+        step: "pricing" as StepId,
+        rows: [
+          ...own,
+          ["Vendor", component.vendor],
+          ["Selling price", naira(cf.selling)],
+          ["Cost price", naira(cf.cost)],
+          ...((f.foreignClient || values.foreign
+            ? [[`In ${f.foreignCurrency}`, component.foreign_amount || "—"]]
+            : []) as Array<[string, string]>),
+        ],
+      };
+    });
+    return [
+      { title: detailsTitle, step: "details", rows: detailRows() },
+      ...componentSections,
+      {
+        title: "Package total",
+        step: "pricing",
+        rows: [
+          ["Total selling price", naira(f.selling)],
+          ["Total cost price", naira(f.cost)],
+          ["Total revenue", naira(f.revenue)],
+          ...((f.foreignClient || values.foreign
+            ? [[`In ${f.foreignCurrency}`, `${f.foreignAmount ?? "—"} at ₦${f.rate ?? "—"}`]]
+            : []) as Array<[string, string]>),
+        ],
+      },
+    ];
+  };
   const partyLabel = values.party_type === "affiliate" ? "Affiliate" : "Client";
-  const current = STEPS[stepIndex(step)];
+  const steps = stepsFor(values.service);
+  const current = steps[stepIndex(step)];
+  const service = SERVICES[values.service];
+  const people = PEOPLE[values.service];
   const intro: Record<StepId, string> = {
-    payment: "Is the client paying in full now, or taking the ticket on credit?",
+    service: "What is the request for?",
+    payment: `Is the client paying in full now, or taking the ${service.noun} on credit?`,
     client:
       values.payment_type === "credit"
         ? "Pick the credit client. Only active clients are listed; their available balance is what they can still use."
-        : "Who is the ticket for? Affiliates are travel agencies booking through us.",
-    flight: "The passengers as on the booking, and the flight.",
-    pricing: "Revenue is worked out from the selling and cost prices.",
+        : values.service === "ticket"
+          ? "Who is the ticket for? Affiliates are travel agencies booking through us."
+          : `Who is the ${service.noun} for?`,
+    details: {
+      ticket: "The passengers as on the booking, and the flight.",
+      visa: "The applicants, and the visa they are applying for.",
+      hotel: "The guests, the hotel and the dates of the stay.",
+      other_service: "The service, who provides it and when.",
+      travel_package: "Who is travelling, when, and the package. These fill in its flights, hotels and visas.",
+    }[values.service],
+    pricing:
+      values.service === "travel_package"
+        ? "Add each flight, hotel, visa and other service, with its prices. The totals are worked out."
+        : "Revenue is worked out from the selling and cost prices.",
     settlement:
       values.payment_type === "credit"
         ? "What this request takes from the client's credit."
@@ -399,13 +552,13 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
 
   return (
     <div ref={top} className="scroll-mt-4 space-y-6">
-      <Stepper current={step} reached={reached} onGo={(target) => go(target)} />
+      <Stepper steps={steps} current={step} reached={reached} onGo={(target) => go(target)} />
 
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_20rem] lg:items-start">
         <div className="min-w-0 rounded-xl border border-border bg-card shadow-[0_1px_3px_rgba(9,9,11,0.05),0_8px_24px_-12px_rgba(9,9,11,0.08)]">
           <div className="border-b border-border px-5 py-4 sm:px-7 sm:py-5">
             <p className="text-xs font-medium text-muted-foreground tabular-nums">
-              Step {stepIndex(step) + 1} of {STEPS.length}
+              Step {stepIndex(step) + 1} of {steps.length}
             </p>
             <h2 ref={heading} tabIndex={-1} className="mt-0.5 text-lg font-semibold tracking-tight text-foreground outline-none">
               {current.label}
@@ -421,7 +574,57 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
               </p>
             ) : null}
 
-            {/* 1. Payment type */}
+            {/* 1. Service */}
+            {step === "service" ? (
+              <div role="radiogroup" aria-label="Service" className="grid gap-3 sm:grid-cols-2">
+                {SERVICE_CHOICES.map((option) => {
+                  const Icon = SERVICE_ICONS[option.service];
+                  const selected = chosen && values.service === option.service;
+                  return (
+                    <button
+                      key={option.service}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      onClick={() => {
+                        set("service", option.service);
+                        setChosen(true);
+                        go("payment");
+                      }}
+                      className={cn(
+                        "group flex items-start gap-4 rounded-xl border p-5 text-left outline-none transition-[border-color,background-color,box-shadow] duration-150",
+                        "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+                        selected
+                          ? "border-[#0d47a1] bg-[#0d47a1]/[0.04] shadow-[0_0_0_1px_#0d47a1] dark:border-[#38bdf8] dark:shadow-[0_0_0_1px_#38bdf8]"
+                          : "border-border hover:border-foreground/30 hover:bg-muted/30",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "flex size-11 shrink-0 items-center justify-center rounded-lg transition-colors",
+                          selected ? "bg-[#0d47a1] text-white" : "bg-[#0d47a1]/10 text-[#0d47a1] dark:text-[#38bdf8]",
+                        )}
+                      >
+                        <Icon className="size-5" aria-hidden="true" />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-2 font-semibold text-foreground">
+                          {SERVICES[option.service].label}
+                          {selected ? <Check className="size-4 text-[#0d47a1] dark:text-[#38bdf8]" aria-hidden="true" /> : null}
+                        </span>
+                        <span className="mt-1 block text-sm text-muted-foreground">{option.text}</span>
+                      </span>
+                      <ArrowRight
+                        className="mt-3 size-4 text-muted-foreground transition-transform duration-150 group-hover:translate-x-0.5"
+                        aria-hidden="true"
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {/* 2. Payment type */}
             {step === "payment" ? (
               <div role="radiogroup" aria-label="Payment type" className="grid gap-3 sm:grid-cols-2">
                 {(
@@ -482,6 +685,7 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
             {/* 2. Client */}
             {step === "client" ? (
               <div className="space-y-6">
+                {values.service === "ticket" ? (
                 <Group title="Booking for">
                   <Segmented
                     name="Booking for"
@@ -496,6 +700,7 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
                     <p className="mt-2 text-xs text-muted-foreground">Affiliate tickets need the full discount section on the pricing step.</p>
                   ) : null}
                 </Group>
+                ) : null}
 
                 {values.payment_type === "credit" ? (
                   <Group
@@ -552,33 +757,34 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
               </div>
             ) : null}
 
-            {/* 3. Passengers & flight */}
-            {step === "flight" ? (
+            {/* 3. The service's own details */}
+            {step === "details" ? (
               <div className="space-y-6">
-                <Group title="Passengers">
+                {people ? (
+                <Group title={people.many}>
                   <ol className="space-y-2">
-                    {values.passengers.map((name, index) => (
+                    {values[people.field].map((name, index) => (
                       <li key={index} className="flex items-center gap-2">
                         <span className="w-5 shrink-0 text-right text-xs tabular-nums text-muted-foreground" aria-hidden="true">
                           {index + 1}
                         </span>
                         <Input
-                          aria-label={`Passenger ${index + 1}`}
+                          aria-label={`${people.one} ${index + 1}`}
                           value={name}
                           maxLength={150}
                           placeholder="SURNAME/FIRST NAME"
-                          aria-invalid={Boolean(err("passengers")) && !name.trim()}
+                          aria-invalid={Boolean(err(people.field)) && !name.trim()}
                           onChange={(event) =>
-                            set("passengers", values.passengers.map((current, i) => (i === index ? event.target.value : current)))
+                            set(people.field, values[people.field].map((current, i) => (i === index ? event.target.value : current)))
                           }
                         />
-                        {values.passengers.length > 1 ? (
+                        {values[people.field].length > 1 ? (
                           <Button
                             type="button"
                             variant="ghost"
                             size="icon"
-                            aria-label={`Remove passenger ${index + 1}`}
-                            onClick={() => set("passengers", values.passengers.filter((_, i) => i !== index))}
+                            aria-label={`Remove ${people.one.toLowerCase()} ${index + 1}`}
+                            onClick={() => set(people.field, values[people.field].filter((_, i) => i !== index))}
                           >
                             <Trash2 className="size-4" />
                           </Button>
@@ -591,19 +797,22 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
                     variant="ghost"
                     size="sm"
                     className="mt-2 ml-5 text-[#0d47a1] dark:text-[#38bdf8]"
-                    onClick={() => set("passengers", [...values.passengers, ""])}
+                    onClick={() => set(people.field, [...values[people.field], ""])}
                   >
                     <Plus className="mr-1.5 size-3.5" />
-                    Add passenger
+                    Add {people.one.toLowerCase()}
                   </Button>
-                  {err("passengers") ? <p className="mt-1 ml-7 text-xs text-destructive-text">{err("passengers")}</p> : null}
+                  {err(people.field) ? <p className="mt-1 ml-7 text-xs text-destructive-text">{err(people.field)}</p> : null}
                 </Group>
+                ) : null}
 
+                {values.service === "ticket" ? (
                 <Group title="Flight">
                   <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
                     <Field id="ticket-airline" label="Airline" required error={err("airline")}>
                       <SuggestInput
                         id="ticket-airline"
+                        service="ticket"
                         field="airline"
                         value={values.airline}
                         onValueChange={(value) => set("airline", value)}
@@ -626,6 +835,7 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
                     <Field id="ticket-vendor" label="Vendor / processing agent" required error={err("vendor")}>
                       <SuggestInput
                         id="ticket-vendor"
+                        service="ticket"
                         field="vendor"
                         value={values.vendor}
                         onValueChange={(value) => set("vendor", value)}
@@ -635,12 +845,187 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
                     </Field>
                   </div>
                 </Group>
+                ) : null}
+
+                {values.service === "travel_package" ? (
+                  <>
+                    <Group title="Package">
+                      <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
+                        <Field id="ticket-travel_start" label="Travel start date" required error={err("travel_start")}>
+                          {text("travel_start", { type: "date" })}
+                        </Field>
+                        <Field id="ticket-travel_end" label="Travel end date" error={err("travel_end")} hint="Leave empty for a one-way trip.">
+                          {text("travel_end", { type: "date", min: values.travel_start || undefined })}
+                        </Field>
+                        <Field
+                          id="ticket-package_name"
+                          label="Package name / description"
+                          required
+                          error={err("package_name")}
+                          hint='e.g. "Dubai Business Trip".'
+                        >
+                          {text("package_name", { maxLength: 200 })}
+                        </Field>
+                        <Field
+                          id="ticket-primary_vendor"
+                          label="Primary vendor / coordinator"
+                          required
+                          error={err("primary_vendor")}
+                          hint="Fills in each component's vendor."
+                        >
+                          {text("primary_vendor", { maxLength: 150 })}
+                        </Field>
+                      </div>
+                    </Group>
+                    <Group
+                      title="Amount in another currency"
+                      aside={
+                        f.foreignClient ? (
+                          <span className="text-xs text-muted-foreground">
+                            Required: {values.client?.name} is billed in {f.foreignCurrency}
+                          </span>
+                        ) : (
+                          <Toggle checked={values.foreign} onChange={(value) => set("foreign", value)} label="Client pays in another currency" />
+                        )
+                      }
+                    >
+                      {f.foreignClient || values.foreign ? (
+                        <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
+                          <Field id="ticket-foreign_currency" label="Currency" required error={err("foreign_currency")}>
+                            {f.foreignClient ? (
+                              <p className="flex h-9 items-center rounded-md bg-muted/60 px-3 text-sm">{f.foreignCurrency}</p>
+                            ) : (
+                              <Select value={values.foreign_currency || undefined} onValueChange={(value) => set("foreign_currency", value)}>
+                                <SelectTrigger id="ticket-foreign_currency" className="w-full" aria-invalid={Boolean(err("foreign_currency"))}>
+                                  <SelectValue placeholder="Choose" />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {FOREIGN_CURRENCIES.map((code) => (
+                                    <SelectItem key={code} value={code}>
+                                      {code}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            )}
+                          </Field>
+                          <Field
+                            id="ticket-exchange_rate"
+                            label={`Rate (₦ per ${f.foreignCurrency || "unit"})`}
+                            required
+                            error={err("exchange_rate")}
+                            hint="One rate for the whole package. Each component gives its own amount."
+                          >
+                            {text("exchange_rate", { inputMode: "decimal" })}
+                          </Field>
+                        </div>
+                      ) : (
+                        <p className="text-sm text-muted-foreground">
+                          On for the package means on for every flight, hotel, visa and other service in it.
+                        </p>
+                      )}
+                    </Group>
+                  </>
+                ) : null}
+
+                {values.service === "visa" ? (
+                  <Group title="Visa">
+                    <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
+                      <Field id="ticket-country" label="Visa country" required error={err("country")}>
+                        {suggest("country", 100)}
+                      </Field>
+                      <Field id="ticket-visa_type" label="Visa type" required error={err("visa_type")}>
+                        {suggest("visa_type", 100)}
+                      </Field>
+                      <Field id="ticket-vendor" label="Vendor / processing agent" required error={err("vendor")}>
+                        {suggest("vendor", 150)}
+                      </Field>
+                    </div>
+                  </Group>
+                ) : null}
+
+                {values.service === "hotel" ? (
+                  <Group title="Hotel">
+                    <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
+                      <Field id="ticket-check_in" label="Check-in date" required error={err("check_in")}>
+                        {text("check_in", { type: "date" })}
+                      </Field>
+                      <Field id="ticket-check_out" label="Check-out date" required error={err("check_out")}>
+                        {text("check_out", { type: "date", min: values.check_in || undefined })}
+                      </Field>
+                      <Field id="ticket-hotel_name" label="Hotel name" required error={err("hotel_name")}>
+                        {suggest("hotel_name", 150)}
+                      </Field>
+                      <Field id="ticket-location" label="Location (city, country)" required error={err("location")}>
+                        {suggest("location", 150)}
+                      </Field>
+                      <Field id="ticket-room_type" label="Room type" error={err("room_type")} hint="e.g. Deluxe double.">
+                        {text("room_type", { maxLength: 150 })}
+                      </Field>
+                      <Field
+                        id="ticket-vendor"
+                        label="Vendor / booking platform"
+                        required
+                        error={err("vendor")}
+                        hint="e.g. Booking.com, or direct."
+                      >
+                        {suggest("vendor", 150)}
+                      </Field>
+                    </div>
+                  </Group>
+                ) : null}
+
+                {values.service === "other_service" ? (
+                  <Group title="Service">
+                    <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
+                      <Field
+                        id="ticket-service_type"
+                        label="Service type"
+                        required
+                        error={err("service_type")}
+                        hint="Car hire, insurance, certificate and so on."
+                      >
+                        {suggest("service_type", 100)}
+                      </Field>
+                      <Field id="ticket-provider" label="Service provider / company" required error={err("provider")}>
+                        {suggest("provider", 150)}
+                      </Field>
+                      <Field id="ticket-service_date" label="Service date" required error={err("service_date")}>
+                        {text("service_date", { type: "date" })}
+                      </Field>
+                      <Field id="ticket-duration" label="Duration" required error={err("duration")} hint="e.g. 30 days.">
+                        {text("duration", { maxLength: 100 })}
+                      </Field>
+                      <Field id="ticket-vendor" label="Vendor / supplier" required error={err("vendor")}>
+                        {suggest("vendor", 150)}
+                      </Field>
+                    </div>
+                  </Group>
+                ) : null}
               </div>
             ) : null}
 
+            {/* 4. A package's components */}
+            {step === "pricing" && values.service === "travel_package" ? (
+              <PackageComponents
+                values={values}
+                errors={errors}
+                usesForeign={f.foreignClient || values.foreign}
+                currency={f.foreignCurrency}
+                rate={f.foreignClient || values.foreign ? parseAmount(values.exchange_rate) : null}
+                onChange={(components) => {
+                  set("components", components);
+                  setErrors((current) =>
+                    Object.fromEntries(Object.entries(current).filter(([key]) => !key.startsWith("components"))),
+                  );
+                }}
+              />
+            ) : null}
+
             {/* 4. Pricing */}
-            {step === "pricing" ? (
+            {step === "pricing" && values.service !== "travel_package" ? (
               <div className="space-y-6">
+                {values.service === "ticket" ? (
                 <Group
                   title="Discount"
                   aside={
@@ -680,6 +1065,7 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
                     </p>
                   )}
                 </Group>
+                ) : null}
 
                 <Group title="Prices">
                   <div className="grid gap-x-4 gap-y-5 sm:grid-cols-3">
@@ -844,36 +1230,7 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
                         [partyLabel, values.payment_type === "credit" ? values.client?.name ?? "—" : values.client_name],
                       ],
                     },
-                    {
-                      title: "Passengers & flight",
-                      step: "flight",
-                      rows: [
-                        ["Passengers", values.passengers.map((p) => p.trim()).filter(Boolean).join(", ")],
-                        ["Airline", values.airline],
-                        ["PNR", values.pnr.toUpperCase()],
-                        ["Travel", [values.departure_date, values.return_date].filter(Boolean).map(day).join(" to ")],
-                        ["Route", values.route.toUpperCase()],
-                        ["Vendor", values.vendor],
-                      ],
-                    },
-                    {
-                      title: "Pricing",
-                      step: "pricing",
-                      rows: [
-                        ...(f.discountUsed
-                          ? ([
-                              ["Published fare", naira(Number(values.published_fare.replace(/,/g, "")) || 0)],
-                              ["Balance commission", naira(f.balanceCommission)],
-                            ] as Array<[string, string]>)
-                          : []),
-                        ["Selling price", naira(f.selling)],
-                        ["Cost price", naira(f.cost)],
-                        ["Revenue", naira(f.revenue)],
-                        ...(f.foreignClient || values.foreign
-                          ? ([[`In ${f.foreignCurrency}`, `${f.foreignAmount ?? "—"} at ₦${f.rate ?? "—"}`]] as Array<[string, string]>)
-                          : []),
-                      ],
-                    },
+                    ...middleSections(),
                     {
                       title: "Payment",
                       step: "settlement",
@@ -893,7 +1250,7 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
                     },
                   ] as Array<{ title: string; step: StepId; rows: Array<[string, string]> }>
                 ).map((section) => (
-                  <section key={section.title} className="border-t border-border pt-5 first:border-t-0 first:pt-0">
+                  <section key={`${section.step}-${section.title}`} className="border-t border-border pt-5 first:border-t-0 first:pt-0">
                     <div className="mb-3 flex items-center justify-between gap-2">
                       <h3 className="text-sm font-semibold text-foreground">{section.title}</h3>
                       <Button type="button" variant="ghost" size="sm" onClick={() => go(section.step)} aria-label={`Change ${section.title}`}>
@@ -939,7 +1296,7 @@ export function TicketWizard({ initial, createdFrom, onSubmitted }: Props) {
             ) : null}
           </div>
 
-          {step !== "payment" ? (
+          {step !== "service" ? (
             <div className="flex items-center justify-between gap-3 border-t border-border px-5 py-4 sm:px-7">
               <Button type="button" variant="ghost" onClick={back} disabled={submitting}>
                 <ArrowLeft className="mr-1.5 size-4" />
