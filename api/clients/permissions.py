@@ -38,7 +38,7 @@ def can_manage_clients(user):
 def can_view_clients(user):
     if has_global_access(user) or can_manage_clients(user):
         return True
-    from organization.models import Department, Unit
+    from organization.models import Department
 
     profile = _profile(user)
     if not profile or not profile.is_active:
