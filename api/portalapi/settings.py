@@ -57,6 +57,8 @@ INSTALLED_APPS = [
     'support',
     'inventory',
     'chat',
+    'clients',
+    'service_requests',
 ]
 
 MIDDLEWARE = [
@@ -284,6 +286,10 @@ REST_FRAMEWORK = {
         # Sign-in, password change and reset. The e2e suite raises it: every test signs in from one address.
         'login': os.getenv('LOGIN_THROTTLE_RATE', '25/minute'),
         'refresh': '200/minute',
+        # Checking and importing credit client spreadsheets.
+        'credit_client_import': '30/minute',
+        # Upload links for service request payment evidence.
+        'service_request_upload': '30/minute',
         'admin': '150/minute',
         'email': '25/hour',
         'support': '100/minute',
@@ -402,6 +408,8 @@ VERIFY_UPLOADS = (not IS_TESTING) and os.getenv('VERIFY_UPLOADS', 'True').lower(
 # ever holds opaque bytes; the limit is on the original file, and the encrypted
 # copy may be slightly larger.
 CHAT_ATTACHMENT_S3_PREFIX = os.getenv('CHAT_ATTACHMENT_S3_PREFIX', 'chat-attachments')
+# Payment evidence for service requests (uploaded when the request is submitted).
+SERVICE_REQUEST_EVIDENCE_S3_PREFIX = os.getenv('SERVICE_REQUEST_EVIDENCE_S3_PREFIX', 'service-request-evidence')
 CHAT_ATTACHMENT_MAX_SIZE = int(os.getenv('CHAT_ATTACHMENT_MAX_SIZE', str(25 * 1024 * 1024)))
 CHAT_ATTACHMENT_ENCRYPTION_OVERHEAD = 64 * 1024
 CHAT_THUMBNAIL_MAX_SIZE = 512 * 1024

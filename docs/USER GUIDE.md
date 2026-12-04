@@ -346,6 +346,92 @@ to them under My Assets.
 - View a dedicated list of all physical assets (laptops, phones, etc.) assigned to you
 - Review assignment dates and item details
 
+### SERVICE REQUESTS
+
+Service requests replace the approval emails for tickets, visas, hotel
+bookings and other services (car hire, insurance, certificates and so on).
+Open Service Requests in the sidebar; the Requests tab lists every request and
+can be filtered by service.
+
+Who can do what: Tourism Operations submits. Tourism Internal Control, Tourism
+Accounts, the Tourism manager, the ED and the MD can see every request.
+
+**Submitting a ticket request (Tourism Operations):**
+
+Click "New request". The request is made in seven short steps; the step list at
+the top shows where you are, and you can go back to any step you have done
+(with Back, the browser's back button, or by clicking the step). A summary of
+the request stays beside every step.
+
+1. **Service:** Ticket, Visa, Hotel booking, Other service or Travel package.
+2. **Payment type:** Cash or Credit.
+3. **Client:** for credit, search for and pick the credit client (its limit,
+   use and balance are shown); for cash, type the client's name. Choose Client
+   or Affiliate; affiliates need the full discount section.
+4. **Details:** passengers and flight, applicants and visa, guests and hotel,
+   or the service, depending on the service.
+5. **Pricing:** the discount (when the airline gives a commission), the selling
+   and cost prices, and any amount in another currency. Revenue is worked out.
+6. **Payment:** for cash, the amount received and the payment evidence (an
+   image or a PDF); for credit, a bar shows what the request takes from the
+   client's credit.
+7. **Review & submit:** check everything, change any section, then submit.
+
+**Travel packages:** step 4 is the package itself (travellers, travel dates,
+package name, the primary vendor, and the other currency for the whole
+package). Step 5 is where you add its flights, hotels, visas and other
+services, each with its prices. Travellers, dates and the primary vendor are
+filled in for each one; you can change them. The totals are worked out.
+
+Each step is checked before you continue. If the server still refuses
+something (for example a PNR already used), you are taken back to that step.
+
+**After submitting:**
+
+- A request within the client's credit goes straight through. When the ticket
+  is issued, open it and click "Mark completed".
+- A credit request that takes the client over its limit waits for approval:
+  first the Sales supervisor, the Operations supervisor or the Tourism manager,
+  then the ED. They find it under the Approvals tab.
+- To fix a mistake, cancel the request with a reason, then click "New request
+  from this one": the form opens with everything filled in.
+
+### CREDIT CLIENTS
+
+Clients who take services on credit, each with a credit limit.
+
+Who can do what: the Tourism Operations supervisor and Tourism Accounts add,
+edit and import clients. Tourism Operations, Tourism Internal Control, the
+Tourism manager, the ED and the MD can view them.
+
+**Viewing clients:**
+
+- Open Service Requests in the sidebar, then the Clients tab. Search by name,
+  TIN, contact person or email, and filter by status or currency.
+- **Available balance** is always credit limit minus credit utilization. A
+  negative balance (shown in red) means the client is over its limit.
+- Open a client to see its details and its history: who changed what, when,
+  and the old and new values.
+
+**Adding and editing (Tourism Operations supervisor and Tourism Accounts):**
+
+- Click "Add client". Name, TIN, contact person, phone, email, credit limit
+  and credit days are required.
+- Clients are never deleted. Set a client to Inactive instead.
+
+**Importing from a spreadsheet:**
+
+1. Click "Import spreadsheet" and download the template. Column names must
+   match it; capitals, spaces, underscores and hyphens don't matter.
+2. Choose your .xlsx or .csv file. Nothing is saved yet.
+3. If a required column is missing or any row has a mistake, the page lists
+   each problem by row and column. Fix the file and choose it again.
+4. Otherwise, review the notices (for example, no Currency column means new
+   clients get NGN) and tick the box to confirm them.
+5. For each duplicate (same name or TIN as another row or an existing client),
+   choose which row to keep, or reject it.
+6. Click "Confirm import". Everything is imported at once, or nothing is.
+
 ### GOALS & TARGETS
 
 Set measurable targets and track your personal progress.

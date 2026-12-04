@@ -284,6 +284,50 @@
       "post"
     ]
   },
+  "api/v1/clients": {
+    "name": "credit-client-list",
+    "methods": [
+      "get",
+      "post"
+    ]
+  },
+  "api/v1/clients/imports": {
+    "name": "credit-client-imports",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/clients/imports/confirm": {
+    "name": "credit-client-import-confirm",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/clients/imports/preview": {
+    "name": "credit-client-import-preview",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/clients/imports/template": {
+    "name": "credit-client-import-template",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/clients/{}": {
+    "name": "credit-client-detail",
+    "methods": [
+      "get",
+      "patch"
+    ]
+  },
+  "api/v1/clients/{}/history": {
+    "name": "credit-client-history",
+    "methods": [
+      "get"
+    ]
+  },
   "api/v1/external/users": {
     "name": "external-users-list",
     "methods": [
@@ -628,6 +672,102 @@
   },
   "api/v1/reports/subreports/{}/comments": {
     "name": "reports-subreport-comments",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests": {
+    "name": "service-request-list",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/service-requests/awaiting-count": {
+    "name": "service-request-awaiting-count",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/service-requests/evidence-upload-url": {
+    "name": "service-request-evidence-upload-url",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/hotels": {
+    "name": "service-request-hotels",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/other-services": {
+    "name": "service-request-other-services",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/suggestions": {
+    "name": "service-request-suggestions",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/service-requests/tickets": {
+    "name": "service-request-tickets",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/travel-packages": {
+    "name": "service-request-travel-packages",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/visas": {
+    "name": "service-request-visas",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/{}": {
+    "name": "service-request-detail",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/service-requests/{}/approve": {
+    "name": "service-request-approve",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/{}/cancel": {
+    "name": "service-request-cancel",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/{}/complete": {
+    "name": "service-request-complete",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/{}/evidence": {
+    "name": "service-request-evidence",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/service-requests/{}/history": {
+    "name": "service-request-history",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/service-requests/{}/reject": {
+    "name": "service-request-reject",
     "methods": [
       "post"
     ]

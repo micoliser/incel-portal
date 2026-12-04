@@ -188,6 +188,69 @@ class UserWithProfileSerializer(serializers.ModelSerializer):
         return profile.team.name
 
 
+class MeSerializer(UserWithProfileSerializer):
+    """The signed-in user (GET /me), with rights that cost queries to work out,
+    so they are not repeated for every row of the user list."""
+
+    can_view_clients = serializers.SerializerMethodField()
+    can_manage_clients = serializers.SerializerMethodField()
+    can_view_requests = serializers.SerializerMethodField()
+    can_submit_requests = serializers.SerializerMethodField()
+    can_approve_requests = serializers.SerializerMethodField()
+    request_services = serializers.SerializerMethodField()
+    submit_services = serializers.SerializerMethodField()
+
+    class Meta(UserWithProfileSerializer.Meta):
+        fields = UserWithProfileSerializer.Meta.fields + [
+            'can_view_clients', 'can_manage_clients', 'can_view_requests', 'can_submit_requests',
+            'can_approve_requests', 'request_services', 'submit_services',
+        ]
+
+    def _involved(self, obj):
+        """The user's service request audiences, worked out once for all the flags below."""
+        from service_requests.access import involvement
+
+        if getattr(self, '_involvement_for', None) != obj.pk:
+            self._involvement, self._involvement_for = involvement(obj), obj.pk
+        return self._involvement
+
+    def get_can_view_requests(self, obj):
+        from service_requests.access import can_view_requests
+
+        return can_view_requests(obj, involved=self._involved(obj))
+
+    def get_can_submit_requests(self, obj):
+        from service_requests.access import can_submit
+
+        return can_submit(obj, involved=self._involved(obj))
+
+    def get_request_services(self, obj):
+        """The services whose requests this user sees (besides their own)."""
+        from service_requests.access import viewable_services
+
+        return viewable_services(obj, involved=self._involved(obj))
+
+    def get_submit_services(self, obj):
+        from service_requests.access import submittable_services
+
+        return submittable_services(obj, involved=self._involved(obj))
+
+    def get_can_approve_requests(self, obj):
+        from service_requests.access import can_approve
+
+        return can_approve(obj, involved=self._involved(obj))
+
+    def get_can_view_clients(self, obj):
+        from clients.permissions import can_view_clients
+
+        return can_view_clients(obj)
+
+    def get_can_manage_clients(self, obj):
+        from clients.permissions import can_manage_clients
+
+        return can_manage_clients(obj)
+
+
 class LoginSerializer(serializers.Serializer):
     email = serializers.EmailField()
     password = serializers.CharField(write_only=True)

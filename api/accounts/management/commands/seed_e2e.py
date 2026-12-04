@@ -75,6 +75,8 @@ class Seeder:
         self.seed_summaries_and_goals()
         self.seed_notifications()
         self.seed_audit_logs()
+        self.seed_credit_clients()
+        self.seed_service_requests()
 
     # ------------------------------------------------------------------
     # Organization and people
@@ -163,6 +165,17 @@ class Seeder:
         self.unit_logistics.save()
         self.team_dispatch.team_lead = u['lead']
         self.team_dispatch.save()
+        # Credit clients: Wale (Warehouse) manages; Sam manages as Logistics
+        # supervisor while the rest of Logistics views; Mary views as the
+        # Operations line manager. Existing units are reused so no counts move.
+        from organization.models import Unit
+
+        self.unit_warehouse.credit_client_access = Unit.CreditClientAccess.MANAGE
+        self.unit_warehouse.save()
+        self.unit_logistics.credit_client_access = Unit.CreditClientAccess.SUPERVISOR_MANAGES
+        self.unit_logistics.save()
+        self.dept_ops.manager_views_credit_clients = True
+        self.dept_ops.save()
 
     # ------------------------------------------------------------------
     # Applications
@@ -546,3 +559,56 @@ class Seeder:
             action='ADMIN_USER_CREATED', actor_user=admin, target_type='User', target_id=self.users['staff'].id,
             metadata={'email': 'staff@e2e.test', 'role_code': 'STAFF', 'role_name': 'Staff'},
         )
+
+    # ------------------------------------------------------------------
+    # Credit clients
+    # ------------------------------------------------------------------
+
+    def seed_credit_clients(self):
+        from decimal import Decimal
+
+        from clients.models import CreditClient, CreditClientChange
+
+        for name, tin, limit, used, currency, status in [
+            ('Harbour Logistics Ltd', '10000001', '5000000.00', '1250000.00', 'NGN', 'active'),
+            ('Desert Rose Travel', '10000002', '20000.00', '25000.00', 'USD', 'active'),
+            ('Old Mill Supplies', '10000003', '100000.00', '0.00', 'NGN', 'inactive'),
+            # For the service request tests (TINs outside the 1000000 range the
+            # clients tests count): one that never runs out, one always over.
+            ('Lagoon Tours', '20000001', '1000000000.00', '0.00', 'NGN', 'active'),
+            ('Tight Budget Ltd', '20000002', '100000.00', '0.00', 'NGN', 'active'),
+        ]:
+            client = CreditClient.objects.create(
+                name=name, tin=tin, credit_limit=Decimal(limit), credit_utilization=Decimal(used),
+                credit_days=30, currency=currency, status=status, contact_person='Kemi Lawal',
+                phone='+234 803 000 0000', email=f'accounts@{tin}.example.com', created_by=self.users['warehouse'],
+                updated_by=self.users['warehouse'],
+            )
+            CreditClientChange.objects.create(
+                client=client, changed_by=self.users['warehouse'], source=CreditClientChange.Source.CREATED,
+            )
+
+    # ------------------------------------------------------------------
+    # Service requests
+    # ------------------------------------------------------------------
+
+    def seed_service_requests(self):
+        """Who takes part in service requests (no requests are seeded): Logistics
+        submits; Wale, Sam, Mary and the ED are told; Sam or Mary gives the
+        first approval and the ED the final one."""
+        from service_requests.models import Audience
+
+        rows = [
+            ('submit', 'unit_members', {'unit': self.unit_logistics}),
+            ('notify', 'unit_members', {'unit': self.unit_warehouse}),
+            ('notify', 'unit_supervisor', {'unit': self.unit_logistics}),
+            ('notify', 'department_manager', {'department': self.dept_ops}),
+            ('notify', 'role', {'role': self.role_ed}),
+            ('first_approval', 'unit_supervisor', {'unit': self.unit_logistics}),
+            ('first_approval', 'department_manager', {'department': self.dept_ops}),
+            ('final_approval', 'role', {'role': self.role_ed}),
+        ]
+        # Visas, hotels and other services involve the same people as tickets.
+        for service in ('ticket', 'visa', 'hotel', 'other_service', 'travel_package'):
+            for purpose, kind, target in rows:
+                Audience.objects.create(service=service, purpose=purpose, kind=kind, **target)
