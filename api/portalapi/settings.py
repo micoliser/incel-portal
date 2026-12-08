@@ -370,6 +370,15 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'support.auto_close_resolved_requests',
         'schedule': crontab(hour=1, minute=0),  # Daily at 01:00
     },
+    # The daily review of service requests (service_requests/review.py).
+    'remind-service-request-reviewers': {
+        'task': 'service_requests.remind_reviewers',
+        'schedule': crontab(hour=17, minute=0),  # Daily at 17:00
+    },
+    'tell-accounts-of-reviewed-days': {
+        'task': 'service_requests.tell_accounts_of_reviewed_days',
+        'schedule': crontab(hour=0, minute=10),  # Daily at 00:10
+    },
 }
 
 

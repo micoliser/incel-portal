@@ -28,6 +28,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.db.models.functions import Lower
 
+from . import people
 from .models import CreditClient, CreditClientChange, CreditClientImport, Currency
 from .validation import CLEANERS, FieldError
 
@@ -42,7 +43,7 @@ MAX_XLSX_ENTRIES = 500
 # (field, header in the template, required)
 COLUMNS = [
     ('name', 'Name', True),
-    ('tin', 'TIN', True),
+    ('tin', 'TIN', False),
     ('contact_person', 'Contact Person', True),
     ('phone', 'Phone', True),
     ('email', 'Email', True),
@@ -53,7 +54,16 @@ COLUMNS = [
     ('currency', 'Currency', False),
     ('status', 'Status', False),
     ('notes', 'Notes', False),
+    ('relationship_manager', 'Relationship Manager', False),
+    ('referrer', 'Referrer', False),
 ]
+# The field rules, plus the two people, found by their email.
+ROW_CLEANERS = {
+    **CLEANERS,
+    'relationship_manager': people.clean_relationship_manager_email,
+    'referrer': people.clean_referrer_email,
+}
+PEOPLE_FIELDS = ('relationship_manager', 'referrer')
 HEADER_LABELS = {field: header for field, header, _required in COLUMNS}
 REQUIRED = [field for field, _header, required in COLUMNS if required]
 # Missing columns that get a value for new clients (and are flagged for confirmation).
@@ -181,11 +191,21 @@ def client_values(client):
         'currency': client.currency,
         'status': client.status,
         'notes': client.notes,
+        'relationship_manager': _person_text(client.relationship_manager),
+        'referrer': _person_text(client.referrer),
     }
 
 
+def _person_text(person):
+    """A person as the import and the history show them: their email."""
+    return person.email if person is not None else ''
+
+
 def _row_values(values):
-    return {field: _money_text(value) for field, value in values.items()}
+    return {
+        field: _person_text(value) if field in PEOPLE_FIELDS else _money_text(value)
+        for field, value in values.items()
+    }
 
 
 def _name_key(name):
@@ -296,7 +316,7 @@ def analyse(upload):
         for field, index in columns.items():
             cell = row[index] if index < len(row) else None
             try:
-                values[field] = CLEANERS[field](cell)
+                values[field] = ROW_CLEANERS[field](cell)
             except FieldError as error:
                 analysis.row_errors.append({
                     'row': number, 'field': field, 'column': HEADER_LABELS[field], 'message': str(error),
@@ -333,7 +353,8 @@ def _check_currency_changes(analysis):
 def _find_duplicates(analysis):
     """Group rows that share a name or TIN with each other or with an existing client."""
     names = {_name_key(values['name']) for _number, values in analysis.rows}
-    tins = {values['tin'] for _number, values in analysis.rows}
+    # A blank TIN matches nothing: clients without one are matched by name only.
+    tins = {values['tin'] for _number, values in analysis.rows if values.get('tin')}
     matches = list(
         CreditClient.objects.annotate(name_key=Lower('name')).filter(Q(tin__in=tins) | Q(name_key__in=names))
     )
@@ -356,7 +377,9 @@ def _find_duplicates(analysis):
     for client in matches:
         node = ('c', client.id)
         find(node)
-        for key in (('name', _name_key(client.name)), ('tin', client.tin)):
+        for key in (('name', _name_key(client.name)), ('tin', client.tin or None)):
+            if key[1] is None:
+                continue
             if key in owners:
                 union(node, owners[key])
             else:
@@ -364,7 +387,9 @@ def _find_duplicates(analysis):
     for number, values in analysis.rows:
         node = ('r', number)
         find(node)
-        for key in (('name', _name_key(values['name'])), ('tin', values['tin'])):
+        for key in (('name', _name_key(values['name'])), ('tin', values.get('tin') or None)):
+            if key[1] is None:
+                continue
             if key in owners:
                 union(node, owners[key])
             else:
@@ -381,7 +406,9 @@ def _find_duplicates(analysis):
         if not row_numbers or (len(row_numbers) == 1 and not clients):
             continue
         if len(clients) > 1:
-            listed = ' and '.join(f'"{client.name}" (TIN {client.tin})' for client in clients)
+            listed = ' and '.join(
+                f'"{client.name}" (' + (f'TIN {client.tin}' if client.tin else 'no TIN') + ')' for client in clients
+            )
             for number in row_numbers:
                 analysis.row_errors.append({
                     'row': number, 'field': 'name', 'column': 'Name',
@@ -445,7 +472,7 @@ def _build_notices(analysis):
             replaced.append({
                 'row': number, 'name': existing.name, 'currency': str(values.get('currency') or existing.currency),
                 'current': _money_text(existing.credit_utilization), 'new': _money_text(values['credit_utilization']),
-                'open_requests': existing.service_requests.filter(status__in=_open_statuses()).count(),
+                'open_requests': existing.service_requests.filter(_still_open()).count(),
             })
     if replaced:
         notices.append({
@@ -478,10 +505,10 @@ def _build_notices(analysis):
         })
 
 
-def _open_statuses():
+def _still_open():
     from service_requests.models import ServiceRequest
 
-    return ServiceRequest.OPEN_STATUSES
+    return ServiceRequest.still_open()
 
 
 def fingerprint(analysis, clients=None):
@@ -618,7 +645,7 @@ def template_workbook():
     notes.append(['Column', 'Required', 'Rules'])
     rules = {
         'name': 'Unique. At most 200 characters.',
-        'tin': '8 to 15 digits, optionally a hyphen and 4 digits (12345678-0001). Unique.',
+        'tin': 'Optional. 8 to 15 digits, optionally a hyphen and 4 digits (12345678-0001). Unique when given.',
         'contact_person': 'At most 150 characters.',
         'phone': '7 to 15 digits; +, spaces, hyphens and brackets allowed.',
         'email': 'A valid email address.',
@@ -629,6 +656,8 @@ def template_workbook():
         'currency': ', '.join(Currency.values) + '. Left out: NGN for new clients.',
         'status': 'Active or Inactive. Left out: Active for new clients.',
         'notes': 'At most 2000 characters.',
+        'relationship_manager': 'Optional. The email of a member of Sales who manages the client.',
+        'referrer': 'Optional. The email of the member of staff who introduced the client.',
     }
     for field, header, required in COLUMNS:
         notes.append([header, 'Yes' if required else 'No', rules[field]])

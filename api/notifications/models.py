@@ -28,6 +28,13 @@ class Notification(CreatedAtModel):
         SERVICE_REQUEST_REJECTED = 'service_request_rejected', 'Service Request Rejected'
         SERVICE_REQUEST_COMPLETED = 'service_request_completed', 'Service Request Completed'
         SERVICE_REQUEST_CANCELLED = 'service_request_cancelled', 'Service Request Cancelled'
+        SERVICE_REQUEST_CHANGES_REQUESTED = 'service_request_changes_requested', 'Service Request Changes Requested'
+        SERVICE_REQUEST_RESUBMITTED = 'service_request_resubmitted', 'Service Request Resubmitted'
+        SERVICE_REQUEST_REOPENED = 'service_request_reopened', 'Service Request Reopened'
+        SERVICE_REQUEST_DAY_REVIEWED = 'service_request_day_reviewed', 'Service Requests Day Reviewed'
+        SERVICE_REQUEST_REVIEW_REMINDER = 'service_request_review_reminder', 'Service Requests Awaiting Review'
+        SERVICE_REQUEST_VOIDED = 'service_request_voided', 'Service Request Voided'
+        SERVICE_REQUEST_COMMENTED = 'service_request_commented', 'Service Request Comment'
 
     TYPE_CHOICES = Type.choices
     # The names the rest of the code uses (plain strings).

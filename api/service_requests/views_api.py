@@ -1,26 +1,33 @@
+from datetime import date
 from uuid import UUID, uuid4
 
 from django.conf import settings
 from django.db.models import Count, Q, TextField
 from django.db.models.functions import Cast
+from django.http import HttpResponse
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from common.exceptions import ServiceUnavailable
+from audit import log_audit
+from audit.actions import AuditAction
+from common.exceptions import Conflict, ServiceUnavailable
 from common.pagination import StandardPagination, paginate
-from common.params import bool_param, choice_param
+from common.params import bool_param, choice_param, date_param, int_param
 from common.storage import file_suffix, presigned_download_url, s3_client
 from common.viewsets import GenericViewSet, ListModelMixin, RetrieveModelMixin
 
-from . import access, services
+from . import access, export, review, services
 from .models import HotelDetails, OtherServiceDetails, RequestEvent, Service, ServiceRequest, TicketDetails, VisaDetails
 from .serializers import (
+    CommentSerializer,
     EvidenceUploadSerializer,
     ReasonSerializer,
     RequestEventSerializer,
+    ReviewAllSerializer,
+    ReviewDaySerializer,
     ServiceRequestDetailSerializer,
     ServiceRequestListSerializer,
 )
@@ -54,6 +61,7 @@ def awaiting(user):
 
 
 DETAILS = ('ticket', 'visa', 'hotel', 'other_service', 'package')
+PEOPLE = ('relationship_manager', 'referrer')
 
 
 class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
@@ -71,7 +79,7 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         visible = ServiceRequest.objects.filter(access.visible_condition(self.request.user))
         if self.action != 'list':
             # Opening or acting on a request ignores the list's filters.
-            return visible.select_related('submitted_by', 'client', *DETAILS).prefetch_related(
+            return visible.select_related('submitted_by', 'client', *PEOPLE, *DETAILS).prefetch_related(
                 'decisions__decided_by', 'components',
             )
         params = self.request.query_params
@@ -103,13 +111,26 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
             queryset = queryset.filter(payment_type=payment_type)
         if bool_param(params, 'mine'):
             queryset = queryset.filter(submitted_by=self.request.user)
+        day = date_param(params, 'review_day')
+        if day:
+            # The day's transactions: what was cancelled or rejected is not part of it.
+            queryset = queryset.filter(review_day=day).exclude(
+                status__in=ServiceRequest.CLOSED_STATUSES,
+            )
+        review_status = choice_param(params, 'review_status', {value for value in ServiceRequest.ReviewStatus.values if value})
+        if review_status:
+            queryset = queryset.filter(review_status=review_status)
+        for person in ('relationship_manager', 'referrer'):
+            person_id = int_param(params, f'{person}_id')
+            if person_id:
+                queryset = queryset.filter(**{f'{person}_id': person_id})
         return queryset.order_by('-created_at')
 
     def get_serializer_class(self):
         return ServiceRequestDetailSerializer if self.action != 'list' else ServiceRequestListSerializer
 
     def _detail(self, obj):
-        obj = ServiceRequest.objects.select_related('submitted_by', 'client', *DETAILS).prefetch_related(
+        obj = ServiceRequest.objects.select_related('submitted_by', 'client', *PEOPLE, *DETAILS).prefetch_related(
             'decisions__decided_by', 'components',
         ).get(pk=obj.pk)
         return Response(ServiceRequestDetailSerializer(obj, context={'request': self.request}).data)
@@ -170,8 +191,36 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         )
 
     @action(detail=True, methods=['post'])
-    def complete(self, request, pk=None):
-        return self._detail(services.complete(self.get_object(), user=request.user, request=request))
+    def resubmit(self, request, pk=None):
+        """The submitter's changes after the reviewer asked for them: the whole form
+        again, checked by the same rules (`check_only` checks without saving)."""
+        obj = self.get_object()
+        if obj.submitted_by_id != request.user.pk:
+            raise PermissionDenied('Only the person who submitted this request can change it.')
+        if not services.can_resubmit(request.user, obj):
+            raise Conflict('This request can be changed only after the reviewer asks for changes.')
+        serializer = SERIALIZERS[obj.service](data=request.data, context={'editing': obj})
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        services._check_unchangeable(obj, data)
+        if obj.service == Service.TICKET:
+            services.check_pnr_free(data['pnr'], editing=obj)
+        if data.get('check_only'):
+            return Response({'ok': True})
+        names = data.get(serializer.names_field, []) if serializer.names_field else []
+        return self._detail(services.resubmit(obj, data, user=request.user, names=names, request=request))
+
+    @action(detail=True, methods=['post'])
+    def review(self, request, pk=None):
+        return self._detail(review.mark_reviewed(self.get_object(), user=request.user, request=request))
+
+    @action(detail=True, methods=['post'], url_path='request-change', url_name='request-change')
+    def request_change(self, request, pk=None):
+        body = ReasonSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        return self._detail(review.request_change(
+            self.get_object(), user=request.user, reason=body.validated_data['reason'], request=request,
+        ))
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
@@ -180,6 +229,22 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         return self._detail(
             services.cancel(self.get_object(), user=request.user, reason=body.validated_data['reason'], request=request)
         )
+
+    @action(detail=True, methods=['post'])
+    def void(self, request, pk=None):
+        body = ReasonSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        return self._detail(
+            services.void(self.get_object(), user=request.user, reason=body.validated_data['reason'], request=request)
+        )
+
+    @action(detail=True, methods=['post'])
+    def comments(self, request, pk=None):
+        """Anyone who can see the request may comment on it, closed days included."""
+        body = CommentSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        event = services.comment(self.get_object(), user=request.user, text=body.validated_data['text'], request=request)
+        return Response(RequestEventSerializer(event).data, status=201)
 
     @action(detail=True, methods=['get'])
     def history(self, request, pk=None):
@@ -200,6 +265,89 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
     @action(detail=False, methods=['get'], url_path='awaiting-count')
     def awaiting_count(self, request):
         return Response({'count': awaiting(request.user).count()})
+
+
+class CanSeeReview(BasePermission):
+    def has_permission(self, request, _view):
+        return access.can_see_review(request.user)
+
+
+def _day(value):
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise ValidationError({'day': 'Must be a date in YYYY-MM-DD format.'})
+
+
+class ReviewDaysView(APIView):
+    """The days with transactions, newest first, with their review counts."""
+
+    permission_classes = [IsAuthenticated, CanSeeReview]
+
+    def get(self, request):
+        rows = review.day_summaries()
+        day = date_param(request.query_params, 'day')
+        if day:
+            rows = rows.filter(review_day=day)
+        paginator = StandardPagination()
+        page = paginator.paginate_queryset(rows, request, view=self)
+        days = review.describe_days(page, request.user)
+        return paginator.get_paginated_response(ReviewDaySerializer(days, many=True).data)
+
+
+class ReviewDayAllView(APIView):
+    """Mark every transaction of the day awaiting review reviewed, if it is still
+    the number the reviewer confirmed."""
+
+    permission_classes = [IsAuthenticated, CanSeeReview]
+
+    def post(self, request, day):
+        body = ReviewAllSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        count = review.review_day(_day(day), user=request.user, expected=body.validated_data['count'], request=request)
+        return Response({'reviewed': count})
+
+
+class ReviewDayCloseView(APIView):
+    permission_classes = [IsAuthenticated, CanSeeReview]
+
+    def post(self, request, day):
+        day = _day(day)
+        review.close_day(day, user=request.user, request=request)
+        rows = review.day_summaries().filter(review_day=day)
+        return Response(ReviewDaySerializer(review.describe_days(rows, request.user)[0]).data)
+
+
+class CanExport(BasePermission):
+    message = 'Only Tourism Accounts and Internal Control export transactions.'
+
+    def has_permission(self, request, _view):
+        return export.can_export(request.user)
+
+
+class ExportView(APIView):
+    """The reviewed transactions of a day (`start`) or of up to 31 days
+    (`start` to `end`), as an .xlsx workbook. Every export is audit-logged."""
+
+    permission_classes = [IsAuthenticated, CanExport]
+
+    def get(self, request):
+        start = date_param(request.query_params, 'start')
+        end = date_param(request.query_params, 'end') or start
+        problems = export.check_range(start, end)
+        if problems:
+            raise ValidationError(problems)
+        exported = export.exportable_services(request.user)
+        content, count = export.build(start, end, user=request.user, services=exported)
+        log_audit(
+            action=AuditAction.SERVICE_REQUESTS_EXPORTED, request=request, actor_user=request.user,
+            target_type='service_request_export', target_id=f'{start.isoformat()}..{end.isoformat()}',
+            metadata={'start': start.isoformat(), 'end': end.isoformat(), 'count': count, 'services': exported},
+        )
+        response = HttpResponse(content, content_type=export.CONTENT_TYPE)
+        response['Content-Disposition'] = f'attachment; filename="{export.file_name(start, end)}"'
+        response['Cache-Control'] = 'no-store'
+        return response
 
 
 class EvidenceUploadUrlView(APIView):

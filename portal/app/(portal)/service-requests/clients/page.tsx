@@ -289,7 +289,7 @@ export default function ClientsPage() {
                           </span>
                         ) : null}
                       </td>
-                      <td className="px-4 py-3.5 font-mono text-xs whitespace-nowrap">{client.tin}</td>
+                      <td className="px-4 py-3.5 font-mono text-xs whitespace-nowrap">{client.tin || "—"}</td>
                       <td className="px-4 py-3.5 text-right tabular-nums whitespace-nowrap">
                         {formatMoney(client.credit_limit, client.currency)}
                       </td>

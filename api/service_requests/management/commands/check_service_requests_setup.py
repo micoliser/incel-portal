@@ -7,10 +7,12 @@ Django admin:
     python manage.py check_service_requests_setup --people   # and their names
 
 Exits with an error when a service has nobody active who can submit, give the
-first approval or give the final approval: such a service cannot be used, and
-its over-limit credit requests would wait for approval forever. Anything that
+first approval, give the final approval, review the day's transactions or
+close the day: such a service cannot be used, its over-limit credit requests
+would wait for approval forever, or its days could never be closed. Anything that
 only makes it less useful (nobody notified, an audience naming an inactive
-unit, a unit with no supervisor) is a warning.
+unit, a unit with no supervisor, nobody to export the
+transactions) is a warning.
 """
 
 from django.core.management.base import BaseCommand, CommandError
@@ -20,7 +22,10 @@ from organization.models import Department, Unit
 from service_requests.access import users_for
 from service_requests.models import Audience, Service
 
-REQUIRED = (Audience.Purpose.SUBMIT, Audience.Purpose.FIRST_APPROVAL, Audience.Purpose.FINAL_APPROVAL)
+REQUIRED = (
+    Audience.Purpose.SUBMIT, Audience.Purpose.FIRST_APPROVAL, Audience.Purpose.FINAL_APPROVAL,
+    Audience.Purpose.REVIEW, Audience.Purpose.CLOSE_DAY,
+)
 
 
 def describe(audience):
@@ -92,6 +97,12 @@ class Command(BaseCommand):
             self.stdout.write(f'  department {department.code}: line manager views')
         if not managing.exists():
             errors.append('Credit clients: no active unit can manage them, so nobody can add or edit a client.')
+        providers = Unit.objects.filter(is_active=True, provides_relationship_managers=True).select_related('department')
+        for unit in providers:
+            where = f'{unit.department.code}/{unit.code}' if unit.department_id else unit.code
+            self.stdout.write(f'  unit {where}: provides relationship managers')
+        if not providers.exists():
+            warnings.append('Credit clients: no active unit provides relationship managers, so none can be picked.')
 
         if warnings:
             self.stdout.write(self.style.WARNING('\nWarnings:'))
@@ -105,4 +116,4 @@ class Command(BaseCommand):
                 f'{len(errors)} problem{"s" if len(errors) != 1 else ""}: add the missing audiences in Django admin '
                 '(Service requests > Audiences) or fix the organization records, then run this again.'
             )
-        self.stdout.write(self.style.SUCCESS('\nEvery service has people to submit and approve.'))
+        self.stdout.write(self.style.SUCCESS('\nEvery service has people to submit, approve, review and close days.'))

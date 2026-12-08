@@ -24,6 +24,9 @@ export type CreditClient = {
   currency: Currency;
   status: ClientStatus;
   notes: string;
+  /** Optional: who manages the client (from Sales) and who introduced it. */
+  relationship_manager: UserSummary | null;
+  referrer: UserSummary | null;
   created_by: UserSummary | null;
   updated_by: UserSummary | null;
   created_at: string;
@@ -44,6 +47,21 @@ export type ClientFormValues = {
   status: ClientStatus;
   notes: string;
 };
+
+/** The two optional people on a client (and on a service request). */
+export type PersonKind = "relationship_manager" | "referrer";
+export type ClientPeople = Record<PersonKind, UserSummary | null>;
+
+export const PERSON_LABELS: Record<PersonKind, string> = {
+  relationship_manager: "Relationship manager",
+  referrer: "Referrer",
+};
+
+/** What the form sends: its text fields, and the people by user id (null clears). */
+export type ClientPayload = Partial<ClientFormValues> & Partial<Record<`${PersonKind}_id`, number | null>>;
+
+/** Every field a client's history or an import row can show. */
+export type ClientField = keyof ClientFormValues | PersonKind;
 
 export type ClientChange = {
   id: string;
@@ -68,7 +86,7 @@ export type ClientImportRecord = {
   created_at: string;
 };
 
-export type ImportRowValues = Partial<Record<keyof ClientFormValues, string | number>>;
+export type ImportRowValues = Partial<Record<ClientField, string | number>>;
 
 export type ImportNotice = {
   code:
@@ -116,7 +134,7 @@ export type ImportPreview = {
 /** For a duplicate group: "reject", or the row number to import (or update the existing client with). */
 export type ImportDecisions = Record<string, "reject" | number>;
 
-export const FIELD_LABELS: Record<keyof ClientFormValues, string> = {
+export const FIELD_LABELS: Record<ClientField, string> = {
   name: "Name",
   tin: "TIN",
   contact_person: "Contact person",
@@ -129,6 +147,7 @@ export const FIELD_LABELS: Record<keyof ClientFormValues, string> = {
   currency: "Currency",
   status: "Status",
   notes: "Notes",
+  ...PERSON_LABELS,
 };
 
 export async function fetchClients(params: Record<string, string | number>) {
@@ -141,17 +160,20 @@ export async function fetchClient(id: string) {
   return response.data;
 }
 
-export async function createClient(values: Partial<ClientFormValues>) {
+export async function createClient(values: ClientPayload) {
   const response = await apiClient.post<CreditClient>("/clients", values);
   return response.data;
 }
 
 /** `updatedAt` is the client's updated_at when the form was opened: the API refuses
  *  a change to its figures if the client has changed since. */
-export async function updateClient(id: string, values: Partial<ClientFormValues>, updatedAt: string) {
+export async function updateClient(id: string, values: ClientPayload, updatedAt: string) {
   const response = await apiClient.patch<CreditClient>(`/clients/${id}`, { ...values, updated_at: updatedAt });
   return response.data;
 }
+
+/** Staff who can be picked as a relationship manager or a referrer. */
+export const PEOPLE_ENDPOINT = "/clients/people";
 
 export async function fetchClientHistory(id: string, page = 1) {
   const response = await apiClient.get<Paginated<ClientChange>>(`/clients/${id}/history`, { params: { page } });

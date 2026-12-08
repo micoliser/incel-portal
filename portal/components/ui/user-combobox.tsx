@@ -31,6 +31,8 @@ export type UserOption = {
 }
 
 interface UserComboboxProps {
+  /** For a <Label htmlFor>: the trigger button's id. */
+  id?: string
   value: string
   onChange: (value: string, user?: UserOption | null) => void
   apiEndpoint: string
@@ -41,6 +43,7 @@ interface UserComboboxProps {
 }
 
 export function UserCombobox({
+  id,
   value,
   onChange,
   apiEndpoint,
@@ -119,6 +122,7 @@ export function UserCombobox({
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <Button
+          id={id}
           variant="outline"
           role="combobox"
           aria-expanded={open}

@@ -239,7 +239,7 @@ class SetupCheckTests(RequestTestBase):
     def test_passes_when_everyone_is_there(self):
         out = io.StringIO()
         call_command('check_service_requests_setup', stdout=out)
-        self.assertIn('Every service has people to submit and approve.', out.getvalue())
+        self.assertIn('Every service has people to submit, approve, review and close days.', out.getvalue())
 
     def test_fails_without_final_approvers(self):
         Audience.objects.filter(service='visa', purpose='final_approval').delete()
@@ -286,14 +286,15 @@ class HostileInputTests(RequestTestBase):
 
     def test_huge_foreign_amount_and_rate(self):
         big = '9999999999999999.99'
-        response = self.submit(self.ticket(foreign_currency='USD', foreign_amount=big,
-                                           exchange_rate='999999999999.999999', check_only=True))
+        response = self.submit(self.ticket(pricing_currency='USD', selling_price=big,
+                                           pricing_rate='999999999999.999999', check_only=True))
         self.assertEqual(response.status_code, 400)
-        self.assertIn('exchange_rate', response.data['error']['details'])
-        # The largest amount at the largest rate is worked out, not a crash.
-        response = self.submit(self.ticket(foreign_currency='USD', foreign_amount=big,
-                                           exchange_rate='1000000', check_only=True))
-        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn('pricing_rate', response.data['error']['details'])
+        # The largest amount at the largest rate is refused with a message, not a crash.
+        response = self.submit(self.ticket(pricing_currency='USD', selling_price=big,
+                                           pricing_rate='1000000', check_only=True))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('more than the largest amount', str(response.data['error']['details']['selling_price']))
 
     def test_package_totals_must_fit(self):
         big = '9999999999999999.99'

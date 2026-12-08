@@ -22,7 +22,7 @@ from common.users import display_name
 from emails.services.base_email_service import BaseEmailService
 from notifications.services import create_notification
 
-from . import access
+from . import access, review
 from .models import (
     SERVICE_CODES,
     PackageComponent,
@@ -75,6 +75,13 @@ def next_reference(service):
 
 # Credit balance ------------------------------------------------------------
 
+def charged_amount(client, data):
+    """What a credit request takes from its client's balance: the selling price
+    as typed, which is in the client's currency (validation fixes the pricing
+    currency to it)."""
+    return data['foreign_selling_price'] if client.currency != 'NGN' else data['selling_price']
+
+
 def _move_utilization(client_id, amount, *, currency, user, note):
     """Add `amount` (negative to give back) to a locked client's utilization,
     and return the move ({before, after, currency}) for the audit log.
@@ -125,7 +132,7 @@ def _check_evidence(evidence, user):
     if not key or not key.startswith(evidence_prefix(user)):
         raise ValidationError({'evidence': ['This file was not uploaded by you. Upload the payment evidence again.']})
     used = ServiceRequest.objects.filter(evidence_key=key)
-    if used.exclude(status__in=[Status.CANCELLED, Status.REJECTED], submitted_by=user).exists():
+    if used.exclude(status__in=ServiceRequest.CLOSED_STATUSES, submitted_by=user).exists():
         raise ValidationError({'evidence': [EVIDENCE_IN_USE]})
     source = used.first()
     if source is None:
@@ -159,6 +166,7 @@ def _save_details(service, service_request, data):
             net_commission=data.get('net_commission'),
             commission_given=data.get('commission_given'),
             balance_commission=data.get('balance_commission'),
+            **{field: data.get(field) for field in DISCOUNT_CURRENCY_FIELDS},
         )
         PnrClaim.objects.create(pnr=data['pnr'], request=service_request)
     elif service == Service.VISA:
@@ -186,13 +194,34 @@ def _save_details(service, service_request, data):
             details = {name: _json(values.get(name)) for name in COMPONENT_DETAIL_FIELDS[kind]}
             if kind == 'ticket':
                 details['balance_commission'] = _json(values.get('balance_commission'))
+                for field in DISCOUNT_CURRENCY_FIELDS:
+                    details[field] = _json(values.get(field))
+                details['discount_rate'] = _rate(values.get('discount_rate'))
             PackageComponent.objects.create(
                 request=service_request, position=position, kind=kind, details=details,
                 selling_price=values['selling_price'], cost_price=values['cost_price'],
-                foreign_amount=values.get('foreign_amount'),
+                foreign_selling_price=values.get('foreign_selling_price'),
+                foreign_cost_price=values.get('foreign_cost_price'),
             )
             if kind == 'ticket':
                 PnrClaim.objects.create(pnr=values['pnr'], request=service_request)
+
+
+# A ticket discount in another currency: its currency, rate and amounts as typed.
+DISCOUNT_CURRENCY_FIELDS = (
+    'discount_currency', 'discount_rate', 'foreign_published_fare', 'foreign_net_commission',
+    'foreign_commission_given', 'foreign_balance_commission',
+)
+# The request's pricing and payment in another currency.
+REQUEST_CURRENCY_FIELDS = (
+    'pricing_currency', 'pricing_rate', 'foreign_selling_price', 'foreign_cost_price', 'foreign_revenue',
+    'payment_currency', 'payment_rate', 'foreign_amount_paid',
+)
+
+
+def _rate(value):
+    """An exchange rate as stored in a component's details: text, without trailing zeros."""
+    return None if value is None else f'{value.normalize():f}'
 
 
 def _json(value):
@@ -219,7 +248,7 @@ def create_request(service, data, *, user, names, request=None):
     source = None
     if data.get('created_from'):
         source = ServiceRequest.objects.filter(
-            pk=data['created_from'], submitted_by=user, status__in=[Status.CANCELLED, Status.REJECTED],
+            pk=data['created_from'], submitted_by=user, status__in=ServiceRequest.CLOSED_STATUSES,
         ).first()
 
     try:
@@ -234,10 +263,10 @@ def create_request(service, data, *, user, names, request=None):
                 selling_price=data['selling_price'],
                 cost_price=data['cost_price'],
                 revenue=data['revenue'],
-                foreign_currency=data['foreign_currency'],
-                foreign_amount=data.get('foreign_amount'),
-                exchange_rate=data.get('exchange_rate'),
                 amount_paid=data.get('amount_paid'),
+                **{field: data.get(field) for field in REQUEST_CURRENCY_FIELDS},
+                relationship_manager_id=_pk(data.get('relationship_manager')),
+                referrer_id=_pk(data.get('referrer')),
                 submitted_by=user,
                 created_from=source,
                 client_token=data.get('client_token'),
@@ -262,14 +291,18 @@ def create_request(service, data, *, user, names, request=None):
                         "This client's currency changed while the request was being submitted. "
                         'Check the request again.'
                     )
-                requested = data['foreign_amount'] if client.currency != 'NGN' else data['selling_price']
+                requested = charged_amount(client, data)
                 fields.update(
                     client=client, requested_amount=requested, requested_currency=client.currency,
                     credit_limit_at_submit=client.credit_limit, utilization_at_submit=client.credit_utilization,
+                    # A copy: later changes to the client's people do not change this request.
+                    relationship_manager_id=client.relationship_manager_id, referrer_id=client.referrer_id,
                 )
                 if client.available_balance - requested < 0:
                     fields.update(status=Status.PENDING_APPROVAL, approval_stage=ServiceRequest.ApprovalStage.FIRST)
 
+            if fields['status'] == Status.SUBMITTED:
+                fields.update(review_status=ServiceRequest.ReviewStatus.AWAITING, review_day=review.today())
             service_request = ServiceRequest.objects.create(**fields)
             _save_details(service, service_request, data)
             moved = None
@@ -296,20 +329,13 @@ def create_request(service, data, *, user, names, request=None):
             return earlier
         # Another request took the same evidence file at the same moment.
         if evidence and ServiceRequest.objects.filter(evidence_key=evidence['object_key']).exclude(
-            status__in=[Status.CANCELLED, Status.REJECTED],
+            status__in=ServiceRequest.CLOSED_STATUSES,
         ).exists():
             raise ValidationError({'evidence': [EVIDENCE_IN_USE]})
         # Another request took one of the PNRs while this one was being saved.
-        if service == Service.TICKET and PnrClaim.objects.filter(pnr=data['pnr']).exists():
-            raise ValidationError({'pnr': ['Another request already uses this PNR.']})
-        if service == Service.PACKAGE:
-            taken = {
-                str(index): {'pnr': ['Another request already uses this PNR.']}
-                for index, (kind, values) in enumerate(data['components'])
-                if kind == 'ticket' and PnrClaim.objects.filter(pnr=values['pnr']).exists()
-            }
-            if taken:
-                raise ValidationError({'components': taken})
+        taken = _pnr_errors(service, data)
+        if taken:
+            raise ValidationError(taken)
         raise
     return service_request
 
@@ -326,8 +352,9 @@ def submitted_with_token(user, token):
     return ServiceRequest.objects.filter(submitted_by=user, client_token=token).first()
 
 
-def check_pnr_free(pnr):
-    if PnrClaim.objects.filter(pnr=pnr).exists():
+def check_pnr_free(pnr, *, editing=None):
+    """`editing`: the request being changed, whose own PNR does not count."""
+    if PnrClaim.objects.filter(pnr=pnr).exclude(request=editing).exists():
         raise ValidationError({'pnr': ['Another request already uses this PNR.']})
 
 
@@ -371,7 +398,9 @@ def approve(service_request, *, user, request=None):
                 note=f'{service_request.reference} approved',
             )
             service_request.utilization_applied = True
-        service_request.save(update_fields=['status', 'approval_stage', 'utilization_applied', 'updated_at'])
+        # It went through: a transaction of the day it was approved (or of its own day, after a change).
+        in_review = review.enter_review(service_request)
+        service_request.save(update_fields=['status', 'approval_stage', 'utilization_applied', 'updated_at', *in_review])
         RequestEvent.objects.create(request=service_request, actor=user, action=RequestEvent.Action.APPROVED)
         _audit(service_request, AuditAction.SERVICE_REQUEST_APPROVED, request, user, stage='final', utilization=moved)
         notify(service_request, 'approved', actor=user)
@@ -410,24 +439,23 @@ def _decide_refusal(service_request, user):
 
 # The submitter's actions ---------------------------------------------------
 
-def complete(service_request, *, user, request=None):
-    with transaction.atomic():
-        service_request = _locked(service_request)
-        if service_request.submitted_by_id != user.pk:
-            raise PermissionDenied('Only the person who submitted this request can mark it completed.')
-        if service_request.status not in (Status.SUBMITTED, Status.APPROVED):
-            raise Conflict(
-                'This request is waiting for approval and cannot be completed yet.'
-                if service_request.status == Status.PENDING_APPROVAL
-                else f'This request is {service_request.get_status_display().lower()} and cannot be completed.'
-            )
-        service_request.status = Status.COMPLETED
-        service_request.completed_at = timezone.now()
-        service_request.save(update_fields=['status', 'completed_at', 'updated_at'])
-        RequestEvent.objects.create(request=service_request, actor=user, action=RequestEvent.Action.COMPLETED)
-        _audit(service_request, AuditAction.SERVICE_REQUEST_COMPLETED, request, user)
-        notify(service_request, 'completed', actor=user)
-        return service_request
+def can_cancel(user, service_request):
+    """The submitter, while it is open, not reviewed and its day not closed."""
+    return (
+        service_request.submitted_by_id == user.pk
+        and service_request.status in ServiceRequest.OPEN_STATUSES
+        and service_request.review_status != ServiceRequest.ReviewStatus.REVIEWED
+        and not review.is_closed(service_request.review_day)
+    )
+
+
+def can_resubmit(user, service_request):
+    return (
+        service_request.submitted_by_id == user.pk
+        and service_request.review_status == ServiceRequest.ReviewStatus.CHANGES_REQUESTED
+        and service_request.status in ServiceRequest.THROUGH_STATUSES
+        and not review.is_closed(service_request.review_day)
+    )
 
 
 def cancel(service_request, *, user, reason, request=None):
@@ -437,6 +465,12 @@ def cancel(service_request, *, user, reason, request=None):
             raise PermissionDenied('Only the person who submitted this request can cancel it.')
         if service_request.status not in ServiceRequest.OPEN_STATUSES:
             raise Conflict(f'This request is {service_request.get_status_display().lower()} and cannot be cancelled.')
+        review._refuse_if_closed(service_request)
+        if service_request.review_status == ServiceRequest.ReviewStatus.REVIEWED:
+            raise Conflict(
+                'This transaction has been reviewed, so it can no longer be cancelled. '
+                'Ask the reviewer to reopen it if it needs to change.'
+            )
         moved = None
         if service_request.utilization_applied:
             moved = _move_utilization(
@@ -453,13 +487,350 @@ def cancel(service_request, *, user, reason, request=None):
         RequestEvent.objects.create(request=service_request, actor=user, action=RequestEvent.Action.CANCELLED, note=reason)
         _audit(service_request, AuditAction.SERVICE_REQUEST_CANCELLED, request, user, utilization=moved)
         notify(service_request, 'cancelled', actor=user)
+        day = service_request.review_day
+    # Cancelling the last unreviewed transaction of a past day completes its review.
+    review.tell_accounts_if_reviewed(day)
+    return service_request
+
+
+def can_void(user, service_request):
+    """The submitter, on the Lagos day it was submitted, once it went through
+    (reviewed or not). Voiding undoes an issued booking at no cost; from the
+    next day the way back is a refund."""
+    return (
+        service_request.submitted_by_id == user.pk
+        and service_request.status in ServiceRequest.THROUGH_STATUSES
+        and timezone.localdate(service_request.created_at) == review.today()
+        and not review.is_closed(service_request.review_day)
+    )
+
+
+def void(service_request, *, user, reason, request=None):
+    """Void a transaction the day it was submitted: no approval. Its credit
+    goes back, its PNRs and evidence are freed, and it leaves the day's review."""
+    with transaction.atomic():
+        service_request = _locked(service_request)
+        if service_request.submitted_by_id != user.pk:
+            raise PermissionDenied('Only the person who submitted this request can void it.')
+        if service_request.status not in ServiceRequest.THROUGH_STATUSES:
+            raise Conflict(f'This request is {service_request.get_status_display().lower()} and cannot be voided.')
+        if timezone.localdate(service_request.created_at) != review.today():
+            raise Conflict(
+                'A transaction can be voided only on the day it was submitted. Make a refund request instead.'
+            )
+        review._refuse_if_closed(service_request)
+        moved = None
+        if service_request.utilization_applied:
+            moved = _move_utilization(
+                service_request.client_id, -service_request.requested_amount,
+                currency=service_request.requested_currency, user=user,
+                note=f'{service_request.reference} voided',
+            )
+            service_request.utilization_applied = False
+        service_request.status = Status.VOIDED
+        service_request.approval_stage = ServiceRequest.ApprovalStage.NONE
+        service_request.closed_reason = reason
+        service_request.save(update_fields=['status', 'approval_stage', 'closed_reason', 'utilization_applied', 'updated_at'])
+        _free_pnr(service_request)
+        RequestEvent.objects.create(request=service_request, actor=user, action=RequestEvent.Action.VOIDED, note=reason)
+        _audit(service_request, AuditAction.SERVICE_REQUEST_VOIDED, request, user, utilization=moved)
+        notify(service_request, 'voided', actor=user)
+        day = service_request.review_day
+    review.tell_accounts_if_reviewed(day)
+    return service_request
+
+
+# Comments ------------------------------------------------------------------
+
+MAX_COMMENT = 2000
+
+
+def comment(service_request, *, user, text, request=None):
+    """A comment on the request's history, by anyone who can see it, at any
+    time (closed days included). It cannot be changed or removed. The
+    submitter and earlier commenters get an in-app notice."""
+    event = RequestEvent.objects.create(
+        request=service_request, actor=user, action=RequestEvent.Action.COMMENTED, note=text,
+    )
+    log_audit(
+        action=AuditAction.SERVICE_REQUEST_COMMENTED, request=request, actor_user=user,
+        target_type='service_request', target_id=service_request.id,
+        metadata={'reference': service_request.reference, 'title': service_request.title, 'event_id': str(event.id)},
+    )
+    earlier = RequestEvent.objects.filter(
+        request=service_request, action=RequestEvent.Action.COMMENTED,
+    ).exclude(pk=event.pk).values_list('actor_id', flat=True)
+    people = {service_request.submitted_by_id, *earlier} - {user.pk, None}
+    User = type(user)
+    preview = text if len(text) <= 140 else f'{text[:139]}…'
+    for person in User.objects.filter(pk__in=people, is_active=True):
+        create_notification(
+            recipient=person, actor=user, notification_type='service_request_commented',
+            title=service_request.title, body=f'{display_name(user)} commented on {service_request.reference}: {preview}',
+            link_url=f'/service-requests/requests/{service_request.id}',
+            payload={'request_id': str(service_request.id), 'reference': service_request.reference, 'event': 'commented'},
+            send_push=False,
+        )
+    return event
+
+
+# Changes asked for by the reviewer -------------------------------------------
+
+DETAIL_LABELS = {
+    Service.TICKET: [
+        ('party_type', 'Client or affiliate'), ('passengers', 'Passengers'), ('airline', 'Airline'), ('pnr', 'PNR'),
+        ('departure_date', 'Departure date'), ('return_date', 'Return date'), ('route', 'Route'), ('vendor', 'Vendor'),
+        ('published_fare', 'Published fare'), ('net_commission', 'Net commission'),
+        ('commission_given', 'Commission given'), ('balance_commission', 'Balance commission'),
+    ],
+    Service.VISA: [('applicants', 'Applicants'), ('country', 'Country'), ('visa_type', 'Visa type'), ('vendor', 'Vendor')],
+    Service.HOTEL: [
+        ('guests', 'Guests'), ('check_in', 'Check-in'), ('check_out', 'Check-out'), ('hotel_name', 'Hotel'),
+        ('location', 'Location'), ('room_type', 'Room type'), ('vendor', 'Vendor'),
+    ],
+    Service.OTHER: [
+        ('service_type', 'Service type'), ('provider', 'Service provider'), ('service_date', 'Service date'),
+        ('duration', 'Duration'), ('vendor', 'Vendor'),
+    ],
+    Service.PACKAGE: [
+        ('travellers', 'Travellers'), ('travel_start', 'Travel start'), ('travel_end', 'Travel end'),
+        ('package_name', 'Package name'), ('primary_vendor', 'Primary vendor'),
+    ],
+}
+DETAILS_RELATION = {
+    Service.TICKET: 'ticket', Service.VISA: 'visa', Service.HOTEL: 'hotel', Service.OTHER: 'other_service',
+    Service.PACKAGE: 'package',
+}
+DETAILS_MODEL = {
+    Service.TICKET: TicketDetails, Service.VISA: VisaDetails, Service.HOTEL: HotelDetails,
+    Service.OTHER: OtherServiceDetails, Service.PACKAGE: PackageDetails,
+}
+
+
+def _text(value):
+    if value is None or value == '':
+        return ''
+    if isinstance(value, list):
+        return ', '.join(str(item) for item in value)
+    if isinstance(value, Decimal):
+        return f'{value:,.2f}'
+    if hasattr(value, 'strftime'):
+        return value.strftime('%d %b %Y')
+    if hasattr(value, 'pk'):
+        return display_name(value)
+    return str(value)
+
+
+def _rate_text(rate):
+    return f'{rate.normalize():,f}' if rate is not None else None
+
+
+def snapshot(service_request):
+    """The request as [label, text] pairs in form order, to show what a change changed."""
+    rows = [
+        ('Client' if service_request.party_type == 'client' else 'Affiliate', service_request.client_name),
+        ('Relationship manager', service_request.relationship_manager),
+        ('Referrer', service_request.referrer),
+    ]
+    details = getattr(service_request, DETAILS_RELATION[service_request.service], None)
+    for field, label in DETAIL_LABELS[service_request.service]:
+        source = service_request if field == 'party_type' else details
+        rows.append((label, getattr(source, field, None) if source is not None else None))
+    if service_request.service == Service.PACKAGE:
+        for component in service_request.components.all():
+            foreign = ''
+            if component.foreign_selling_price is not None:
+                currency = service_request.pricing_currency
+                foreign = (
+                    f' · {currency} selling {component.foreign_selling_price:,.2f}'
+                    f' · {currency} cost {_text(component.foreign_cost_price) or "-"}'
+                )
+            own = component.details
+            if component.kind == 'ticket' and own.get('discount_currency'):
+                foreign += f" · discount in {own['discount_currency']} at {own.get('discount_rate')}"
+            rows.append((
+                f'{component.get_kind_display()} {component.position + 1}',
+                f'{component_summary(component)} · selling {component.selling_price:,.2f} · '
+                f'cost {component.cost_price:,.2f}{foreign}',
+            ))
+    if details is not None and service_request.service == Service.TICKET:
+        rows += [
+            ('Discount currency', details.discount_currency),
+            ('Discount rate', _rate_text(details.discount_rate)),
+            ('Published fare (in discount currency)', details.foreign_published_fare),
+            ('Net commission (in discount currency)', details.foreign_net_commission),
+            ('Commission given (in discount currency)', details.foreign_commission_given),
+        ]
+    rows += [
+        ('Pricing currency', service_request.pricing_currency),
+        ('Pricing rate', _rate_text(service_request.pricing_rate)),
+        ('Selling price (in pricing currency)', service_request.foreign_selling_price),
+        ('Cost price (in pricing currency)', service_request.foreign_cost_price),
+        ('Selling price', service_request.selling_price),
+        ('Cost price', service_request.cost_price),
+        ('Revenue', service_request.revenue),
+        ('Payment currency', service_request.payment_currency),
+        ('Payment rate', _rate_text(service_request.payment_rate)),
+        ('Amount received (in payment currency)', service_request.foreign_amount_paid),
+        ('Amount received', service_request.amount_paid),
+        ('Payment evidence', service_request.evidence_name),
+        ('Charged to the client', service_request.requested_amount),
+    ]
+    return [(label, _text(value)) for label, value in rows]
+
+
+def changes_between(before, after):
+    """[[label, old, new], ...] for the rows that differ (rows only on one side included)."""
+    old, new = dict(before), dict(after)
+    labels = [label for label, _value in after] + [label for label, _value in before if label not in new]
+    return [[label, old.get(label, ''), new.get(label, '')] for label in labels if old.get(label, '') != new.get(label, '')]
+
+
+def resubmit(service_request, data, *, user, names, request=None):
+    """Save the submitter's changes after the reviewer asked for them, and send
+    it back for review.
+
+    Everything can change except the service, cash or credit, and the credit
+    client. If the amount charged to a credit client changes, the old amount is
+    given back and the new one charged; if the new one takes the client over
+    its limit, it needs the two approvals again (and is charged when approved).
+    """
+    with transaction.atomic():
+        service_request = _locked(service_request)
+        if service_request.submitted_by_id != user.pk:
+            raise PermissionDenied('Only the person who submitted this request can change it.')
+        review._refuse_if_closed(service_request)
+        if not can_resubmit(user, service_request):
+            raise Conflict('This request can be changed only after the reviewer asks for changes.')
+        _check_unchangeable(service_request, data)
+
+        service = service_request.service
+        before = snapshot(service_request)
+        evidence = data.get('evidence')
+        if evidence and evidence['object_key'] != service_request.evidence_key:
+            evidence = _check_evidence(evidence, user)
+            service_request.evidence_key = evidence['object_key']
+            service_request.evidence_name = evidence['file_name'][:255]
+            service_request.evidence_type = evidence['content_type']
+            service_request.evidence_size = evidence['size']
+
+        service_request.title = request_title(service, data['client_name'], names, data['selling_price'])
+        service_request.party_type = data['party_type']
+        service_request.client_name = data['client_name']
+        for field in ('selling_price', 'cost_price', 'revenue'):
+            setattr(service_request, field, data[field])
+        for field in ('amount_paid', *REQUEST_CURRENCY_FIELDS):
+            setattr(service_request, field, data.get(field))
+        if service_request.payment_type == ServiceRequest.PaymentType.CASH:
+            service_request.relationship_manager_id = _pk(data.get('relationship_manager'))
+            service_request.referrer_id = _pk(data.get('referrer'))
+
+        # The service's own fields: replaced as a whole, PNRs included.
+        _free_pnr(service_request)
+        DETAILS_MODEL[service].objects.filter(request=service_request).delete()
+        PackageComponent.objects.filter(request=service_request).delete()
+        try:
+            with transaction.atomic():
+                _save_details(service, service_request, data)
+        except IntegrityError:
+            raise ValidationError(_pnr_errors(service, data) or {'pnr': ['Another request already uses this PNR.']})
+
+        moves = []
+        pending = False
+        if service_request.payment_type == ServiceRequest.PaymentType.CREDIT:
+            pending, moves = _recharge(service_request, data, user)
+
+        Review = ServiceRequest.ReviewStatus
+        service_request.review_status = Review.NONE if pending else Review.AWAITING
+        service_request.review_note = ''
+        service_request.save()
+
+        fresh = ServiceRequest.objects.select_related(
+            'relationship_manager', 'referrer', *DETAILS_RELATION.values(),
+        ).prefetch_related('components').get(pk=service_request.pk)
+        changes = changes_between(before, snapshot(fresh))
+        RequestEvent.objects.create(
+            request=service_request, actor=user, action=RequestEvent.Action.RESUBMITTED, changes=changes,
+        )
+        if pending:
+            RequestEvent.objects.create(
+                request=service_request, actor=user, action=RequestEvent.Action.SENT_FOR_APPROVAL,
+                note='The changed amount takes the client over its credit limit: it needs approval again.',
+            )
+        _audit(
+            service_request, AuditAction.SERVICE_REQUEST_RESUBMITTED, request, user,
+            utilization=moves[-1] if moves else None, changes=changes,
+            **({'given_back': moves[0]} if len(moves) > 1 else {}),
+        )
+        notify(service_request, 'approval_needed' if pending else 'resubmitted', actor=user)
         return service_request
+
+
+def _check_unchangeable(service_request, data):
+    if data['payment_type'] != service_request.payment_type:
+        raise ValidationError({'payment_type': ['Cash or credit cannot be changed. Cancel the request and start a new one.']})
+    if service_request.payment_type == ServiceRequest.PaymentType.CREDIT and (
+        data.get('client') is None or data['client'].pk != service_request.client_id
+    ):
+        raise ValidationError({'client_id': ['The credit client cannot be changed. Cancel the request and start a new one.']})
+
+
+def _recharge(service_request, data, user):
+    """A changed credit amount: give the old one back and charge the new one,
+    or send it for approval if the client cannot cover it. Returns (pending, moves)."""
+    client = CreditClient.objects.select_for_update().get(pk=service_request.client_id)
+    if client.currency != service_request.requested_currency:
+        raise Conflict(
+            f"This request is in {service_request.requested_currency} but the client's currency is now "
+            f'{client.currency}. Its credit cannot be changed until the currency is put back.'
+        )
+    requested = charged_amount(client, data)
+    if requested == service_request.requested_amount:
+        return False, []
+    moves = []
+    reference = service_request.reference
+    if service_request.utilization_applied:
+        moves.append(_move_utilization(
+            client.pk, -service_request.requested_amount, currency=client.currency, user=user,
+            note=f'{reference} changed: {service_request.requested_amount:.2f} given back',
+        ))
+        service_request.utilization_applied = False
+        client.refresh_from_db()
+    service_request.requested_amount = requested
+    service_request.credit_limit_at_submit = client.credit_limit
+    service_request.utilization_at_submit = client.credit_utilization
+    if client.available_balance - requested < 0:
+        service_request.status = Status.PENDING_APPROVAL
+        service_request.approval_stage = ServiceRequest.ApprovalStage.FIRST
+        return True, moves
+    moves.append(_move_utilization(
+        client.pk, requested, currency=client.currency, user=user, note=f'{reference} changed: {requested:.2f} charged',
+    ))
+    service_request.utilization_applied = True
+    return False, moves
+
+
+def _pnr_errors(service, data):
+    if service == Service.TICKET:
+        return {'pnr': ['Another request already uses this PNR.']} if PnrClaim.objects.filter(pnr=data['pnr']).exists() else None
+    if service == Service.PACKAGE:
+        taken = {
+            str(index): {'pnr': ['Another request already uses this PNR.']}
+            for index, (kind, values) in enumerate(data['components'])
+            if kind == 'ticket' and PnrClaim.objects.filter(pnr=values['pnr']).exists()
+        }
+        return {'components': taken} if taken else None
+    return None
 
 
 def _free_pnr(service_request):
     """A cancelled or rejected request gives up its PNRs (its ticket's or its package's flights')."""
     TicketDetails.objects.filter(request=service_request).update(active_pnr=None)
     PnrClaim.objects.filter(request=service_request).delete()
+
+
+def _pk(instance):
+    return instance.pk if instance is not None else None
 
 
 def _audit(service_request, action, request, user, *, utilization=None, **extra):
@@ -477,6 +848,10 @@ def _audit(service_request, action, request, user, *, utilization=None, **extra)
         'revenue': f'{service_request.revenue:.2f}',
         **extra,
     }
+    for person in ('relationship_manager', 'referrer'):
+        person_id = getattr(service_request, f'{person}_id')
+        if person_id:
+            metadata[f'{person}_id'] = str(person_id)
     if service_request.client_id:
         metadata.update(
             client_id=str(service_request.client_id),
@@ -500,8 +875,14 @@ EVENTS = {
     'first_approved': ('Final approval needed', 'service_request_approval_needed'),
     'approved': ('Request approved', 'service_request_approved'),
     'rejected': ('Request rejected', 'service_request_rejected'),
-    'completed': ('Request completed', 'service_request_completed'),
     'cancelled': ('Request cancelled', 'service_request_cancelled'),
+    'voided': ('Transaction voided', 'service_request_voided'),
+    'changes_requested': ('Changes requested', 'service_request_changes_requested'),
+    'reopened': ('Reviewed transaction reopened', 'service_request_reopened'),
+    'resubmitted': ('Changed and resubmitted', 'service_request_resubmitted'),
+    # Not about one request (review.py sends them with `tell`).
+    'day_reviewed': ('Day ready to close', 'service_request_day_reviewed'),
+    'review_reminder': ('Transactions awaiting review', 'service_request_review_reminder'),
 }
 
 
@@ -516,6 +897,12 @@ def recipients(service_request, event):
     final_approvers = set(access.users_for(service, Audience.Purpose.FINAL_APPROVAL))
     submitter = {service_request.submitted_by}
 
+    if event == 'changes_requested':
+        return [person for person in submitter if person.is_active]
+    if event == 'reopened':
+        return review.accounts()
+    if event == 'resubmitted':
+        return [person for person in access.users_for(service, Audience.Purpose.REVIEW) if person.is_active]
     if event == 'submitted':
         people = stakeholders
     elif event == 'approval_needed':
@@ -524,7 +911,12 @@ def recipients(service_request, event):
         people = submitter | final_approvers
     elif event in ('approved', 'rejected'):
         people = submitter | stakeholders | approvers | final_approvers
-    else:  # completed, cancelled: everyone who was told about it
+    if event == 'voided':
+        # Everyone who was told about it, and the reviewer if it was in the review.
+        reviewers = set(access.users_for(service, Audience.Purpose.REVIEW)) if service_request.review_day else set()
+        people = stakeholders | approvers | (final_approvers if went_through_approval else set()) | reviewers
+        return [person for person in people if person.is_active]
+    else:  # cancelled: everyone who was told about it
         people = stakeholders | approvers | (final_approvers if went_through_approval else set())
     return [person for person in people if person.is_active]
 
@@ -537,8 +929,15 @@ def _message(service_request, event, actor):
         'first_approved': f'{who} gave the first approval to {service_request.reference}. It needs the final approval.',
         'approved': f'{who} gave the final approval to {service_request.reference}.',
         'rejected': f'{who} rejected {service_request.reference}: {service_request.closed_reason}',
-        'completed': f'{who} marked {service_request.reference} completed.',
         'cancelled': f'{who} cancelled {service_request.reference}: {service_request.closed_reason}',
+        'voided': f'{who} voided {service_request.reference} (same day, no charge): {service_request.closed_reason}',
+        'changes_requested': f'{who} asked for changes to {service_request.reference}: {service_request.review_note}',
+        'reopened': (
+            f'{who} reopened {service_request.reference} of {_day(service_request.review_day)}, which had been '
+            f'reviewed, for changes: {service_request.review_note}. The day cannot be closed until it is reviewed again.'
+            if service_request.review_day else ''
+        ),
+        'resubmitted': f'{who} changed {service_request.reference} as asked and resubmitted it for review.',
     }[event]
 
 
@@ -565,6 +964,29 @@ def notify(service_request, event, *, actor):
             )
 
 
+def tell(people, *, event, heading, title, body, link_url, payload, actor=None):
+    """A notice about the review as a whole (a day, a reminder), not one request:
+    in the portal, by push and by email."""
+    _heading, notification_type = EVENTS[event]
+    for person in people:
+        create_notification(
+            recipient=person, actor=actor, notification_type=notification_type,
+            title=title, body=body, link_url=link_url, payload=payload,
+        )
+        email = (person.email or '').strip()
+        if email:
+            BaseEmailService.send_email(
+                subject=f'{heading}: {title}',
+                recipients=[email],
+                template_name='emails/service_requests/request_update.html',
+                context={
+                    'title': title, 'rows': [], 'heading': heading, 'message': body,
+                    'recipient_name': display_name(person), 'button_label': 'Open the review',
+                    'link_url': f'{getattr(settings, "PORTAL_BASE_URL", "")}{link_url}',
+                },
+            )
+
+
 def email_context(service_request):
     ticket = getattr(service_request, 'ticket', None) if service_request.service == Service.TICKET else None
     rows = [
@@ -583,10 +1005,13 @@ def email_context(service_request):
             ('Route', ticket.route),
         ]
     rows += service_detail_rows(service_request)
-    rows += [
-        ('Selling price', format_amount(service_request.selling_price)),
-        ('Revenue', format_amount(service_request.revenue)),
-    ]
+    selling, revenue = format_amount(service_request.selling_price), format_amount(service_request.revenue)
+    if service_request.pricing_currency and service_request.foreign_selling_price is not None:
+        currency = service_request.pricing_currency
+        selling = f'{currency} {service_request.foreign_selling_price:,.2f} ({selling})'
+        if service_request.foreign_revenue is not None:
+            revenue = f'{currency} {service_request.foreign_revenue:,.2f} ({revenue})'
+    rows += [('Selling price', selling), ('Revenue', revenue)]
     if service_request.requested_amount is not None:
         balance = service_request.balance_after_request
         rows.append(('Balance after request', f'{service_request.requested_currency} {balance:,.2f}'))

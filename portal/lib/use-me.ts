@@ -16,6 +16,11 @@ export type Me = {
   request_services?: string[];
   /** The services the user may submit. */
   submit_services?: string[];
+  /** The daily review page: reviewers, Tourism Accounts and executives. */
+  can_see_review?: boolean;
+  can_review_requests?: boolean;
+  can_close_days?: boolean;
+  can_export_requests?: boolean;
 };
 
 /** GET /me once per page; null until it has loaded (or if it fails). */

@@ -1,14 +1,26 @@
 import { Badge } from "@/components/ui/badge";
-import { STATUS_LABELS, type RequestStatus } from "@/lib/api/service-requests";
+import { REVIEW_LABELS, STATUS_LABELS, type RequestStatus, type ReviewStatus } from "@/lib/api/service-requests";
 
 const VARIANTS: Record<RequestStatus, "default" | "success" | "warning" | "destructive" | "secondary"> = {
   submitted: "default",
   pending_approval: "warning",
   approved: "default",
   rejected: "destructive",
-  completed: "success",
   cancelled: "secondary",
+  voided: "secondary",
 };
+
+const REVIEW_VARIANTS: Record<Exclude<ReviewStatus, "">, "outline" | "success" | "warning"> = {
+  awaiting: "outline",
+  reviewed: "success",
+  changes_requested: "warning",
+};
+
+/** The daily review mark; nothing for a request that is not a transaction. */
+export function ReviewBadge({ status }: { status: ReviewStatus }) {
+  if (!status) return null;
+  return <Badge variant={REVIEW_VARIANTS[status]}>{REVIEW_LABELS[status]}</Badge>;
+}
 
 export function RequestStatusBadge({ status, stage }: { status: RequestStatus; stage?: "" | "first" | "final" }) {
   const label =

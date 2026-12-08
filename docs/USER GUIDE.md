@@ -353,8 +353,10 @@ bookings and other services (car hire, insurance, certificates and so on).
 Open Service Requests in the sidebar; the Requests tab lists every request and
 can be filtered by service.
 
-Who can do what: Tourism Operations submits. Tourism Internal Control, Tourism
-Accounts, the Tourism manager, the ED and the MD can see every request.
+Who can do what: Tourism Operations submits. The head of Operations reviews
+each day's transactions. Tourism Internal Control, the Tourism manager, the ED
+and the MD can see every request. Tourism Accounts sees the transactions once
+they are reviewed, and closes each day.
 
 **Submitting a ticket request (Tourism Operations):**
 
@@ -366,20 +368,44 @@ the request stays beside every step.
 1. **Service:** Ticket, Visa, Hotel booking, Other service or Travel package.
 2. **Payment type:** Cash or Credit.
 3. **Client:** for credit, search for and pick the credit client (its limit,
-   use and balance are shown); for cash, type the client's name. Choose Client
-   or Affiliate; affiliates need the full discount section.
+   use, balance, relationship manager and referrer are shown; the request
+   keeps the client's relationship manager and referrer); for cash, type the
+   client's name and, if there is one, pick the relationship manager (from
+   Sales) and the referrer (any member of staff). Choose Client or Affiliate;
+   affiliates need the full discount section.
 4. **Details:** passengers and flight, applicants and visa, guests and hotel,
    or the service, depending on the service.
-5. **Pricing:** the discount (when the airline gives a commission), the selling
-   and cost prices, and any amount in another currency. Revenue is worked out.
+5. **Pricing:** the discount (when the airline gives a commission), then the
+   selling and cost prices. Revenue is worked out. With the discount, the cost
+   price is the published fare minus the net commission, and the balance
+   commission is the net commission minus the commission given to the
+   customer.
 6. **Payment:** for cash, the amount received and the payment evidence (an
    image or a PDF); for credit, a bar shows what the request takes from the
    client's credit.
+
+**Other currencies (USD, AED, GBP, EUR):** the discount, the prices and the
+amount received each have their own "another currency" switch. Turn it on,
+choose the currency and type the day's rate (Naira per unit); the amounts in
+that section are then typed in that currency, and the Naira amount is shown
+under each. A few things to know:
+
+- The prices follow the discount's currency and rate until you change them.
+  They can be in a different currency; the cost price is then converted at
+  the two rates.
+- One currency has one rate on a transaction: a second section in the same
+  currency uses the rate already given.
+- A credit client is always priced in its own currency, and its credit is
+  charged the selling price as typed.
+- The client may pay in another currency than the prices. The amount received
+  must still cover the selling price: compared directly in the same currency,
+  otherwise in Naira.
+- The title, totals and exports are in Naira.
 7. **Review & submit:** check everything, change any section, then submit.
 
 **Travel packages:** step 4 is the package itself (travellers, travel dates,
-package name, the primary vendor, and the other currency for the whole
-package). Step 5 is where you add its flights, hotels, visas and other
+package name, the primary vendor, and the pricing currency for the whole
+package: every component is priced in it). Step 5 is where you add its flights, hotels, visas and other
 services, each with its prices. Travellers, dates and the primary vendor are
 filled in for each one; you can change them. The totals are worked out.
 
@@ -388,13 +414,79 @@ something (for example a PNR already used), you are taken back to that step.
 
 **After submitting:**
 
-- A request within the client's credit goes straight through. When the ticket
-  is issued, open it and click "Mark completed".
+- A cash request, or a credit request within the client's credit, goes
+  straight through: submitting is the last step, there is nothing to mark as
+  issued or completed.
 - A credit request that takes the client over its limit waits for approval:
   first the Sales supervisor, the Operations supervisor or the Tourism manager,
-  then the ED. They find it under the Approvals tab.
-- To fix a mistake, cancel the request with a reason, then click "New request
-  from this one": the form opens with everything filled in.
+  then the ED. They find it under the Approvals tab. Once approved it goes
+  through.
+- To fix a mistake before it is reviewed, cancel the request with a reason,
+  then click "New request from this one": the form opens with everything
+  filled in. Once it is reviewed, only the reviewer can reopen it.
+- **Void** is for a transaction that was undone the same day it was submitted,
+  at no charge (for example, the airline voided the ticket). Only the
+  submitter can void, and only on the day it was submitted, even after it is
+  reviewed, until Tourism Accounts closes the day. Click "Void" and give a
+  reason. It leaves the day's review and the totals; a credit amount goes back
+  to the client. Voiding is not the same as cancelling. After that day, a
+  refund is the way back.
+- **Comments:** anyone who can see a request can comment on it in the Activity
+  panel, at any time, including after the day is closed. The submitter and
+  earlier commenters are told in the portal.
+- **Overpaid:** when a client paid more than the selling price, the request is
+  labelled "Overpaid" with the extra amount. It is a label only.
+
+**The daily review (head of Operations):**
+
+Every request that goes through joins that day's review (Lagos time); one
+approved later joins the day it is approved. Open the Daily review tab to see
+each day, how many transactions it has and how many are still awaiting review.
+A reminder is sent at 5pm while anything is awaiting review.
+
+- Open a request and click "Mark reviewed", or click "Review all (n)" on the
+  day to mark every transaction awaiting review at once (you confirm the
+  number first). You review every transaction, including your own.
+- If something is wrong, click "Ask for changes" and say what. The submitter
+  is told, opens the request, clicks "Make the changes", corrects it in the
+  same form and resubmits it. Everything can change except the service, cash
+  or credit and the credit client. The request's history lists each change.
+  If a credit amount goes over the client's limit, it needs both approvals
+  again. A resubmitted request comes back to you for review.
+- A reviewed request is locked: the submitter can no longer cancel it. Until
+  Tourism Accounts closes the day, you can still reopen it with "Reopen for
+  changes" (a reason is required, and Tourism Accounts is told).
+
+**Closing a day (Tourism Accounts):**
+
+Tourism Accounts sees only reviewed transactions, and is told once a past day
+is fully reviewed. On the Daily review tab, open the day and click "Close day".
+A day can be closed once it is over and nothing in it is waiting for review,
+changes or approval. After that nothing in the day can change.
+
+**Exporting transactions (Tourism Accounts and Internal Control):**
+
+On the Daily review tab, click "Export", choose the first and last day (one
+day, or up to 31), then "Download". The Excel file holds the reviewed
+transactions only, whether or not their day is closed (a "Day closed" column
+says which):
+
+- **Transactions:** one row per transaction, with the client, relationship
+  manager and referrer, the service's details, every price, the discount
+  figures, each section's currency, rate and amounts as typed, the amount
+  received and the evidence file
+  name, any amount received above the selling price, the credit charged and
+  the approvals.
+- **Voided:** transactions voided on the day they were submitted, with who
+  voided them, when and why. They are not in the totals.
+- **Package components:** each flight, hotel, visa or other service of a
+  travel package, with its own prices.
+- **Summary:** the days, totals by service and by cash or credit, cash
+  received, credit charged per client, and how many transactions were left out
+  because they are not reviewed yet.
+
+Evidence files are opened from the request in the portal. Every export is
+recorded with your name.
 
 ### CREDIT CLIENTS
 
@@ -407,7 +499,8 @@ Tourism manager, the ED and the MD can view them.
 **Viewing clients:**
 
 - Open Service Requests in the sidebar, then the Clients tab. Search by name,
-  TIN, contact person or email, and filter by status or currency.
+  TIN, contact person or email, and filter by status or currency. In the
+  Requests tab you can also filter by relationship manager or referrer.
 - **Available balance** is always credit limit minus credit utilization. A
   negative balance (shown in red) means the client is over its limit.
 - Open a client to see its details and its history: who changed what, when,
@@ -415,8 +508,13 @@ Tourism manager, the ED and the MD can view them.
 
 **Adding and editing (Tourism Operations supervisor and Tourism Accounts):**
 
-- Click "Add client". Name, TIN, contact person, phone, email, credit limit
-  and credit days are required.
+- Click "Add client". Name, contact person, phone, email, credit limit and
+  credit days are required. The TIN is optional, but no two clients can have
+  the same one.
+- Relationship manager (a member of Sales who manages the client) and
+  referrer (the member of staff who brought the client in) are optional.
+  Search for them by name or email. Every credit request for the client keeps
+  the two people the client had when the request was submitted.
 - Clients are never deleted. Set a client to Inactive instead.
 
 **Importing from a spreadsheet:**
@@ -429,7 +527,11 @@ Tourism manager, the ED and the MD can view them.
 4. Otherwise, review the notices (for example, no Currency column means new
    clients get NGN) and tick the box to confirm them.
 5. For each duplicate (same name or TIN as another row or an existing client),
-   choose which row to keep, or reject it.
+   choose which row to keep, or reject it. Clients without a TIN are matched
+   by name only.
+
+The optional Relationship Manager and Referrer columns take the person's
+email address.
 6. Click "Confirm import". Everything is imported at once, or nothing is.
 
 ### GOALS & TARGETS

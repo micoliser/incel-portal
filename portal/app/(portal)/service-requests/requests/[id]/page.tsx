@@ -13,21 +13,29 @@ import {
   Ban,
   Check,
   CheckCircle2,
+  ClipboardCheck,
   Copy,
   ExternalLink,
   FileText,
   ImageIcon,
   Loader2,
+  Lock,
+  MessageSquare,
+  Pencil,
+  RotateCcw,
   Send,
   ShieldCheck,
   ShieldX,
   X,
+  Undo2,
+  Eraser,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { personName } from "@/components/clients/staff-picker";
 import { CreditMeter } from "@/components/service-requests/wizard/credit-meter";
-import { RequestStatusBadge } from "@/components/service-requests/status-badge";
+import { RequestStatusBadge, ReviewBadge } from "@/components/service-requests/status-badge";
 import { PageErrorCard } from "@/components/page-error-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -44,17 +52,20 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { formatMoney, isNegative } from "@/lib/api/clients";
 import {
+  addComment,
   approveRequest,
   cancelRequest,
-  completeRequest,
   evidenceLink,
   fetchRequest,
   fetchRequestHistory,
   rejectRequest,
+  requestChange,
+  MAX_COMMENT,
+  reviewRequest,
   SERVICES,
+  voidRequest,
   type PackageComponent,
   type RequestEvent,
-  type ServiceKind,
   type ServiceRequestDetail,
 } from "@/lib/api/service-requests";
 import { hasNextPage } from "@/lib/api/types";
@@ -69,6 +80,12 @@ const EVENT_TEXT: Record<RequestEvent["action"], string> = {
   rejected: "rejected it",
   completed: "marked it done",
   cancelled: "cancelled it",
+  reviewed: "reviewed it",
+  changes_requested: "asked for changes",
+  reopened: "reopened it for changes",
+  resubmitted: "changed it and resubmitted it",
+  voided: "voided it",
+  commented: "commented",
 };
 const EVENT_ICON: Record<RequestEvent["action"], typeof Send> = {
   submitted: Send,
@@ -78,6 +95,12 @@ const EVENT_ICON: Record<RequestEvent["action"], typeof Send> = {
   rejected: ShieldX,
   completed: CheckCircle2,
   cancelled: Ban,
+  reviewed: ClipboardCheck,
+  changes_requested: Undo2,
+  reopened: RotateCcw,
+  resubmitted: Pencil,
+  voided: Eraser,
+  commented: MessageSquare,
 };
 
 function when(iso: string) {
@@ -88,26 +111,13 @@ function day(date: string) {
   return new Date(`${date}T00:00:00`).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" });
 }
 
-/** What "completed" means for each service, in its own words. */
-const COMPLETE: Record<ServiceKind, { button: string; title: string; toast: string; event: string }> = {
-  ticket: { button: "Mark ticket issued", title: "Mark the ticket as issued?", toast: "Ticket marked issued.", event: "marked the ticket issued" },
-  visa: { button: "Mark visa issued", title: "Mark the visa as issued?", toast: "Visa marked issued.", event: "marked the visa issued" },
-  hotel: { button: "Mark hotel booked", title: "Mark the hotel as booked?", toast: "Hotel marked booked.", event: "marked the hotel booked" },
-  travel_package: {
-    button: "Mark completed",
-    title: "Mark the package as completed?",
-    toast: "Package marked completed.",
-    event: "marked the package completed",
-  },
-  other_service: {
-    button: "Mark service delivered",
-    title: "Mark the service as delivered?",
-    toast: "Service marked delivered.",
-    event: "marked the service delivered",
-  },
-};
-
 const naira = (value: string | null) => (value === null ? "—" : formatMoney(value, "NGN"));
+/** An amount typed in another currency, then its Naira amount: "USD 100.00 · ₦150,000.00". */
+const both = (foreign: string | null, currency: string, local: string | null) =>
+  currency && foreign !== null ? `${formatMoney(foreign, currency)} · ${naira(local)}` : naira(local);
+/** "₦1,500 per USD" */
+const rateText = (rate: string | null, currency: string) =>
+  `₦${rate === null ? "—" : Number(rate).toLocaleString("en-NG", { maximumFractionDigits: 6 })} per ${currency}`;
 
 /** A panel of the page: a heading and its content. The page's only container. */
 function Panel({ title, action, children, className }: { title: string; action?: React.ReactNode; children: React.ReactNode; className?: string }) {
@@ -133,7 +143,7 @@ function Detail({ label, children, className }: { label: string; children: React
 
 type Stage = { label: string; state: "done" | "current" | "todo" | "stopped"; who?: string; at?: string };
 
-/** Where the request is: submitted, the approvals it needed, and the service being delivered (or where it stopped). */
+/** Where the request is: submitted, the approvals it needed, then the daily review and the day's close (or where it stopped). */
 function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[] {
   const find = (action: RequestEvent["action"]) => history.find((event) => event.action === action);
   const decided = (stage: "first" | "final") => request.decisions.find((d) => d.stage === stage);
@@ -142,7 +152,7 @@ function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[]
     { label: "Submitted", state: "done", who: request.submitted_by.full_name, at: submitted?.created_at ?? request.created_at },
   ];
   const wentForApproval = Boolean(find("sent_for_approval")) || request.decisions.length > 0 || request.status === "pending_approval";
-  const stopped = request.status === "rejected" || request.status === "cancelled";
+  const stopped = request.status === "rejected" || request.status === "cancelled" || request.status === "voided";
 
   if (wentForApproval) {
     for (const [stage, label] of [
@@ -165,10 +175,18 @@ function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[]
   if (request.status === "cancelled") {
     const event = find("cancelled");
     list.push({ label: "Cancelled", state: "stopped", who: event?.actor?.full_name, at: event?.created_at });
-  } else if (request.status === "completed") {
-    list.push({ label: SERVICES[request.service].done, state: "done", who: request.submitted_by.full_name, at: request.completed_at ?? undefined });
+  } else if (request.status === "voided") {
+    const event = find("voided");
+    list.push({ label: "Voided", state: "stopped", who: event?.actor?.full_name, at: event?.created_at });
   } else if (request.status !== "rejected") {
-    list.push({ label: SERVICES[request.service].done, state: request.status === "pending_approval" ? "todo" : "current" });
+    if (request.review_status === "reviewed") {
+      list.push({ label: "Reviewed", state: "done", who: request.reviewed_by?.full_name, at: request.reviewed_at ?? undefined });
+    } else if (request.review_status === "changes_requested") {
+      list.push({ label: "Changes requested", state: "current" });
+    } else {
+      list.push({ label: "Review", state: request.review_status === "awaiting" ? "current" : "todo" });
+    }
+    list.push({ label: "Day closed", state: request.day_closed ? "done" : "todo" });
   }
   return list;
 }
@@ -288,9 +306,10 @@ function componentRows(component: PackageComponent): Array<[string, string]> {
       ["Vendor / processing agent", t("vendor")],
       ...((t("published_fare")
         ? [
-            ["Published fare", naira(t("published_fare"))],
-            ["Commission given", naira(t("commission_given"))],
-            ["Balance commission", naira(t("balance_commission"))],
+            ...(t("discount_currency") ? [["Discount currency", rateText(t("discount_rate"), t("discount_currency"))]] : []),
+            ["Published fare", both(t("foreign_published_fare") || null, t("discount_currency"), t("published_fare"))],
+            ["Commission given", both(t("foreign_commission_given") || null, t("discount_currency"), t("commission_given"))],
+            ["Balance commission", both(t("foreign_balance_commission") || null, t("discount_currency"), t("balance_commission"))],
           ]
         : []) as Array<[string, string]>),
     ];
@@ -354,11 +373,11 @@ function PackageDetailsPanel({ request }: { request: ServiceRequestDetail }) {
                     {COMPONENT_NAME[component.kind]} {counts[component.kind]}
                   </span>
                   <span className="text-xs tabular-nums text-muted-foreground">
-                    Selling <span className="font-semibold text-foreground">{naira(component.selling_price)}</span> · Cost{" "}
-                    {naira(component.cost_price)}
-                    {component.foreign_amount !== null
-                      ? ` · ${formatMoney(component.foreign_amount, request.foreign_currency || "USD")}`
-                      : ""}
+                    Selling{" "}
+                    <span className="font-semibold text-foreground">
+                      {both(component.foreign_selling_price, request.pricing_currency, component.selling_price)}
+                    </span>{" "}
+                    · Cost {both(component.foreign_cost_price, request.pricing_currency, component.cost_price)}
                   </span>
                 </div>
                 <dl className="grid gap-x-6 gap-y-3 p-4 sm:grid-cols-2 xl:grid-cols-3">
@@ -463,7 +482,7 @@ function ServiceDetails({ request }: { request: ServiceRequestDetail }) {
   return null;
 }
 
-type ReasonAction = "reject" | "cancel";
+type ReasonAction = "reject" | "cancel" | "change" | "void";
 
 export default function RequestDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -473,13 +492,14 @@ export default function RequestDetailPage() {
   const [reasonFor, setReasonFor] = useState<ReasonAction | null>(null);
   const [reason, setReason] = useState("");
   const [reasonError, setReasonError] = useState("");
-  const [confirmComplete, setConfirmComplete] = useState(false);
   const [confirmApprove, setConfirmApprove] = useState(false);
   const [history, setHistory] = useState<RequestEvent[]>([]);
   const [historyPage, setHistoryPage] = useState(1);
   const [historyMore, setHistoryMore] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
+  const [comment, setComment] = useState("");
+  const [commentError, setCommentError] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -537,10 +557,35 @@ export default function RequestDetailPage() {
     const ok =
       reasonFor === "reject"
         ? await act("reject", () => rejectRequest(request.id, reason.trim()), "Request rejected.")
-        : await act("cancel", () => cancelRequest(request.id, reason.trim()), "Request cancelled.");
+        : reasonFor === "change"
+          ? await act("change", () => requestChange(request.id, reason.trim()), "Sent back to the submitter for changes.")
+          : reasonFor === "void"
+            ? await act("void", () => voidRequest(request.id, reason.trim()), "Transaction voided.")
+            : await act("cancel", () => cancelRequest(request.id, reason.trim()), "Request cancelled.");
     if (ok) {
       setReasonFor(null);
       setReason("");
+    }
+  }
+
+  async function submitComment(event: React.FormEvent) {
+    event.preventDefault();
+    if (!request) return;
+    const text = comment.trim();
+    if (!text) {
+      setCommentError("Write a comment first.");
+      return;
+    }
+    setBusy("comment");
+    try {
+      const added = await addComment(request.id, text);
+      // Newest first, as the history is listed.
+      setHistory((current) => [added, ...current]);
+      setComment("");
+    } catch (err) {
+      setCommentError(extractApiErrorMessage(err, "The comment was not saved. Try again."));
+    } finally {
+      setBusy(null);
     }
   }
 
@@ -573,12 +618,16 @@ export default function RequestDetailPage() {
   }
 
   const ticket = request.ticket;
+  /** A price in the pricing currency (as typed), or in Naira. */
+  const inPricing = (foreign: string | null, local: string) =>
+    request.pricing_currency && foreign !== null ? formatMoney(foreign, request.pricing_currency) : naira(local);
   const allowed = request.allowed;
   const credit = request.credit;
   const pending = request.status === "pending_approval";
-  const closed = request.status === "cancelled" || request.status === "rejected";
+  const closed = request.status === "cancelled" || request.status === "rejected" || request.status === "voided";
+  const excess = request.excess_received;
   const EvidenceIcon = request.evidence?.content_type === "application/pdf" ? FileText : ImageIcon;
-  const complete = COMPLETE[request.service];
+  const reopening = request.review_status === "reviewed";
 
   return (
     <div className="space-y-6 max-w-full">
@@ -596,24 +645,50 @@ export default function RequestDetailPage() {
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-sm text-muted-foreground">{request.reference}</span>
             <RequestStatusBadge status={request.status} stage={request.approval_stage} />
+            <ReviewBadge status={request.review_status} />
             <Badge variant="secondary">{request.payment_type === "cash" ? "Cash" : "Credit"}</Badge>
             {request.party_type === "affiliate" ? <Badge variant="secondary">Affiliate</Badge> : null}
+            {excess ? <Badge variant="warning">Overpaid</Badge> : null}
           </div>
           <h1 className="mt-2 text-xl font-bold tracking-tight text-foreground text-balance break-words sm:text-2xl">
             {request.title}
           </h1>
         </div>
         <div className="flex flex-wrap gap-2 shrink-0">
-          {allowed.complete ? (
-            <Button onClick={() => setConfirmComplete(true)} disabled={busy !== null} className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
-              <CheckCircle2 className="mr-1.5 size-4" />
-              {complete.button}
+          {allowed.resubmit ? (
+            <Button asChild className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
+              <Link href={`/service-requests/requests/${request.id}/edit`}>
+                <Pencil className="mr-1.5 size-4" />
+                Make the changes
+              </Link>
+            </Button>
+          ) : null}
+          {allowed.request_change ? (
+            <Button variant="outline" onClick={() => setReasonFor("change")} disabled={busy !== null}>
+              <Undo2 className="mr-1.5 size-4" />
+              {reopening ? "Reopen for changes" : "Ask for changes"}
+            </Button>
+          ) : null}
+          {allowed.review ? (
+            <Button
+              onClick={() => act("review", () => reviewRequest(request.id), "Marked reviewed.")}
+              disabled={busy !== null}
+              className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
+            >
+              {busy === "review" ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : <ClipboardCheck className="mr-1.5 size-4" />}
+              Mark reviewed
             </Button>
           ) : null}
           {allowed.cancel ? (
             <Button variant="outline" onClick={() => setReasonFor("cancel")} disabled={busy !== null}>
               <XCircle className="mr-1.5 size-4" />
               Cancel request
+            </Button>
+          ) : null}
+          {allowed.void ? (
+            <Button variant="outline" onClick={() => setReasonFor("void")} disabled={busy !== null}>
+              <Eraser className="mr-1.5 size-4" />
+              Void
             </Button>
           ) : null}
           {allowed.copy ? (
@@ -663,9 +738,31 @@ export default function RequestDetailPage() {
         </div>
       ) : null}
 
+      {request.review_status === "changes_requested" ? (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/[0.07] p-5">
+          <p className="font-semibold text-foreground">The reviewer asked for changes</p>
+          <p className="mt-1 text-sm text-foreground whitespace-pre-wrap">{request.review_note}</p>
+          <p className="mt-2 text-sm text-foreground/80">
+            {allowed.resubmit
+              ? "Make the changes and resubmit it. It is then reviewed again."
+              : "The submitter makes the changes and resubmits it. The day cannot be closed until it is reviewed again."}
+          </p>
+        </div>
+      ) : null}
+
+      {request.day_closed ? (
+        <div className="flex items-start gap-3 rounded-xl border border-border bg-muted/40 p-4 text-sm text-foreground">
+          <Lock className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <p>
+            Tourism Accounts has closed this day, so the transaction can no longer change. A correction is made with a new,
+            linked transaction.
+          </p>
+        </div>
+      ) : null}
+
       {closed && request.closed_reason ? (
         <div className="rounded-xl border border-[#dc2626]/25 bg-[#dc2626]/[0.05] p-5">
-          <p className="text-sm font-semibold text-foreground">{request.status === "rejected" ? "Why it was rejected" : "Why it was cancelled"}</p>
+          <p className="text-sm font-semibold text-foreground">{request.status === "rejected" ? "Why it was rejected" : request.status === "voided" ? "Why it was voided" : "Why it was cancelled"}</p>
           <p className="mt-1 text-sm text-foreground whitespace-pre-wrap">{request.closed_reason}</p>
         </div>
       ) : null}
@@ -675,15 +772,33 @@ export default function RequestDetailPage() {
         <div className="min-w-0 space-y-6">
           <ServiceDetails request={request} />
 
+          <Panel title="Relationship">
+            <dl className="grid gap-x-6 gap-y-5 sm:grid-cols-2">
+              <Detail label="Relationship manager">
+                {request.relationship_manager ? personName(request.relationship_manager) : null}
+              </Detail>
+              <Detail label="Referrer">{request.referrer ? personName(request.referrer) : null}</Detail>
+            </dl>
+            {request.payment_type === "credit" ? (
+              <p className="mt-3 text-xs text-muted-foreground">Copied from the credit client when the request was submitted.</p>
+            ) : null}
+          </Panel>
+
           <Panel title="Pricing">
             <dl className="grid gap-4 sm:grid-cols-3">
               <div className="rounded-lg bg-muted/50 px-4 py-3">
                 <dt className="text-xs text-muted-foreground">Selling price</dt>
-                <dd className="mt-1 text-lg font-semibold tabular-nums text-foreground">{naira(request.selling_price)}</dd>
+                <dd className="mt-1 text-lg font-semibold tabular-nums text-foreground">
+                  {inPricing(request.foreign_selling_price, request.selling_price)}
+                </dd>
+                {request.pricing_currency ? <dd className="text-xs tabular-nums text-muted-foreground">{naira(request.selling_price)}</dd> : null}
               </div>
               <div className="rounded-lg bg-muted/50 px-4 py-3">
                 <dt className="text-xs text-muted-foreground">Cost price</dt>
-                <dd className="mt-1 text-lg font-semibold tabular-nums text-foreground">{naira(request.cost_price)}</dd>
+                <dd className="mt-1 text-lg font-semibold tabular-nums text-foreground">
+                  {inPricing(request.foreign_cost_price, request.cost_price)}
+                </dd>
+                {request.pricing_currency ? <dd className="text-xs tabular-nums text-muted-foreground">{naira(request.cost_price)}</dd> : null}
               </div>
               <div
                 className={cn(
@@ -698,28 +813,31 @@ export default function RequestDetailPage() {
                     isNegative(request.revenue) ? "text-destructive-text" : "text-success-text",
                   )}
                 >
-                  {naira(request.revenue)}
+                  {inPricing(request.foreign_revenue, request.revenue)}
                 </dd>
+                {request.pricing_currency ? <dd className="text-xs tabular-nums text-muted-foreground">{naira(request.revenue)}</dd> : null}
               </div>
             </dl>
-            {(ticket && ticket.published_fare !== null) || request.foreign_amount !== null ? (
+            {request.pricing_currency ? (
+              <p className="mt-3 text-xs text-muted-foreground">
+                Priced in {request.pricing_currency} at {rateText(request.pricing_rate, request.pricing_currency)}.
+              </p>
+            ) : null}
+            {ticket && ticket.published_fare !== null ? (
               <dl className="mt-5 grid gap-x-6 gap-y-4 border-t border-border pt-5 sm:grid-cols-2 xl:grid-cols-4">
-                {ticket && ticket.published_fare !== null ? (
-                  <>
-                    <Detail label="Published fare">{naira(ticket.published_fare)}</Detail>
-                    <Detail label="Net commission (after WHT)">{naira(ticket.net_commission)}</Detail>
-                    <Detail label="Commission given to the customer">{naira(ticket.commission_given)}</Detail>
-                    <Detail label="Balance commission">{naira(ticket.balance_commission)}</Detail>
-                  </>
+                {ticket.discount_currency ? (
+                  <Detail label="Discount currency">{rateText(ticket.discount_rate, ticket.discount_currency)}</Detail>
                 ) : null}
-                {request.foreign_amount !== null ? (
-                  <>
-                    <Detail label="Amount in other currency">{formatMoney(request.foreign_amount, request.foreign_currency)}</Detail>
-                    <Detail label="Exchange rate">
-                      ₦{Number(request.exchange_rate).toLocaleString("en-NG")} per {request.foreign_currency}
-                    </Detail>
-                  </>
-                ) : null}
+                <Detail label="Published fare">{both(ticket.foreign_published_fare, ticket.discount_currency, ticket.published_fare)}</Detail>
+                <Detail label="Net commission (after WHT)">
+                  {both(ticket.foreign_net_commission, ticket.discount_currency, ticket.net_commission)}
+                </Detail>
+                <Detail label="Commission given to the customer">
+                  {both(ticket.foreign_commission_given, ticket.discount_currency, ticket.commission_given)}
+                </Detail>
+                <Detail label="Balance commission">
+                  {both(ticket.foreign_balance_commission, ticket.discount_currency, ticket.balance_commission)}
+                </Detail>
               </dl>
             ) : null}
           </Panel>
@@ -730,10 +848,20 @@ export default function RequestDetailPage() {
           {request.payment_type === "cash" ? (
             <Panel title="Payment">
               <p className="text-xs text-muted-foreground">Amount received</p>
-              <p className="mt-1 text-2xl font-semibold tabular-nums text-foreground">{naira(request.amount_paid)}</p>
-              {request.amount_paid !== null && Number(request.amount_paid) > Number(request.selling_price) ? (
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {formatMoney(Number(request.amount_paid) - Number(request.selling_price), "NGN")} more than the selling price.
+              <p className="mt-1 text-2xl font-semibold tabular-nums text-foreground">
+                {request.payment_currency && request.foreign_amount_paid !== null
+                  ? formatMoney(request.foreign_amount_paid, request.payment_currency)
+                  : naira(request.amount_paid)}
+              </p>
+              {request.payment_currency ? (
+                <p className="mt-0.5 text-xs tabular-nums text-muted-foreground">
+                  {naira(request.amount_paid)} at {rateText(request.payment_rate, request.payment_currency)}
+                </p>
+              ) : null}
+              {excess ? (
+                <p className="mt-2 rounded-md bg-amber-500/[0.1] px-2.5 py-1.5 text-xs text-foreground">
+                  <span className="font-semibold">Overpaid:</span> {formatMoney(excess.amount, excess.currency)} more than the selling
+                  price.
                 </p>
               ) : (
                 <p className="mt-1 text-xs text-muted-foreground">Paid in full.</p>
@@ -782,6 +910,36 @@ export default function RequestDetailPage() {
           ) : null}
 
           <Panel title="Activity">
+            <form onSubmit={submitComment} className="mb-5 space-y-2">
+              <Label htmlFor="comment" className="sr-only">
+                Add a comment
+              </Label>
+              <Textarea
+                id="comment"
+                value={comment}
+                maxLength={MAX_COMMENT}
+                rows={2}
+                placeholder="Add a comment"
+                onChange={(event) => {
+                  setComment(event.target.value);
+                  setCommentError("");
+                }}
+                aria-invalid={Boolean(commentError)}
+                aria-describedby={commentError ? "comment-error" : undefined}
+              />
+              {commentError ? (
+                <p id="comment-error" className="text-xs text-destructive-text">
+                  {commentError}
+                </p>
+              ) : null}
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-muted-foreground">The submitter and earlier commenters are told.</p>
+                <Button type="submit" size="sm" variant="outline" disabled={busy !== null}>
+                  {busy === "comment" ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : null}
+                  Comment
+                </Button>
+              </div>
+            </form>
             {historyLoading && history.length === 0 ? (
               <div className="space-y-3">
                 <Skeleton className="h-10" />
@@ -799,10 +957,33 @@ export default function RequestDetailPage() {
                       <div className="min-w-0 pt-0.5">
                         <p className="text-sm text-foreground">
                           <span className="font-medium">{event.actor?.full_name ?? "Someone"}</span>{" "}
-                          {event.action === "completed" ? complete.event : EVENT_TEXT[event.action]}
+                          {EVENT_TEXT[event.action]}
                         </p>
                         <p className="text-xs text-muted-foreground">{when(event.created_at)}</p>
-                        {event.note ? <p className="mt-1 text-xs text-foreground/80 break-words">{event.note}</p> : null}
+                        {event.note ? (
+                          <p
+                            className={cn(
+                              "mt-1 break-words whitespace-pre-wrap",
+                              event.action === "commented"
+                                ? "rounded-md bg-muted/60 px-2.5 py-1.5 text-sm text-foreground"
+                                : "text-xs text-foreground/80",
+                            )}
+                          >
+                            {event.note}
+                          </p>
+                        ) : null}
+                        {event.changes && event.changes.length ? (
+                          <ul className="mt-1.5 space-y-1 text-xs text-muted-foreground">
+                            {event.changes.map(([label, before, after]) => (
+                              <li key={label} className="break-words">
+                                <span className="font-medium text-foreground">{label}</span>: {before || "(empty)"} →{" "}
+                                <span className="text-foreground">{after || "(empty)"}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : event.action === "resubmitted" ? (
+                          <p className="mt-1 text-xs text-muted-foreground">Nothing was changed.</p>
+                        ) : null}
                       </div>
                     </li>
                   );
@@ -828,11 +1009,27 @@ export default function RequestDetailPage() {
       <Dialog open={reasonFor !== null} onOpenChange={(open) => !busy && !open && setReasonFor(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{reasonFor === "reject" ? "Reject this request" : "Cancel this request"}</DialogTitle>
+            <DialogTitle>
+              {reasonFor === "reject"
+                ? "Reject this request"
+                : reasonFor === "change"
+                  ? reopening
+                    ? "Reopen for changes"
+                    : "Ask for changes"
+                  : reasonFor === "void"
+                    ? "Void this transaction"
+                    : "Cancel this request"}
+            </DialogTitle>
             <DialogDescription>
               {reasonFor === "reject"
                 ? "The submitter and everyone involved are told why. The client's balance does not change."
-                : request.payment_type === "credit" && request.status !== "pending_approval"
+                : reasonFor === "change"
+                  ? reopening
+                    ? "It was reviewed: the submitter is told what to change, and Tourism Accounts is told it is reopened. The day cannot be closed until it is reviewed again."
+                    : "The submitter is told what to change. Once they resubmit it, it comes back for review."
+                  : reasonFor === "void"
+                    ? `Use this when the ${SERVICES[request.service].noun} was undone today, the day it was submitted, at no charge. It leaves the day's review and the totals.${request.payment_type === "credit" ? " The amount goes back to the client's balance." : ""} Everyone involved is told why. After today, a refund is the way back.`
+                  : request.payment_type === "credit" && request.status !== "pending_approval"
                   ? "Everyone involved is told why, and the amount goes back to the client's balance. You can start a new request from this one."
                   : "Everyone involved is told why. You can start a new request from this one."}
             </DialogDescription>
@@ -858,7 +1055,7 @@ export default function RequestDetailPage() {
             </Button>
             <Button onClick={submitReason} disabled={busy !== null} className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
               {busy ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : null}
-              {reasonFor === "reject" ? "Reject request" : "Cancel request"}
+              {reasonFor === "reject" ? "Reject request" : reasonFor === "change" ? "Send back" : reasonFor === "void" ? "Void" : "Cancel request"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -922,31 +1119,6 @@ export default function RequestDetailPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={confirmComplete} onOpenChange={(open) => !busy && setConfirmComplete(open)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{complete.title}</DialogTitle>
-            <DialogDescription>
-              This completes the request. Everyone involved is told, and it can no longer be cancelled.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmComplete(false)} disabled={busy !== null}>
-              Go back
-            </Button>
-            <Button
-              onClick={async () => {
-                if (await act("complete", () => completeRequest(request.id), complete.toast)) setConfirmComplete(false);
-              }}
-              disabled={busy !== null}
-              className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
-            >
-              {busy === "complete" ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : null}
-              {complete.button}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }

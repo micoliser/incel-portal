@@ -21,18 +21,19 @@ import {
   Trash2,
 } from "lucide-react";
 
+import { StaffPicker, personName } from "@/components/clients/staff-picker";
 import { CreditClientPicker } from "@/components/service-requests/credit-client-picker";
 import { SuggestInput } from "@/components/service-requests/suggest-input";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { fieldErrors, formatMoney } from "@/lib/api/clients";
 import {
-  FOREIGN_CURRENCIES,
   amountOrNull,
   parseAmount,
   SERVICES,
   checkRequest,
+  checkResubmit,
+  resubmitRequest,
   submitRequest,
   uploadEvidence,
   type Evidence,
@@ -43,10 +44,32 @@ import { extractApiErrorMessage } from "@/lib/api-errors";
 import { cn } from "@/lib/utils";
 
 import { CreditMeter } from "./credit-meter";
+import { CurrencyFields } from "./currency-fields";
 import { Computed, Field, Group, Segmented, Toggle } from "./parts";
 import { EvidenceDrop, type AttachedEvidence } from "./evidence-drop";
 import { PackageComponents } from "./package-components";
-import { COMPONENT_LABEL, FIELD_STEP, PEOPLE, SERVICE_CHOICES, STEPS, checkStep, componentFigures, figures, stepsFor, withPrefills, type Errors, type StepId, type TicketValues } from "./model";
+import {
+  COMPONENT_LABEL,
+  FIELD_STEP,
+  PEOPLE,
+  SERVICE_CHOICES,
+  STEPS,
+  checkStep,
+  currencyOf,
+  figures,
+  followDiscount,
+  inCurrency,
+  negativeRevenue,
+  packageParts,
+  stepsFor,
+  toNaira,
+  withPrefills,
+  zeroRevenue,
+  type Errors,
+  type Fx,
+  type StepId,
+  type TicketValues,
+} from "./model";
 import { Stepper } from "./stepper";
 import { SummaryRail } from "./summary-rail";
 
@@ -64,8 +87,13 @@ type Props = {
   serviceChosen?: boolean;
   /** The services this person may submit; the service step offers only these (all when unknown). */
   allowedServices?: string[];
+  /** The request being changed after the reviewer asked for changes. Its service, cash or credit and credit client stay. */
+  editing?: string | null;
   onSubmitted: (request: ServiceRequestDetail) => void;
 };
+
+/** Steps that cannot be changed when editing a submitted request. */
+const LOCKED_WHEN_EDITING: StepId[] = ["service", "payment"];
 
 const SERVICE_ICONS = { ticket: Plane, visa: FileCheck2, hotel: BedDouble, other_service: Sparkles, travel_package: Luggage } as const;
 // Package fields that components are filled in from.
@@ -90,19 +118,27 @@ function serverErrors(error: unknown): Errors {
   return flat;
 }
 
-const FAR_ABOVE_NOTE = " (far more than the selling price: check it)";
+/** An amount typed in another currency, with its Naira amount: "USD 100.00 (₦150,000.00)". */
+function withNaira(amount: number | null, fx: Fx): string {
+  if (amount === null) return "—";
+  if (!fx) return naira(amount);
+  return `${inCurrency(amount, fx)} (${naira(toNaira(amount, fx))})`;
+}
 
-/** Amount × rate is far above the selling price: probably a typo, but it may be right. */
-function FarAboveWarning({ currency, credit }: { currency: string; credit: boolean }) {
-  return (
-    <p role="status" className="flex gap-1.5 text-xs text-amber-800 dark:text-amber-200">
-      <AlertTriangle className="mt-px size-3.5 shrink-0" aria-hidden="true" />
-      <span>
-        This is far more than the selling price. Check the amount in {currency || "the other currency"}
-        {credit ? ": it is what the client's credit is charged." : "."}
-      </span>
-    </p>
-  );
+/** The currency a field is typed in, for its label: "₦" or "USD". */
+const symbol = (fx: Fx) => (fx ? fx.currency || "other currency" : "₦");
+
+/** "USD at ₦1,500" */
+function rateText(fx: Fx): string {
+  if (!fx) return "Naira";
+  return `${fx.currency || "—"} at ${fx.rate === null ? "—" : `₦${fx.rate.toLocaleString("en-NG", { maximumFractionDigits: 6 })}`}`;
+}
+
+/** The Naira amount under a field typed in another currency. */
+function nairaHint(amount: number | null, fx: Fx): string | undefined {
+  if (!fx) return undefined;
+  const value = toNaira(amount, fx);
+  return value === null ? `In Naira at the ${currencyOf(fx)} rate.` : `= ${naira(value)}`;
 }
 
 function newToken() {
@@ -115,11 +151,12 @@ function newToken() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-export function TicketWizard({ initial, createdFrom, serviceChosen = false, allowedServices, onSubmitted }: Props) {
+export function TicketWizard({ initial, createdFrom, serviceChosen = false, allowedServices, editing = null, onSubmitted }: Props) {
+  const opened = Boolean(createdFrom || editing);
   const [values, setValues] = useState<TicketValues>(initial);
-  const [chosen, setChosen] = useState(serviceChosen || Boolean(createdFrom));
-  const [step, setStep] = useState<StepId>(createdFrom ? "review" : "service");
-  const [reached, setReached] = useState(createdFrom ? STEPS.length - 1 : 0);
+  const [chosen, setChosen] = useState(serviceChosen || opened);
+  const [step, setStep] = useState<StepId>(opened ? "review" : "service");
+  const [reached, setReached] = useState(opened ? STEPS.length - 1 : 0);
   const [errors, setErrors] = useState<Errors>({});
   const [submitting, setSubmitting] = useState(false);
   const [submitStage, setSubmitStage] = useState<"checking" | "uploading" | "saving">("checking");
@@ -140,7 +177,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
 
   const set = useCallback(<K extends keyof TicketValues>(field: K, value: TicketValues[K]) => {
     setValues((current) => {
-      const next = { ...current, [field]: value };
+      const next = followDiscount({ ...current, [field]: value }, field);
       // A package's components follow its travellers, dates and primary vendor until changed there.
       if (PACKAGE_SOURCES.has(field as string)) {
         next.components = next.components.map((component) => withPrefills(component, next));
@@ -148,7 +185,12 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
       return next;
     });
     setErrors((current) => {
-      const key = field === "client" ? "client_id" : (field as string);
+      const key =
+        field === "client" || field === "relationship_manager" || field === "referrer"
+          ? field === "client"
+            ? "client_id"
+            : `${field}_id`
+          : (field as string);
       if (!current[key]) return current;
       const next = { ...current };
       delete next[key];
@@ -209,16 +251,25 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
 
   function payload(evidence: Evidence | null): RequestPayload {
     const credit = values.payment_type === "credit" && values.client;
-    const usesForeign = f.foreignClient || values.foreign;
+    // A credit request takes its client's people, so only a cash form sends them.
+    const people = credit
+      ? {}
+      : { relationship_manager_id: values.relationship_manager?.id ?? null, referrer_id: values.referrer?.id ?? null };
     const names = (list: string[]) => list.map((name) => name.trim()).filter(Boolean);
     const money = (value: string) => amountOrNull(value);
-    const component = (c: (typeof values.components)[number]): Record<string, unknown> => {
+    // A section's currency and rate as sent: "" and null for Naira; a shared currency sends the rate it shares.
+    const fxFields = (fx: Fx, rate: string) => ({
+      currency: fx ? fx.currency : "",
+      rate: fx ? (fx.locked ? (fx.rate === null ? null : String(fx.rate)) : money(rate)) : null,
+    });
+    const pricing = fxFields(f.pricingFx, values.pricing_rate);
+    const parts = values.service === "travel_package" ? packageParts(values, f.pricingFx) : [];
+    const component = (c: (typeof values.components)[number], index: number): Record<string, unknown> => {
       const common = {
         kind: c.kind,
         vendor: c.vendor.trim(),
         selling_price: money(c.selling_price) ?? "",
         cost_price: c.kind === "ticket" && c.discount ? null : money(c.cost_price),
-        foreign_amount: usesForeign ? money(c.foreign_amount) : null,
       };
       if (c.kind === "visa") return { ...common, applicants: names(c.applicants), country: c.country.trim(), visa_type: c.visa_type.trim() };
       if (c.kind === "hotel") {
@@ -252,13 +303,23 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
         published_fare: c.discount ? money(c.published_fare) : null,
         net_commission: c.discount ? money(c.net_commission) : null,
         commission_given: c.discount ? money(c.commission_given) : null,
+        discount_currency: fxFields(parts[index]?.discountFx ?? null, c.discount_rate).currency,
+        discount_rate: fxFields(parts[index]?.discountFx ?? null, c.discount_rate).rate,
       };
+    };
+    const cash = values.payment_type === "cash";
+    const payment = fxFields(f.paymentFx, values.payment_rate);
+    const paid = {
+      amount_paid: cash ? money(values.amount_paid) : null,
+      payment_currency: cash ? payment.currency : "",
+      payment_rate: cash ? payment.rate : null,
     };
     if (values.service === "travel_package") {
       return {
         payment_type: values.payment_type ?? "cash",
         client_id: credit ? values.client!.id : null,
         client_name: credit ? undefined : values.client_name.trim(),
+        ...people,
         travellers: names(values.travellers),
         travel_start: values.travel_start,
         travel_end: values.travel_end || null,
@@ -266,11 +327,11 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
         primary_vendor: values.primary_vendor.trim(),
         components: values.components.map(component),
         confirm_zero_revenue: values.confirm_zero_revenue,
-        foreign_currency: usesForeign ? f.foreignCurrency : "",
-        exchange_rate: usesForeign ? money(values.exchange_rate) : null,
-        amount_paid: values.payment_type === "cash" ? money(values.amount_paid) : null,
+        pricing_currency: pricing.currency,
+        pricing_rate: pricing.rate,
+        ...paid,
         evidence: values.payment_type === "cash" ? evidence : null,
-        created_from: createdFrom,
+        created_from: editing ? null : createdFrom,
         client_token: clientToken.current,
       };
     }
@@ -306,20 +367,26 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
       payment_type: values.payment_type ?? "cash",
       client_id: credit ? values.client!.id : null,
       client_name: credit ? undefined : values.client_name.trim(),
+      ...people,
       ...details,
       vendor: values.vendor.trim(),
       published_fare: f.discountUsed ? amountOrNull(values.published_fare) : null,
       net_commission: f.discountUsed ? amountOrNull(values.net_commission) : null,
       commission_given: f.discountUsed ? amountOrNull(values.commission_given) : null,
+      ...(values.service === "ticket"
+        ? {
+            discount_currency: fxFields(f.discountFx, values.discount_rate).currency,
+            discount_rate: fxFields(f.discountFx, values.discount_rate).rate,
+          }
+        : {}),
       selling_price: amountOrNull(values.selling_price) ?? "",
       cost_price: f.discountUsed ? null : amountOrNull(values.cost_price),
       confirm_zero_revenue: values.confirm_zero_revenue,
-      foreign_currency: usesForeign ? f.foreignCurrency : "",
-      foreign_amount: usesForeign ? amountOrNull(values.foreign_amount) : null,
-      exchange_rate: usesForeign ? amountOrNull(values.exchange_rate) : null,
-      amount_paid: values.payment_type === "cash" ? amountOrNull(values.amount_paid) : null,
+      pricing_currency: pricing.currency,
+      pricing_rate: pricing.rate,
+      ...paid,
       evidence: values.payment_type === "cash" ? evidence : null,
-      created_from: createdFrom,
+      created_from: editing ? null : createdFrom,
       client_token: clientToken.current,
     };
   }
@@ -344,7 +411,9 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
       const described: Evidence | null = file
         ? { object_key: "", file_name: file.name, content_type: file.type, size: file.size }
         : values.evidence;
-      const checked = await checkRequest(values.service, payload(cash ? described : null));
+      const checked = editing
+        ? await checkResubmit(editing, payload(cash ? described : null))
+        : await checkRequest(values.service, payload(cash ? described : null));
       if ("id" in checked) {
         // Already submitted by an earlier attempt whose response never arrived.
         submitted.current = true;
@@ -360,7 +429,9 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
       }
       // 3. Save the request.
       setSubmitStage("saving");
-      const created = await submitRequest(values.service, payload(cash ? evidence : null));
+      const created = editing
+        ? await resubmitRequest(editing, payload(cash ? evidence : null))
+        : await submitRequest(values.service, payload(cash ? evidence : null));
       submitted.current = true;
       onSubmitted(created);
     } catch (error) {
@@ -371,18 +442,22 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
         const stepOf = (field: string): StepId | undefined => {
           if (field.startsWith("components.")) return "pricing";
           // A package's currency and rate are set on its own step.
-          if (values.service === "travel_package" && (field === "foreign_currency" || field === "exchange_rate")) return "details";
+          if (values.service === "travel_package" && (field === "pricing_currency" || field === "pricing_rate")) return "details";
           return FIELD_STEP[field];
         };
         const first = STEPS.find((s) => fields.some((field) => stepOf(field) === s.id))?.id ?? "review";
         go(first);
         setErrors(byField);
-        setServerError("The request was not submitted. Correct the fields marked in red and continue.");
+        setServerError(
+          editing
+            ? "The changes were not saved. Correct the fields marked in red and continue."
+            : "The request was not submitted. Correct the fields marked in red and continue.",
+        );
       } else {
         setServerError(
           error instanceof Error && !("isAxiosError" in error)
             ? error.message
-            : extractApiErrorMessage(error, "The request could not be submitted. Try again."),
+            : extractApiErrorMessage(error, editing ? "The changes could not be saved. Try again." : "The request could not be submitted. Try again."),
         );
       }
     } finally {
@@ -391,6 +466,14 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
     }
   }
 
+  /** The selling price the amount received must cover, in the payment's currency when it is the pricing's, else in Naira. */
+  const paidHint = () => {
+    const samePricing = currencyOf(f.paymentFx) === currencyOf(f.pricingFx);
+    const target = samePricing ? inCurrency(f.selling, f.pricingFx) : naira(f.sellingNaira);
+    const converted = f.paymentFx && f.paidNaira !== null ? `${naira(f.paidNaira)}. ` : "";
+    if (f.selling === null) return converted ? `= ${converted.trim()}` : undefined;
+    return `${converted ? `= ${converted}` : ""}At least the selling price of ${target}${samePricing ? "" : " in Naira"}.`;
+  };
   const err = (field: string) => errors[field];
   const invalid = (field: string) => ({
     "aria-invalid": Boolean(errors[field]),
@@ -478,27 +561,24 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
           rows: [
             ...(f.discountUsed
               ? ([
-                  ["Published fare", naira(Number(values.published_fare.replace(/,/g, "")) || 0)],
-                  ["Balance commission", naira(f.balanceCommission)],
+                  ...(f.discountFx ? [["Discount currency", rateText(f.discountFx)]] : []),
+                  ["Published fare", withNaira(parseAmount(values.published_fare), f.discountFx)],
+                  ["Balance commission", withNaira(f.balanceCommission, f.discountFx)],
                 ] as Array<[string, string]>)
               : []),
-            ["Selling price", naira(f.selling)],
-            ["Cost price", naira(f.cost)],
-            ["Revenue", naira(f.revenue)],
-            ...(f.foreignClient || values.foreign
-              ? ([[`In ${f.foreignCurrency}`, `${f.foreignAmount ?? "—"} at ₦${f.rate ?? "—"}${f.coverageHigh ? FAR_ABOVE_NOTE : ""}`]] as Array<
-                  [string, string]
-                >)
-              : []),
+            ...(f.pricingFx ? ([["Pricing currency", rateText(f.pricingFx)]] as Array<[string, string]>) : []),
+            ["Selling price", withNaira(f.selling, f.pricingFx)],
+            ["Cost price", withNaira(f.cost, f.pricingFx)],
+            ["Revenue", f.pricingFx ? `${inCurrency(f.revenue, f.pricingFx)} (${naira(f.revenueNaira)})` : naira(f.revenue)],
           ],
         },
       ];
     }
-    const rate = f.foreignClient || values.foreign ? parseAmount(values.exchange_rate) : null;
+    const parts = packageParts(values, f.pricingFx);
     const counts: Record<string, number> = {};
-    const componentSections: ReviewSection[] = values.components.map((component) => {
+    const componentSections: ReviewSection[] = values.components.map((component, index) => {
       counts[component.kind] = (counts[component.kind] ?? 0) + 1;
-      const cf = componentFigures(component, rate);
+      const cf = parts[index];
       const own: Array<[string, string]> =
         component.kind === "ticket"
           ? [
@@ -534,11 +614,9 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
         rows: [
           ...own,
           ["Vendor", component.vendor],
-          ["Selling price", naira(cf.selling)],
-          ["Cost price", naira(cf.cost)],
-          ...((f.foreignClient || values.foreign
-            ? [[`In ${f.foreignCurrency}`, component.foreign_amount || "—"]]
-            : []) as Array<[string, string]>),
+          ...((cf.discountFx ? [["Discount currency", rateText(cf.discountFx)]] : []) as Array<[string, string]>),
+          ["Selling price", withNaira(cf.selling, f.pricingFx)],
+          ["Cost price", withNaira(cf.cost, f.pricingFx)],
         ],
       };
     });
@@ -549,12 +627,10 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
         title: "Package total",
         step: "pricing",
         rows: [
-          ["Total selling price", naira(f.selling)],
-          ["Total cost price", naira(f.cost)],
-          ["Total revenue", naira(f.revenue)],
-          ...((f.foreignClient || values.foreign
-            ? [[`In ${f.foreignCurrency}`, `${f.foreignAmount ?? "—"} at ₦${f.rate ?? "—"}${f.coverageHigh ? FAR_ABOVE_NOTE : ""}`]]
-            : []) as Array<[string, string]>),
+          ...((f.pricingFx ? [["Pricing currency", rateText(f.pricingFx)]] : []) as Array<[string, string]>),
+          ["Total selling price", withNaira(f.selling, f.pricingFx)],
+          ["Total cost price", withNaira(f.cost, f.pricingFx)],
+          ["Total revenue", f.pricingFx ? `${inCurrency(f.revenue, f.pricingFx)} (${naira(f.revenueNaira)})` : naira(f.revenue)],
         ],
       },
     ];
@@ -593,7 +669,13 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
 
   return (
     <div ref={top} className="scroll-mt-4 space-y-6">
-      <Stepper steps={steps} current={step} reached={reached} onGo={(target) => go(target)} />
+      <Stepper
+        steps={steps}
+        current={step}
+        reached={reached}
+        locked={editing ? LOCKED_WHEN_EDITING : undefined}
+        onGo={(target) => go(target)}
+      />
 
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_20rem] lg:items-start">
         <div className="min-w-0 rounded-xl border border-border bg-card shadow-[0_1px_3px_rgba(9,9,11,0.05),0_8px_24px_-12px_rgba(9,9,11,0.08)]">
@@ -747,7 +829,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                   <Group
                     title={`Credit ${partyLabel.toLowerCase()}`}
                     aside={
-                      values.client && !pickingClient ? (
+                      values.client && !pickingClient && !editing ? (
                         <Button type="button" variant="ghost" size="sm" onClick={() => setPickingClient(true)}>
                           <Pencil className="mr-1.5 size-3.5" />
                           Change
@@ -759,9 +841,23 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                       <div className="rounded-lg bg-muted/40 p-4">
                         <p className="font-semibold text-foreground">{values.client.name}</p>
                         <p className="mt-0.5 text-xs text-muted-foreground">
-                          TIN <span className="font-mono">{values.client.tin}</span> · {values.client.currency} ·{" "}
-                          {values.client.credit_days} credit days
+                          {values.client.tin ? (
+                            <>
+                              TIN <span className="font-mono">{values.client.tin}</span> ·{" "}
+                            </>
+                          ) : null}
+                          {values.client.currency} · {values.client.credit_days} credit days
                         </p>
+                        <dl className="mt-3 grid gap-3 text-xs sm:grid-cols-2">
+                          <div>
+                            <dt className="text-muted-foreground">Relationship manager</dt>
+                            <dd className="mt-0.5 text-foreground">{personName(values.client.relationship_manager)}</dd>
+                          </div>
+                          <div>
+                            <dt className="text-muted-foreground">Referrer</dt>
+                            <dd className="mt-0.5 text-foreground">{personName(values.client.referrer)}</dd>
+                          </div>
+                        </dl>
                         <div className="mt-4">
                           <CreditMeter
                             currency={values.client.currency}
@@ -793,6 +889,24 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                     >
                       {text("client_name", { maxLength: 200, autoComplete: "off" })}
                     </Field>
+                    <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                      <StaffPicker
+                        kind="relationship_manager"
+                        id="ticket-relationship_manager"
+                        label="Relationship manager (optional)"
+                        value={values.relationship_manager}
+                        onChange={(person) => set("relationship_manager", person)}
+                        error={err("relationship_manager_id")}
+                      />
+                      <StaffPicker
+                        kind="referrer"
+                        id="ticket-referrer"
+                        label="Referrer (optional)"
+                        value={values.referrer}
+                        onChange={(person) => set("referrer", person)}
+                        error={err("referrer_id")}
+                      />
+                    </div>
                   </Group>
                 )}
               </div>
@@ -919,50 +1033,35 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                       </div>
                     </Group>
                     <Group
-                      title="Amount in another currency"
+                      title="Pricing currency"
                       aside={
-                        f.foreignClient ? (
+                        f.credit ? (
                           <span className="text-xs text-muted-foreground">
-                            Required: {values.client?.name} is billed in {f.foreignCurrency}
+                            {values.client?.name} is billed in {values.client?.currency === "NGN" ? "Naira" : values.client?.currency}
                           </span>
                         ) : (
-                          <Toggle checked={values.foreign} onChange={(value) => set("foreign", value)} label="Client pays in another currency" />
+                          <Toggle checked={values.pricing_fx} onChange={(value) => set("pricing_fx", value)} label="Priced in another currency" />
                         )
                       }
                     >
-                      {f.foreignClient || values.foreign ? (
-                        <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
-                          <Field id="ticket-foreign_currency" label="Currency" required error={err("foreign_currency")}>
-                            {f.foreignClient ? (
-                              <p className="flex h-9 items-center rounded-md bg-muted/60 px-3 text-sm">{f.foreignCurrency}</p>
-                            ) : (
-                              <Select value={values.foreign_currency || undefined} onValueChange={(value) => set("foreign_currency", value)}>
-                                <SelectTrigger id="ticket-foreign_currency" className="w-full" aria-invalid={Boolean(err("foreign_currency"))}>
-                                  <SelectValue placeholder="Choose" />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  {FOREIGN_CURRENCIES.map((code) => (
-                                    <SelectItem key={code} value={code}>
-                                      {code}
-                                    </SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                            )}
-                          </Field>
-                          <Field
-                            id="ticket-exchange_rate"
-                            label={`Rate (₦ per ${f.foreignCurrency || "unit"})`}
-                            required
-                            error={err("exchange_rate")}
-                            hint="One rate for the whole package. Each component gives its own amount."
-                          >
-                            {text("exchange_rate", { inputMode: "decimal" })}
-                          </Field>
-                        </div>
+                      {f.pricingFx ? (
+                        <CurrencyFields
+                          id="ticket-pricing"
+                          fx={f.pricingFx}
+                          fixed={f.foreignClient ? values.client?.currency : null}
+                          currency={values.pricing_currency}
+                          rate={values.pricing_rate}
+                          onCurrency={(value) => set("pricing_currency", value)}
+                          onRate={(value) => set("pricing_rate", value)}
+                          currencyError={err("pricing_currency")}
+                          rateError={err("pricing_rate")}
+                          rateHint="One currency and rate for the whole package: every component is priced in it."
+                        />
                       ) : (
                         <p className="text-sm text-muted-foreground">
-                          On for the package means on for every flight, hotel, visa and other service in it.
+                          {f.credit
+                            ? "Every component is priced in Naira."
+                            : "Every component is priced in Naira. Turn this on to price the whole package in USD, AED, GBP or EUR."}
                         </p>
                       )}
                     </Group>
@@ -1051,9 +1150,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
               <PackageComponents
                 values={values}
                 errors={errors}
-                usesForeign={f.foreignClient || values.foreign}
-                currency={f.foreignCurrency}
-                rate={f.foreignClient || values.foreign ? parseAmount(values.exchange_rate) : null}
+                pricingFx={f.pricingFx}
                 onChange={(components) => {
                   set("components", components);
                   setErrors((current) =>
@@ -1079,14 +1176,49 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                 >
                   {f.discountUsed ? (
                     <div className="space-y-5">
+                      <Toggle
+                        checked={values.discount_fx}
+                        onChange={(value) => set("discount_fx", value)}
+                        label="Discount in another currency"
+                      />
+                      {f.discountFx ? (
+                        <CurrencyFields
+                          id="ticket-discount"
+                          fx={f.discountFx}
+                          currency={values.discount_currency}
+                          rate={values.discount_rate}
+                          onCurrency={(value) => set("discount_currency", value)}
+                          onRate={(value) => set("discount_rate", value)}
+                          currencyError={err("discount_currency")}
+                          rateError={err("discount_rate")}
+                        />
+                      ) : null}
                       <div className="grid gap-x-4 gap-y-5 sm:grid-cols-3">
-                        <Field id="ticket-published_fare" label="Published fare (₦)" required error={err("published_fare")} hint="The airline's fare.">
+                        <Field
+                          id="ticket-published_fare"
+                          label={`Published fare (${symbol(f.discountFx)})`}
+                          required
+                          error={err("published_fare")}
+                          hint={nairaHint(parseAmount(values.published_fare), f.discountFx) ?? "The airline's fare."}
+                        >
                           {text("published_fare", { inputMode: "decimal" })}
                         </Field>
-                        <Field id="ticket-net_commission" label="Net commission (₦)" required error={err("net_commission")} hint="After withholding tax.">
+                        <Field
+                          id="ticket-net_commission"
+                          label={`Net commission (${symbol(f.discountFx)})`}
+                          required
+                          error={err("net_commission")}
+                          hint={nairaHint(parseAmount(values.net_commission), f.discountFx) ?? "After withholding tax."}
+                        >
                           {text("net_commission", { inputMode: "decimal" })}
                         </Field>
-                        <Field id="ticket-commission_given" label="Commission given (₦)" required error={err("commission_given")} hint="To the customer.">
+                        <Field
+                          id="ticket-commission_given"
+                          label={`Commission given (${symbol(f.discountFx)})`}
+                          required
+                          error={err("commission_given")}
+                          hint={nairaHint(parseAmount(values.commission_given), f.discountFx) ?? "To the customer."}
+                        >
                           {text("commission_given", { inputMode: "decimal" })}
                         </Field>
                       </div>
@@ -1094,10 +1226,18 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                         <Computed
                           label="Balance commission"
                           hint="Net commission − commission given: what the company keeps."
-                          value={naira(f.balanceCommission)}
+                          value={withNaira(f.balanceCommission, f.discountFx)}
                           tone={f.balanceCommission !== null && f.balanceCommission < 0 ? "bad" : undefined}
                         />
-                        <Computed label="Cost price" hint="Published fare − commission given." value={naira(f.costFromDiscount)} />
+                        <Computed
+                          label="Cost price"
+                          hint={
+                            currencyOf(f.discountFx) === currencyOf(f.pricingFx)
+                              ? "Published fare − net commission."
+                              : `Published fare − net commission, in ${currencyOf(f.pricingFx) === "NGN" ? "Naira" : currencyOf(f.pricingFx)} at the rates above.`
+                          }
+                          value={withNaira(f.costFromDiscount, f.pricingFx)}
+                        />
                       </div>
                     </div>
                   ) : (
@@ -1108,92 +1248,69 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                 </Group>
                 ) : null}
 
-                <Group title="Prices">
-                  <div className="grid gap-x-4 gap-y-5 sm:grid-cols-3">
-                    <Field id="ticket-selling_price" label="Selling price (₦)" required error={err("selling_price")}>
-                      {text("selling_price", { inputMode: "decimal" })}
-                    </Field>
-                    {f.discountUsed ? (
-                      <Computed label="Cost price (₦)" value={naira(f.costFromDiscount)} />
+                <Group
+                  title="Prices"
+                  aside={
+                    f.credit ? (
+                      <span className="text-xs text-muted-foreground">
+                        {values.client?.name} is billed in {values.client?.currency === "NGN" ? "Naira" : values.client?.currency}
+                      </span>
                     ) : (
-                      <Field id="ticket-cost_price" label="Cost price (₦)" required error={err("cost_price")}>
-                        {text("cost_price", { inputMode: "decimal" })}
+                      <Toggle checked={values.pricing_fx} onChange={(value) => set("pricing_fx", value)} label="Priced in another currency" />
+                    )
+                  }
+                >
+                  <div className="space-y-5">
+                    {f.pricingFx ? (
+                      <CurrencyFields
+                        id="ticket-pricing"
+                        fx={f.pricingFx}
+                        fixed={f.foreignClient ? values.client?.currency : null}
+                        currency={values.pricing_currency}
+                        rate={values.pricing_rate}
+                        onCurrency={(value) => set("pricing_currency", value)}
+                        onRate={(value) => set("pricing_rate", value)}
+                        currencyError={err("pricing_currency")}
+                        rateError={err("pricing_rate")}
+                        rateHint={f.foreignClient ? `The client's credit is charged the selling price in ${values.client?.currency}.` : undefined}
+                      />
+                    ) : null}
+                    <div className="grid gap-x-4 gap-y-5 sm:grid-cols-3">
+                      <Field
+                        id="ticket-selling_price"
+                        label={`Selling price (${symbol(f.pricingFx)})`}
+                        required
+                        error={err("selling_price")}
+                        hint={nairaHint(f.selling, f.pricingFx)}
+                      >
+                        {text("selling_price", { inputMode: "decimal" })}
                       </Field>
-                    )}
-                    <Computed
-                      label="Revenue"
-                      value={naira(f.revenue)}
-                      tone={f.revenue !== null && f.revenue < 0 ? "bad" : f.revenue === 0 ? "warn" : undefined}
-                    />
+                      {f.discountUsed ? (
+                        <Computed label={`Cost price (${symbol(f.pricingFx)})`} value={inCurrency(f.costFromDiscount, f.pricingFx)} hint={nairaHint(f.cost, f.pricingFx)} />
+                      ) : (
+                        <Field
+                          id="ticket-cost_price"
+                          label={`Cost price (${symbol(f.pricingFx)})`}
+                          required
+                          error={err("cost_price")}
+                          hint={nairaHint(f.cost, f.pricingFx)}
+                        >
+                          {text("cost_price", { inputMode: "decimal" })}
+                        </Field>
+                      )}
+                      <Computed
+                        label="Revenue"
+                        value={inCurrency(f.revenue, f.pricingFx)}
+                        hint={f.pricingFx ? `= ${naira(f.revenueNaira)}` : undefined}
+                        tone={negativeRevenue(f) ? "bad" : zeroRevenue(f) ? "warn" : undefined}
+                      />
+                    </div>
                   </div>
-                  {f.revenue === 0 ? (
+                  {zeroRevenue(f) && !negativeRevenue(f) ? (
                     <p className="mt-3 text-xs text-amber-800 dark:text-amber-200">
                       No profit on this transaction. You will be asked to confirm it before submitting.
                     </p>
                   ) : null}
-                </Group>
-
-                <Group
-                  title="Amount in another currency"
-                  aside={
-                    f.foreignClient ? (
-                      <span className="text-xs text-muted-foreground">
-                        Required: {values.client?.name} is billed in {f.foreignCurrency}
-                      </span>
-                    ) : (
-                      <Toggle checked={values.foreign} onChange={(value) => set("foreign", value)} label="Client pays in another currency" />
-                    )
-                  }
-                >
-                  {f.foreignClient || values.foreign ? (
-                    <div className="space-y-3">
-                      <div className="grid gap-x-4 gap-y-5 sm:grid-cols-3">
-                        <Field id="ticket-foreign_currency" label="Currency" required error={err("foreign_currency")}>
-                          {f.foreignClient ? (
-                            <p className="flex h-9 items-center rounded-md bg-muted/60 px-3 text-sm">{f.foreignCurrency}</p>
-                          ) : (
-                            <Select value={values.foreign_currency || undefined} onValueChange={(value) => set("foreign_currency", value)}>
-                              <SelectTrigger id="ticket-foreign_currency" className="w-full" aria-invalid={Boolean(err("foreign_currency"))}>
-                                <SelectValue placeholder="Choose" />
-                              </SelectTrigger>
-                              <SelectContent>
-                                {FOREIGN_CURRENCIES.map((code) => (
-                                  <SelectItem key={code} value={code}>
-                                    {code}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                          )}
-                        </Field>
-                        <Field
-                          id="ticket-foreign_amount"
-                          label={`Amount${f.foreignCurrency ? ` (${f.foreignCurrency})` : ""}`}
-                          required
-                          error={err("foreign_amount")}
-                        >
-                          {text("foreign_amount", { inputMode: "decimal" })}
-                        </Field>
-                        <Field id="ticket-exchange_rate" label={`Rate (₦ per ${f.foreignCurrency || "unit"})`} required error={err("exchange_rate")}>
-                          {text("exchange_rate", { inputMode: "decimal" })}
-                        </Field>
-                      </div>
-                      {f.converted !== null ? (
-                        <p className={cn("text-xs tabular-nums", f.coverageShort ? "text-destructive-text" : "text-muted-foreground")}>
-                          {f.foreignCurrency} {f.foreignAmount?.toLocaleString("en-NG")} × {f.rate?.toLocaleString("en-NG")} ={" "}
-                          {naira(f.converted)}
-                          {f.coverageShort && f.selling !== null
-                            ? `: less than the selling price of ${naira(f.selling)}.`
-                            : f.selling !== null
-                              ? `: covers the selling price.`
-                              : ""}
-                        </p>
-                      ) : null}
-                      {f.coverageHigh ? <FarAboveWarning currency={f.foreignCurrency} credit={f.foreignClient} /> : null}
-                    </div>
-                  ) : (
-                    <p className="text-sm text-muted-foreground">Only when the client pays in USD, AED, GBP or EUR.</p>
-                  )}
                 </Group>
               </div>
             ) : null}
@@ -1202,17 +1319,34 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
             {step === "settlement" ? (
               values.payment_type === "cash" ? (
                 <div className="space-y-6">
-                  <Group title="Amount received">
-                    <Field
-                      id="ticket-amount_paid"
-                      label="Amount received from the client (₦)"
-                      required
-                      error={err("amount_paid")}
-                      hint={f.selling !== null ? `At least the selling price of ${naira(f.selling)}.` : undefined}
-                      className="max-w-sm"
-                    >
-                      {text("amount_paid", { inputMode: "decimal" })}
-                    </Field>
+                  <Group
+                    title="Amount received"
+                    aside={<Toggle checked={values.payment_fx} onChange={(value) => set("payment_fx", value)} label="Paid in another currency" />}
+                  >
+                    <div className="space-y-5">
+                      {f.paymentFx ? (
+                        <CurrencyFields
+                          id="ticket-payment"
+                          fx={f.paymentFx}
+                          currency={values.payment_currency}
+                          rate={values.payment_rate}
+                          onCurrency={(value) => set("payment_currency", value)}
+                          onRate={(value) => set("payment_rate", value)}
+                          currencyError={err("payment_currency")}
+                          rateError={err("payment_rate")}
+                        />
+                      ) : null}
+                      <Field
+                        id="ticket-amount_paid"
+                        label={`Amount received from the client (${symbol(f.paymentFx)})`}
+                        required
+                        error={err("amount_paid")}
+                        hint={paidHint()}
+                        className="max-w-sm"
+                      >
+                        {text("amount_paid", { inputMode: "decimal" })}
+                      </Field>
+                    </div>
                   </Group>
                   <Group title="Payment evidence">
                     <EvidenceDrop
@@ -1270,6 +1404,13 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                       rows: [
                         ["Payment", values.payment_type === "credit" ? "Credit" : "Cash"],
                         [partyLabel, values.payment_type === "credit" ? values.client?.name ?? "—" : values.client_name],
+                        [
+                          "Relationship manager",
+                          personName(
+                            values.payment_type === "credit" ? values.client?.relationship_manager : values.relationship_manager,
+                          ),
+                        ],
+                        ["Referrer", personName(values.payment_type === "credit" ? values.client?.referrer : values.referrer)],
                       ],
                     },
                     ...middleSections(),
@@ -1279,7 +1420,8 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                       rows:
                         values.payment_type === "cash"
                           ? [
-                              ["Amount received", naira(Number(values.amount_paid.replace(/,/g, "")) || null)],
+                              ...((f.paymentFx ? [["Payment currency", rateText(f.paymentFx)]] : []) as Array<[string, string]>),
+                              ["Amount received", withNaira(f.paid, f.paymentFx)],
                               ["Evidence", attached?.name ?? "—"],
                             ]
                           : [
@@ -1317,7 +1459,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                     Over the credit limit: this goes for approval when you submit.
                   </p>
                 ) : null}
-                {f.revenue === 0 ? (
+                {zeroRevenue(f) ? (
                   <label className="flex cursor-pointer items-start gap-2.5 rounded-lg bg-amber-500/10 px-3 py-2.5 text-sm text-amber-900 dark:text-amber-100">
                     <input
                       type="checkbox"
@@ -1327,7 +1469,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                       className="mt-0.5 size-4 accent-[#0d47a1]"
                     />
                     <span>
-                      There is no profit on this transaction (revenue ₦0.00). Submit it anyway.
+                      There is no profit on this transaction (revenue {inCurrency(f.revenue, f.pricingFx)}). Submit it anyway.
                       {err("confirm_zero_revenue") ? (
                         <span className="mt-1 block text-xs text-destructive-text">{err("confirm_zero_revenue")}</span>
                       ) : null}
@@ -1340,7 +1482,12 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
 
           {step !== "service" ? (
             <div className="flex items-center justify-between gap-3 border-t border-border px-5 py-4 sm:px-7">
-              <Button type="button" variant="ghost" onClick={back} disabled={submitting}>
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={back}
+                disabled={submitting || (Boolean(editing) && stepIndex(step) <= stepIndex("client"))}
+              >
                 <ArrowLeft className="mr-1.5 size-4" />
                 Back
               </Button>
@@ -1356,11 +1503,17 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                     ? submitStage === "uploading"
                       ? "Uploading evidence…"
                       : submitStage === "saving"
-                        ? "Submitting…"
+                        ? editing
+                          ? "Saving…"
+                          : "Submitting…"
                         : "Checking…"
                     : f.needsApproval
-                      ? "Submit for approval"
-                      : "Submit request"}
+                      ? editing
+                        ? "Resubmit for approval"
+                        : "Submit for approval"
+                      : editing
+                        ? "Resubmit"
+                        : "Submit request"}
                 </Button>
               ) : (
                 <Button

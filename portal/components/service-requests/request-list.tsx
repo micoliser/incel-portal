@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ClipboardList, RotateCcw, Search, X } from "lucide-react";
 
-import { RequestStatusBadge } from "@/components/service-requests/status-badge";
+import { RequestStatusBadge, ReviewBadge } from "@/components/service-requests/status-badge";
 import { InfiniteScrollLoader } from "@/components/infinite-scroll-loader";
 import { PageErrorCard } from "@/components/page-error-card";
 import { Badge } from "@/components/ui/badge";
@@ -14,13 +14,16 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { formatMoney } from "@/lib/api/clients";
+import { UserCombobox, type UserOption } from "@/components/ui/user-combobox";
+import { PEOPLE_ENDPOINT, PERSON_LABELS, formatMoney, type PersonKind } from "@/lib/api/clients";
 import {
+  REVIEW_LABELS,
   SERVICES,
   STATUS_LABELS,
   fetchRequests,
   type ServiceKind,
   type RequestStatus,
+  type ReviewStatus,
   type ServiceRequestSummary,
 } from "@/lib/api/service-requests";
 import { hasNextPage } from "@/lib/api/types";
@@ -36,10 +39,12 @@ function formatDate(iso: string) {
 type Props = {
   /** Only the requests waiting for this person's approval. */
   awaitingMe?: boolean;
+  /** Only one day's transactions (YYYY-MM-DD), for the daily review. Give the list a new `key` to load it again. */
+  reviewDay?: string;
   empty: { title: string; message: string };
 };
 
-export function RequestList({ awaitingMe = false, empty }: Props) {
+export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
   const router = useRouter();
   const me = useMe();
   // Only the services this person is involved in (everything until /me loads).
@@ -55,9 +60,14 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("all");
+  const [reviewStatus, setReviewStatus] = useState("all");
   const [paymentType, setPaymentType] = useState("all");
   const [service, setService] = useState("all");
   const [mine, setMine] = useState(false);
+  const [people, setPeople] = useState<Record<PersonKind, UserOption | null>>({
+    relationship_manager: null,
+    referrer: null,
+  });
   const [reloadKey, setReloadKey] = useState(0);
   const sentinel = useRef<HTMLDivElement | null>(null);
 
@@ -75,9 +85,13 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
       const params: Record<string, string | number | boolean> = { page };
       if (search) params.search = search;
       if (status !== "all") params.status = status;
+      if (reviewStatus !== "all") params.review_status = reviewStatus;
+      if (reviewDay) params.review_day = reviewDay;
       if (paymentType !== "all") params.payment_type = paymentType;
       if (service !== "all") params.service = service;
       if (mine) params.mine = true;
+      if (people.relationship_manager) params.relationship_manager_id = people.relationship_manager.id;
+      if (people.referrer) params.referrer_id = people.referrer.id;
       if (awaitingMe) params.awaiting_me = true;
       setLoading(true);
       try {
@@ -97,7 +111,7 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [page, search, status, paymentType, service, mine, awaitingMe, reloadKey]);
+  }, [page, search, status, reviewStatus, paymentType, service, mine, people, awaitingMe, reviewDay, reloadKey]);
 
   useEffect(() => {
     const node = sentinel.current;
@@ -109,13 +123,22 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
     return () => observer.disconnect();
   }, [hasMore, loading]);
 
-  const filtersActive = Boolean(search) || status !== "all" || paymentType !== "all" || service !== "all" || mine;
+  const filtersActive =
+    Boolean(search) ||
+    status !== "all" ||
+    reviewStatus !== "all" ||
+    paymentType !== "all" ||
+    service !== "all" ||
+    mine ||
+    Boolean(people.relationship_manager || people.referrer);
   const reset = () => {
     setSearchInput("");
     setStatus("all");
+    setReviewStatus("all");
     setPaymentType("all");
     setService("all");
     setMine(false);
+    setPeople({ relationship_manager: null, referrer: null });
     setPage(1);
   };
 
@@ -184,6 +207,27 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
                 </SelectContent>
               </Select>
             ) : null}
+            {!awaitingMe ? (
+              <Select
+                value={reviewStatus}
+                onValueChange={(value) => {
+                  setReviewStatus(value);
+                  setPage(1);
+                }}
+              >
+                <SelectTrigger aria-label="Filter by review" className="h-10 w-full sm:w-44 rounded-lg text-xs sm:text-sm">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Any review</SelectItem>
+                  {(Object.keys(REVIEW_LABELS) as Exclude<ReviewStatus, "">[]).map((key) => (
+                    <SelectItem key={key} value={key}>
+                      {REVIEW_LABELS[key]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : null}
             <Select
               value={paymentType}
               onValueChange={(value) => {
@@ -221,6 +265,27 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
               </Button>
             ) : null}
           </div>
+        </div>
+        <div className="mt-3 grid gap-2.5 sm:grid-cols-2 lg:max-w-2xl">
+          {(["relationship_manager", "referrer"] as const).map((kind) => (
+            <div key={kind}>
+              <label htmlFor={`filter-${kind}`} className="sr-only">
+                Filter by {PERSON_LABELS[kind].toLowerCase()}
+              </label>
+              <UserCombobox
+                id={`filter-${kind}`}
+                value={people[kind] ? String(people[kind]!.id) : ""}
+                defaultUser={people[kind]}
+                apiEndpoint={PEOPLE_ENDPOINT}
+                additionalParams={{ kind }}
+                placeholder={`Any ${PERSON_LABELS[kind].toLowerCase()}`}
+                onChange={(_id, user) => {
+                  setPeople((current) => ({ ...current, [kind]: user ?? null }));
+                  setPage(1);
+                }}
+              />
+            </div>
+          ))}
         </div>
       </Card>
 
@@ -313,7 +378,15 @@ export function RequestList({ awaitingMe = false, empty }: Props) {
                         ) : null}
                       </td>
                       <td className="px-4 py-3.5">
-                        <RequestStatusBadge status={request.status} stage={request.approval_stage} />
+                        <div className="flex flex-col items-start gap-1">
+                          <RequestStatusBadge status={request.status} stage={request.approval_stage} />
+                          <ReviewBadge status={request.review_status} />
+                          {request.excess_received ? (
+                            <Badge variant="warning" title={`${formatMoney(request.excess_received.amount, request.excess_received.currency)} more than the selling price`}>
+                              Overpaid
+                            </Badge>
+                          ) : null}
+                        </div>
                       </td>
                       <td className="px-4 py-3.5 text-xs text-muted-foreground whitespace-nowrap">
                         <span className="block text-sm text-foreground">{request.submitted_by.full_name}</span>

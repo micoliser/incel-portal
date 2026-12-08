@@ -4,7 +4,8 @@
  * mirror the API's (service_requests/validation.py); the API stays the judge
  * and its messages win when they differ.
  */
-import type { CreditClient } from "@/lib/api/clients";
+import { formatMoney, type CreditClient } from "@/lib/api/clients";
+import type { UserSummary } from "@/lib/api/types";
 import {
   parseAmount,
   type Evidence,
@@ -73,6 +74,9 @@ export type TicketValues = {
   client: CreditClient | null;
   party_type: PartyType;
   client_name: string;
+  /** Cash only (optional); a credit request takes its client's. */
+  relationship_manager: UserSummary | null;
+  referrer: UserSummary | null;
   passengers: string[];
   airline: string;
   pnr: string;
@@ -104,15 +108,25 @@ export type TicketValues = {
   primary_vendor: string;
   components: ComponentValues[];
   discount: boolean;
+  /** The discount in another currency: its amounts are typed in it. */
+  discount_fx: boolean;
+  discount_currency: string;
+  discount_rate: string;
   published_fare: string;
   net_commission: string;
   commission_given: string;
+  /** Prices in another currency (always a credit client's own; packages: every component). */
+  pricing_fx: boolean;
+  pricing_currency: string;
+  pricing_rate: string;
+  /** The pricing currency was set by hand, so it no longer follows the discount's. */
+  pricing_edited: boolean;
   selling_price: string;
   cost_price: string;
-  foreign: boolean;
-  foreign_currency: string;
-  foreign_amount: string;
-  exchange_rate: string;
+  /** Cash paid in another currency. */
+  payment_fx: boolean;
+  payment_currency: string;
+  payment_rate: string;
   amount_paid: string;
   /** Evidence already in storage (kept from an earlier request, or uploaded by a submit that then failed). */
   evidence: Evidence | null;
@@ -127,6 +141,8 @@ export const EMPTY_VALUES: TicketValues = {
   client: null,
   party_type: "client",
   client_name: "",
+  relationship_manager: null,
+  referrer: null,
   passengers: [""],
   airline: "",
   pnr: "",
@@ -154,15 +170,21 @@ export const EMPTY_VALUES: TicketValues = {
   primary_vendor: "",
   components: [],
   discount: false,
+  discount_fx: false,
+  discount_currency: "",
+  discount_rate: "",
   published_fare: "",
   net_commission: "",
   commission_given: "",
+  pricing_fx: false,
+  pricing_currency: "",
+  pricing_rate: "",
+  pricing_edited: false,
   selling_price: "",
   cost_price: "",
-  foreign: false,
-  foreign_currency: "",
-  foreign_amount: "",
-  exchange_rate: "",
+  payment_fx: false,
+  payment_currency: "",
+  payment_rate: "",
   amount_paid: "",
   evidence: null,
   evidence_file: null,
@@ -182,6 +204,11 @@ export function valuesFrom(request: ServiceRequestDetail, client: CreditClient |
   const hotel = request.hotel;
   const other = request.other_service;
   const discount = Boolean(ticket && ticket.published_fare !== null);
+  const discountFx = Boolean(ticket?.discount_currency);
+  const pricingFx = Boolean(request.pricing_currency);
+  const paymentFx = Boolean(request.payment_currency);
+  // Amounts as they were typed: in their section's currency when it had one.
+  const typed = (fx: boolean, foreign: string | null | undefined, local: string | null | undefined) => text(fx ? foreign : local);
   return {
     ...EMPTY_VALUES,
     service: request.service,
@@ -189,6 +216,8 @@ export function valuesFrom(request: ServiceRequestDetail, client: CreditClient |
     client,
     party_type: request.party_type,
     client_name: request.payment_type === "cash" ? request.client_name : "",
+    relationship_manager: request.payment_type === "cash" ? request.relationship_manager : null,
+    referrer: request.payment_type === "cash" ? request.referrer : null,
     passengers: people(ticket?.passengers),
     airline: text(ticket?.airline),
     pnr: text(ticket?.pnr),
@@ -215,18 +244,24 @@ export function valuesFrom(request: ServiceRequestDetail, client: CreditClient |
     package_name: text(request.package?.package_name),
     primary_vendor: text(request.package?.primary_vendor),
     // Copied components keep what they had; nothing is pre-filled over them.
-    components: request.components.map((component) => componentFrom(component)),
+    components: request.components.map((component) => componentFrom(component, pricingFx)),
     discount,
-    published_fare: text(ticket?.published_fare),
-    net_commission: text(ticket?.net_commission),
-    commission_given: text(ticket?.commission_given),
-    selling_price: request.selling_price,
-    cost_price: discount ? "" : request.cost_price,
-    foreign: request.foreign_amount !== null,
-    foreign_currency: request.foreign_currency,
-    foreign_amount: text(request.foreign_amount),
-    exchange_rate: text(request.exchange_rate),
-    amount_paid: text(request.amount_paid),
+    discount_fx: discountFx,
+    discount_currency: text(ticket?.discount_currency),
+    discount_rate: text(ticket?.discount_rate),
+    published_fare: typed(discountFx, ticket?.foreign_published_fare, ticket?.published_fare),
+    net_commission: typed(discountFx, ticket?.foreign_net_commission, ticket?.net_commission),
+    commission_given: typed(discountFx, ticket?.foreign_commission_given, ticket?.commission_given),
+    pricing_fx: pricingFx,
+    pricing_currency: request.pricing_currency,
+    pricing_rate: text(request.pricing_rate),
+    pricing_edited: true,
+    selling_price: typed(pricingFx, request.foreign_selling_price, request.selling_price),
+    cost_price: discount ? "" : typed(pricingFx, request.foreign_cost_price, request.cost_price),
+    payment_fx: paymentFx,
+    payment_currency: request.payment_currency,
+    payment_rate: text(request.payment_rate),
+    amount_paid: typed(paymentFx, request.foreign_amount_paid, request.amount_paid),
     evidence: request.evidence,
   };
 }
@@ -267,12 +302,16 @@ export type ComponentValues = {
   duration: string;
   vendor: string;
   discount: boolean;
+  /** A flight's discount in another currency (its own, separate from the package's). */
+  discount_fx: boolean;
+  discount_currency: string;
+  discount_rate: string;
   published_fare: string;
   net_commission: string;
   commission_given: string;
+  /** In the package's pricing currency. */
   selling_price: string;
   cost_price: string;
-  foreign_amount: string;
 };
 
 type PackageSource = "travellers" | "travel_start" | "travel_end" | "primary_vendor";
@@ -308,12 +347,14 @@ const BLANK_COMPONENT: Omit<ComponentValues, "key" | "kind"> = {
   duration: "",
   vendor: "",
   discount: false,
+  discount_fx: false,
+  discount_currency: "",
+  discount_rate: "",
   published_fare: "",
   net_commission: "",
   commission_given: "",
   selling_price: "",
   cost_price: "",
-  foreign_amount: "",
 };
 
 let componentKey = 0;
@@ -338,7 +379,7 @@ export function newComponent(kind: ComponentKind, values: TicketValues): Compone
 }
 
 /** A saved component, for "New request from this one". */
-function componentFrom(component: ServiceRequestDetail["components"][number]): ComponentValues {
+function componentFrom(component: ServiceRequestDetail["components"][number], pricingFx: boolean): ComponentValues {
   const details = component.details;
   const textOf = (name: string) => {
     const value = details[name];
@@ -349,6 +390,9 @@ function componentFrom(component: ServiceRequestDetail["components"][number]): C
     return Array.isArray(value) && value.length ? [...value] : [""];
   };
   const discount = component.kind === "ticket" && Boolean(textOf("published_fare"));
+  const discountFx = discount && Boolean(textOf("discount_currency"));
+  const discountAmount = (name: string) => textOf(discountFx ? `foreign_${name}` : name);
+  const price = (foreign: string | null, local: string) => (pricingFx ? (foreign ?? "") : local);
   return {
     ...BLANK_COMPONENT,
     key: nextKey(),
@@ -376,45 +420,30 @@ function componentFrom(component: ServiceRequestDetail["components"][number]): C
     duration: textOf("duration"),
     vendor: textOf("vendor"),
     discount,
-    published_fare: textOf("published_fare"),
-    net_commission: textOf("net_commission"),
-    commission_given: textOf("commission_given"),
-    selling_price: component.selling_price,
-    cost_price: discount ? "" : component.cost_price,
-    foreign_amount: component.foreign_amount ?? "",
+    discount_fx: discountFx,
+    discount_currency: discountFx ? textOf("discount_currency") : "",
+    discount_rate: discountFx ? textOf("discount_rate") : "",
+    published_fare: discountAmount("published_fare"),
+    net_commission: discountAmount("net_commission"),
+    commission_given: discountAmount("commission_given"),
+    selling_price: price(component.foreign_selling_price, component.selling_price),
+    cost_price: discount ? "" : price(component.foreign_cost_price, component.cost_price),
   };
 }
-
-export type ComponentFigures = {
-  selling: number | null;
-  cost: number | null;
-  costFromDiscount: number | null;
-  balanceCommission: number | null;
-  amount: number | null;
-  converted: number | null;
-  coverageShort: boolean;
-  coverageHigh: boolean;
-};
-
-/** Amount × rate above this many times the selling price is probably a typo
- *  (USD 150,000 for 1,500). A warning only: a big amount can be right. */
-export const FAR_ABOVE_SELLING = 1.5;
-
-const farAbove = (converted: number | null, selling: number | null) =>
-  converted !== null && selling !== null && selling > 0 && converted > selling * FAR_ABOVE_SELLING;
 
 // Money maths ----------------------------------------------------------------
 //
 // The API works in exact decimals. Plain JavaScript numbers do not
 // (100.1 + 34000.2 - 50 - 34050.3 is -7e-12, not 0), so sums and differences
-// are done in whole kobo, and amount × rate is rounded to kobo the way the API
-// rounds it (half to even). Amounts have at most 2 decimals and rates 6, as
-// the API accepts.
+// are done in whole kobo (cents), and conversions are rounded to 2 decimals
+// the way the API rounds them (half to even). Amounts have at most 2 decimals
+// and rates 6, as the API accepts.
 
-const kobo = (naira: number) => Math.round(naira * 100);
+const kobo = (amount: number) => Math.round(amount * 100);
 const fromKobo = (value: number | bigint) => Number(value) / 100;
+const MICRO = BigInt(1_000_000);
 
-/** The exact sum of Naira amounts. */
+/** The exact sum of amounts. */
 export function moneySum(amounts: number[]): number {
   return fromKobo(amounts.reduce((total, amount) => total + kobo(amount), 0));
 }
@@ -424,112 +453,241 @@ export function moneyMinus(a: number, b: number): number {
   return fromKobo(kobo(a) - kobo(b));
 }
 
-/** amount × rate in Naira, rounded to kobo half to even, as the API does. */
-export function moneyTimesRate(amount: number, rate: number): number {
-  const product = BigInt(kobo(amount)) * BigInt(Math.round(rate * 1_000_000));
-  const scale = BigInt(1_000_000);
-  let whole = product / scale;
-  const twice = (product % scale) * BigInt(2);
-  if (twice > scale || (twice === scale && whole % BigInt(2) === BigInt(1))) whole += BigInt(1);
-  return fromKobo(whole);
+/** numerator / denominator, rounded half to even (both whole numbers). */
+function divideHalfEven(numerator: bigint, denominator: bigint): bigint {
+  const negative = numerator < BigInt(0);
+  const n = negative ? -numerator : numerator;
+  let whole = n / denominator;
+  const twice = (n % denominator) * BigInt(2);
+  if (twice > denominator || (twice === denominator && whole % BigInt(2) === BigInt(1))) whole += BigInt(1);
+  return negative ? -whole : whole;
 }
 
-/** A component's own numbers, worked out like a standalone request's. */
-export function componentFigures(component: ComponentValues, rate: number | null): ComponentFigures {
+/** amount × rate in Naira, rounded to kobo half to even, as the API does. */
+export function moneyTimesRate(amount: number, rate: number): number {
+  return fromKobo(divideHalfEven(BigInt(kobo(amount)) * BigInt(Math.round(rate * 1_000_000)), MICRO));
+}
+
+// Currencies -------------------------------------------------------------------
+
+/** A section's currency: null for Naira. `locked`: the rate is another section's (one rate per currency). */
+export type Fx = { currency: string; rate: number | null; locked: boolean } | null;
+
+/** The currency an Fx stands for. */
+export const currencyOf = (fx: Fx) => (fx && fx.currency ? fx.currency : "NGN");
+
+/**
+ * A section's currency. A currency already used by an earlier section of the
+ * transaction keeps that section's rate (the API refuses two rates for one currency).
+ */
+export function sectionFx(on: boolean, currency: string, rate: string, earlier: Fx[]): Fx {
+  if (!on) return null;
+  const same = currency ? earlier.find((fx) => fx && fx.currency === currency && !fx.locked) : undefined;
+  if (same) return { currency, rate: same.rate, locked: true };
+  return { currency, rate: parseAmount(rate), locked: false };
+}
+
+/** An amount typed in a section's currency, in Naira (null until its rate is known). */
+export function toNaira(amount: number | null, fx: Fx): number | null {
+  if (amount === null) return null;
+  if (!fx) return amount;
+  return fx.rate === null || fx.rate <= 0 ? null : moneyTimesRate(amount, fx.rate);
+}
+
+/**
+ * An amount from one section's currency into another's, through Naira:
+ * amount × source rate ÷ target rate, rounded to 2 decimals. The same currency
+ * keeps the amount. As the API does (validation.py: between).
+ */
+export function between(amount: number | null, source: Fx, target: Fx): number | null {
+  if (amount === null) return null;
+  if (currencyOf(source) === currencyOf(target)) return amount;
+  const micro = (fx: Fx) => (fx ? (fx.rate && fx.rate > 0 ? BigInt(Math.round(fx.rate * 1_000_000)) : null) : MICRO);
+  const from = micro(source);
+  const to = micro(target);
+  if (from === null || to === null) return null;
+  return fromKobo(divideHalfEven(BigInt(kobo(amount)) * from, to));
+}
+
+/** An amount in its currency: "₦150,000.00" or "USD 100.00". */
+export function inCurrency(amount: number | null, fx: Fx | string): string {
+  if (amount === null) return "—";
+  const currency = typeof fx === "string" ? fx : currencyOf(fx);
+  return formatMoney(amount, currency);
+}
+
+// Figures -----------------------------------------------------------------------
+
+export type ComponentFigures = {
+  /** The flight discount's currency. */
+  discountFx: Fx;
+  /** In the discount's currency. */
+  balanceCommission: number | null;
+  /** In the package's pricing currency. */
+  selling: number | null;
+  cost: number | null;
+  costFromDiscount: number | null;
+  sellingNaira: number | null;
+  costNaira: number | null;
+};
+
+/** A component's numbers: its prices in the package's pricing currency, a flight's discount in its own. */
+export function componentFigures(component: ComponentValues, pricingFx: Fx, earlier: Fx[]): ComponentFigures {
   const discount = component.kind === "ticket" && component.discount;
+  const discountFx = discount ? sectionFx(component.discount_fx, component.discount_currency, component.discount_rate, earlier) : null;
   const fare = parseAmount(component.published_fare);
   const net = parseAmount(component.net_commission);
   const given = parseAmount(component.commission_given);
   const complete = discount && fare !== null && net !== null && given !== null;
-  const costFromDiscount = complete ? moneyMinus(fare, given) : null;
+  const costFromDiscount = complete ? between(moneyMinus(fare, net), discountFx, pricingFx) : null;
   const selling = parseAmount(component.selling_price);
-  const amount = parseAmount(component.foreign_amount);
-  const converted = amount !== null && rate !== null ? moneyTimesRate(amount, rate) : null;
+  const cost = discount ? costFromDiscount : parseAmount(component.cost_price);
   return {
-    selling,
-    cost: discount ? costFromDiscount : parseAmount(component.cost_price),
-    costFromDiscount,
+    discountFx,
     balanceCommission: complete ? moneyMinus(net, given) : null,
-    amount,
-    converted,
-    coverageShort: converted !== null && selling !== null && converted < selling,
-    coverageHigh: farAbove(converted, selling),
+    selling,
+    cost,
+    costFromDiscount,
+    sellingNaira: toNaira(selling, pricingFx),
+    costNaira: toNaira(cost, pricingFx),
   };
+}
+
+/** Every component's figures, each flight's discount currency knowing the ones before it. */
+export function packageParts(values: TicketValues, pricingFx: Fx): ComponentFigures[] {
+  const earlier: Fx[] = [pricingFx];
+  return values.components.map((component) => {
+    const part = componentFigures(component, pricingFx, earlier);
+    earlier.push(part.discountFx);
+    return part;
+  });
 }
 
 export type Figures = {
   credit: boolean;
+  /** A credit client billed in another currency: the pricing currency is its, fixed. */
   foreignClient: boolean;
   discountUsed: boolean;
+  discountFx: Fx;
+  pricingFx: Fx;
+  paymentFx: Fx;
+  /** In the discount's currency. */
   balanceCommission: number | null;
+  /** In the pricing currency. */
   costFromDiscount: number | null;
   selling: number | null;
   cost: number | null;
   revenue: number | null;
-  foreignCurrency: string;
-  foreignAmount: number | null;
-  rate: number | null;
-  converted: number | null;
-  coverageShort: boolean;
-  /** Amount × rate is far above the selling price (the package's totals for a package). */
-  coverageHigh: boolean;
+  /** The same in Naira (what the title, totals and exports use). */
+  sellingNaira: number | null;
+  costNaira: number | null;
+  revenueNaira: number | null;
+  /** Cash: as typed in the payment currency, and in Naira. */
+  paid: number | null;
+  paidNaira: number | null;
+  /** The amount received is less than the selling price. */
+  paidShort: boolean;
   requested: number | null;
   available: number | null;
   balanceAfter: number | null;
   needsApproval: boolean;
 };
 
+/** The pricing currency: a credit client's own (fixed), otherwise as chosen. */
+function pricingFxOf(values: TicketValues, earlier: Fx[]): Fx {
+  const client = values.payment_type === "credit" ? values.client : null;
+  if (client) {
+    if (client.currency === "NGN") return null;
+    return sectionFx(true, client.currency, values.pricing_rate, earlier);
+  }
+  return sectionFx(values.pricing_fx, values.pricing_currency, values.pricing_rate, earlier);
+}
+
 /** Every number the wizard shows, worked out the way the API does. */
 export function figures(values: TicketValues): Figures {
   const client = values.client;
   const credit = values.payment_type === "credit" && client !== null;
   const foreignClient = credit && client.currency !== "NGN";
+  const isPackage = values.service === "travel_package";
   // Only tickets have the affiliate version and the airline discount section.
   const discountUsed = values.service === "ticket" && (values.party_type === "affiliate" || values.discount);
+  const discountFx = discountUsed ? sectionFx(values.discount_fx, values.discount_currency, values.discount_rate, []) : null;
+  // A package's pricing is set before its components (and their discounts).
+  const pricingFx = pricingFxOf(values, isPackage ? [] : [discountFx]);
   const fare = parseAmount(values.published_fare);
   const net = parseAmount(values.net_commission);
   const given = parseAmount(values.commission_given);
   const complete = discountUsed && fare !== null && net !== null && given !== null;
-  // The formula Tourism uses (service_requests/validation.py: ticket_costs).
-  const costFromDiscount = complete ? moneyMinus(fare, given) : null;
+  // The formula Tourism uses (service_requests/validation.py: ticket_costs):
+  // cost = published fare − net commission, then into the pricing currency.
+  const costFromDiscount = complete ? between(moneyMinus(fare, net), discountFx, pricingFx) : null;
   const balanceCommission = complete ? moneyMinus(net, given) : null;
-  const isPackage = values.service === "travel_package";
-  const usesForeignSetting = foreignClient || values.foreign;
-  const packageRate = isPackage && usesForeignSetting ? parseAmount(values.exchange_rate) : null;
-  const parts = isPackage ? values.components.map((component) => componentFigures(component, packageRate)) : [];
+  const parts = isPackage ? packageParts(values, pricingFx) : [];
   const sum = (list: Array<number | null>) => (list.length && list.every((n) => n !== null) ? moneySum(list as number[]) : null);
   const selling = isPackage ? sum(parts.map((p) => p.selling)) : parseAmount(values.selling_price);
   const cost = isPackage ? sum(parts.map((p) => p.cost)) : discountUsed ? costFromDiscount : parseAmount(values.cost_price);
   const revenue = selling !== null && cost !== null ? moneyMinus(selling, cost) : null;
-  const usesForeign = foreignClient || values.foreign;
-  // A package's amount in the other currency is the sum of its components' amounts.
-  const foreignAmount = !usesForeign ? null : isPackage ? sum(parts.map((p) => p.amount)) : parseAmount(values.foreign_amount);
-  const rate = usesForeign ? parseAmount(values.exchange_rate) : null;
-  const converted = foreignAmount !== null && rate !== null ? moneyTimesRate(foreignAmount, rate) : null;
-  const requested = credit ? (foreignClient ? foreignAmount : selling) : null;
+  const sellingNaira = isPackage ? sum(parts.map((p) => p.sellingNaira)) : toNaira(selling, pricingFx);
+  const costNaira = isPackage ? sum(parts.map((p) => p.costNaira)) : toNaira(cost, pricingFx);
+  const revenueNaira = sellingNaira !== null && costNaira !== null ? moneyMinus(sellingNaira, costNaira) : null;
+
+  const earlierForPayment: Fx[] = [discountFx, pricingFx, ...parts.map((p) => p.discountFx)];
+  const paymentFx = values.payment_type === "cash" ? sectionFx(values.payment_fx, values.payment_currency, values.payment_rate, earlierForPayment) : null;
+  const paid = values.payment_type === "cash" ? parseAmount(values.amount_paid) : null;
+  const paidNaira = toNaira(paid, paymentFx);
+  // The same currency is compared as typed, different ones in Naira.
+  const paidShort =
+    currencyOf(paymentFx) === currencyOf(pricingFx)
+      ? paid !== null && selling !== null && paid < selling
+      : paidNaira !== null && sellingNaira !== null && paidNaira < sellingNaira;
+
+  // A credit client is charged the selling price as typed: it is in its currency.
+  const requested = credit ? selling : null;
   const available = credit ? Number(client.available_balance) : null;
   const balanceAfter = requested !== null && available !== null ? moneyMinus(available, requested) : null;
   return {
     credit,
     foreignClient,
     discountUsed,
+    discountFx,
+    pricingFx,
+    paymentFx,
     balanceCommission,
     costFromDiscount,
     selling,
     cost,
     revenue,
-    foreignCurrency: foreignClient ? client.currency : values.foreign_currency,
-    foreignAmount,
-    rate,
-    converted,
-    // A package's amounts are checked on each component, not on the total.
-    coverageShort: !isPackage && converted !== null && selling !== null && converted < selling,
-    coverageHigh: farAbove(converted, selling),
+    sellingNaira,
+    costNaira,
+    revenueNaira,
+    paid,
+    paidNaira,
+    paidShort,
     requested,
     available,
     balanceAfter,
     needsApproval: balanceAfter !== null && balanceAfter < 0,
   };
+}
+
+/** Revenue in either currency is zero: it must be confirmed. */
+export const zeroRevenue = (f: Figures) => f.revenue === 0 || f.revenueNaira === 0;
+/** Revenue in either currency is negative. */
+export const negativeRevenue = (f: Figures) => (f.revenue !== null && f.revenue < 0) || (f.revenueNaira !== null && f.revenueNaira < 0);
+
+/**
+ * The pricing currency follows the discount's until it is set by hand (team
+ * review of 2026-12-07). Call after a field changes; returns the values to keep.
+ */
+export function followDiscount(next: TicketValues, field: keyof TicketValues): TicketValues {
+  if (field === "pricing_fx" || field === "pricing_currency" || field === "pricing_rate") {
+    return { ...next, pricing_edited: true };
+  }
+  const discountFields: Array<keyof TicketValues> = ["discount", "party_type", "discount_fx", "discount_currency", "discount_rate"];
+  if (next.pricing_edited || next.service !== "ticket" || !discountFields.includes(field)) return next;
+  const used = next.party_type === "affiliate" || next.discount;
+  const on = used && next.discount_fx;
+  return { ...next, pricing_fx: on, pricing_currency: on ? next.discount_currency : "", pricing_rate: on ? next.discount_rate : "" };
 }
 
 const PNR = /^[A-Z0-9]{5,8}$/;
@@ -554,6 +712,9 @@ export function checkStep(step: StepId, values: TicketValues): Errors {
     }
     return number;
   };
+  const put: Put = (field, message) => {
+    errors[field] = message;
+  };
 
   if (step === "payment" && !values.payment_type) errors.payment_type = "Choose cash or credit.";
 
@@ -565,9 +726,7 @@ export function checkStep(step: StepId, values: TicketValues): Errors {
   }
 
   if (step === "details" && values.service !== "travel_package") {
-    checkDetails(values.service, values, (field, message) => {
-      errors[field] = message;
-    });
+    checkDetails(values.service, values, put);
   }
 
   if (step === "details" && values.service === "travel_package") {
@@ -578,26 +737,21 @@ export function checkStep(step: StepId, values: TicketValues): Errors {
     }
     if (!values.package_name.trim()) errors.package_name = "Package name / description is required.";
     if (!values.primary_vendor.trim()) errors.primary_vendor = "Primary vendor / coordinator is required.";
-    if (f.foreignClient || values.foreign) {
-      if (!f.foreignCurrency) errors.foreign_currency = "Choose the other currency.";
-      const rate = amount("exchange_rate", "Exchange rate");
-      if (rate !== null && rate <= 0) errors.exchange_rate = "Exchange rate must be more than 0.";
-      else if (rate !== null && rate > MAX_EXCHANGE_RATE) errors.exchange_rate = "Exchange rate must be at most 1,000,000.";
-    }
+    checkFx(f.pricingFx, values.pricing_rate, "pricing", put);
   }
 
   if (step === "pricing" && values.service === "travel_package") {
     if (!values.components.length) errors.components = "Add at least one flight, hotel, visa or other service.";
-    const rate = f.foreignClient || values.foreign ? parseAmount(values.exchange_rate) : null;
+    const parts = packageParts(values, f.pricingFx);
     const pnrs = new Map<string, number>();
     values.components.forEach((component, index) => {
-      const put = (field: string, message: string) => {
+      const putOn = (field: string, message: string) => {
         errors[`components.${index}.${field}`] = message;
       };
-      checkDetails(component.kind, component, put);
-      checkComponentPricing(component, index, rate, f.foreignClient || values.foreign, f.foreignCurrency, put, pnrs);
+      checkDetails(component.kind, component, putOn);
+      checkComponentPricing(component, index, parts[index], putOn, pnrs);
     });
-    if (!Object.keys(errors).length && f.revenue !== null && f.revenue < 0) {
+    if (!Object.keys(errors).length && negativeRevenue(f)) {
       errors.components = "The package's total selling price is below its total cost.";
     }
   }
@@ -611,40 +765,44 @@ export function checkStep(step: StepId, values: TicketValues): Errors {
       if (net !== null && given !== null && given > net) {
         errors.commission_given = "Commission given to the customer cannot be more than the net commission.";
       }
+      checkFx(f.discountFx, values.discount_rate, "discount", put);
     } else {
       amount("cost_price", "Cost price");
     }
+    checkFx(f.pricingFx, values.pricing_rate, "pricing", put);
     const selling = amount("selling_price", "Selling price");
     if (selling !== null && selling <= 0) errors.selling_price = "Selling price must be more than 0.";
-    if (!errors.selling_price && f.revenue !== null && f.revenue < 0) {
-      errors.selling_price = "Selling price is below the cost price.";
-    }
-    if (f.foreignClient || values.foreign) {
-      const currency = f.foreignCurrency;
-      if (!currency) errors.foreign_currency = "Choose the other currency.";
-      const foreign = amount("foreign_amount", `Amount in ${currency || "the other currency"}`);
-      const rate = amount("exchange_rate", "Exchange rate");
-      if (foreign !== null && foreign <= 0) errors.foreign_amount = "Amount must be more than 0.";
-      if (rate !== null && rate <= 0) errors.exchange_rate = "Exchange rate must be more than 0.";
-      else if (rate !== null && rate > MAX_EXCHANGE_RATE) errors.exchange_rate = "Exchange rate must be at most 1,000,000.";
-      if (!errors.foreign_amount && !errors.exchange_rate && f.coverageShort) {
-        errors.foreign_amount = "Amount × rate is less than the selling price.";
-      }
-    }
+    if (!errors.selling_price && negativeRevenue(f)) errors.selling_price = "Selling price is below the cost price.";
   }
 
   if (step === "settlement" && values.payment_type === "cash") {
+    checkFx(f.paymentFx, values.payment_rate, "payment", put);
     const paid = amount("amount_paid", "Amount received");
-    if (paid !== null && f.selling !== null && paid < f.selling) {
+    if (paid !== null && paid <= 0) errors.amount_paid = "Amount received must be more than 0.";
+    else if (paid !== null && f.paidShort) {
       errors.amount_paid = "Cash requests must be paid in full: this is less than the selling price.";
     }
     if (!values.evidence && !values.evidence_file) errors.evidence = "Attach the payment evidence (an image or a PDF).";
   }
 
-  if (step === "review" && f.revenue === 0 && !values.confirm_zero_revenue) {
+  if (step === "review" && zeroRevenue(f) && !values.confirm_zero_revenue) {
     errors.confirm_zero_revenue = "Confirm that there is no profit on this transaction.";
   }
   return errors;
+}
+
+/** A section in another currency needs the currency and a usable rate (unless it takes another section's). */
+function checkFx(fx: Fx, rate: string, section: "discount" | "pricing" | "payment", put: Put) {
+  if (!fx) return;
+  if (!fx.currency) put(`${section}_currency`, "Choose the currency.");
+  if (fx.locked) return;
+  if (!rate.trim()) {
+    put(`${section}_rate`, "Exchange rate is required.");
+    return;
+  }
+  const value = parseAmount(rate);
+  if (value === null || value <= 0) put(`${section}_rate`, "Exchange rate must be more than 0.");
+  else if (value > MAX_EXCHANGE_RATE) put(`${section}_rate`, "Exchange rate must be at most 1,000,000.");
 }
 
 type Put = (field: string, message: string) => void;
@@ -700,9 +858,7 @@ export function checkDetails(kind: ComponentKind, src: DetailSource, put: Put) {
 function checkComponentPricing(
   component: ComponentValues,
   index: number,
-  rate: number | null,
-  usesForeign: boolean,
-  currency: string,
+  part: ComponentFigures,
   put: Put,
   pnrs: Map<string, number>,
 ) {
@@ -727,18 +883,12 @@ function checkComponentPricing(
     if (net !== null && given !== null && given > net) {
       put("commission_given", "Commission given to the customer cannot be more than the net commission.");
     }
+    checkFx(part.discountFx, component.discount_rate, "discount", put);
   } else {
     value("cost_price", "Cost price");
   }
   const selling = value("selling_price", "Selling price");
   if (selling !== null && selling <= 0) put("selling_price", "Selling price must be more than 0.");
-  if (usesForeign) {
-    const amount = value("foreign_amount", `Amount in ${currency || "the other currency"}`);
-    if (amount !== null && amount <= 0) put("foreign_amount", "Amount must be more than 0.");
-    else if (amount !== null && rate !== null && selling !== null && moneyTimesRate(amount, rate) < selling) {
-      put("foreign_amount", "Amount × the package's rate is less than its selling price.");
-    }
-  }
   if (component.kind === "ticket") {
     const pnr = component.pnr.replace(/\s/g, "").toUpperCase();
     if (pnr && pnrs.has(pnr)) put("pnr", `Flight ${(pnrs.get(pnr) ?? 0) + 1} in this package already uses this PNR.`);
@@ -751,6 +901,8 @@ export const FIELD_STEP: Record<string, StepId> = {
   payment_type: "payment",
   client_id: "client",
   client_name: "client",
+  relationship_manager_id: "client",
+  referrer_id: "client",
   party_type: "client",
   passengers: "details",
   airline: "details",
@@ -783,10 +935,13 @@ export const FIELD_STEP: Record<string, StepId> = {
   commission_given: "pricing",
   selling_price: "pricing",
   cost_price: "pricing",
-  foreign_currency: "pricing",
-  foreign_amount: "pricing",
-  exchange_rate: "pricing",
+  discount_currency: "pricing",
+  discount_rate: "pricing",
+  pricing_currency: "pricing",
+  pricing_rate: "pricing",
   amount_paid: "settlement",
+  payment_currency: "settlement",
+  payment_rate: "settlement",
   evidence: "settlement",
   confirm_zero_revenue: "review",
 };

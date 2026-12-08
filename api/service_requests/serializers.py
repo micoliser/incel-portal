@@ -2,7 +2,7 @@ from rest_framework import serializers
 
 from common.serializers import UserSummarySerializer
 
-from . import services
+from . import review, services
 from .models import (
     ApprovalDecision,
     HotelDetails,
@@ -20,6 +20,27 @@ def _money(value):
     return None if value is None else f'{value:.2f}'
 
 
+def _rate(value):
+    return None if value is None else f'{value.normalize():f}'
+
+
+class MoneyField(serializers.Field):
+    """An amount as text with 2 decimals (null when empty)."""
+
+    def __init__(self, **kwargs):
+        super().__init__(read_only=True, **kwargs)
+
+    def to_representation(self, value):
+        return _money(value)
+
+
+class RateField(MoneyField):
+    """An exchange rate as text, without trailing zeros."""
+
+    def to_representation(self, value):
+        return _rate(value)
+
+
 class TicketDetailsSerializer(serializers.ModelSerializer):
     published_fare = serializers.SerializerMethodField()
     net_commission = serializers.SerializerMethodField()
@@ -31,7 +52,15 @@ class TicketDetailsSerializer(serializers.ModelSerializer):
         fields = [
             'passengers', 'airline', 'pnr', 'departure_date', 'return_date', 'route', 'vendor',
             'published_fare', 'net_commission', 'commission_given', 'balance_commission',
+            'discount_currency', 'discount_rate', 'foreign_published_fare', 'foreign_net_commission',
+            'foreign_commission_given', 'foreign_balance_commission',
         ]
+
+    discount_rate = RateField()
+    foreign_published_fare = MoneyField()
+    foreign_net_commission = MoneyField()
+    foreign_commission_given = MoneyField()
+    foreign_balance_commission = MoneyField()
 
     def get_published_fare(self, obj):
         return _money(obj.published_fare)
@@ -67,20 +96,18 @@ class OtherServiceDetailsSerializer(serializers.ModelSerializer):
 class PackageComponentSerializer(serializers.ModelSerializer):
     selling_price = serializers.SerializerMethodField()
     cost_price = serializers.SerializerMethodField()
-    foreign_amount = serializers.SerializerMethodField()
+    foreign_selling_price = MoneyField()
+    foreign_cost_price = MoneyField()
 
     class Meta:
         model = PackageComponent
-        fields = ['id', 'position', 'kind', 'details', 'selling_price', 'cost_price', 'foreign_amount']
+        fields = ['id', 'position', 'kind', 'details', 'selling_price', 'cost_price', 'foreign_selling_price', 'foreign_cost_price']
 
     def get_selling_price(self, obj):
         return _money(obj.selling_price)
 
     def get_cost_price(self, obj):
         return _money(obj.cost_price)
-
-    def get_foreign_amount(self, obj):
-        return _money(obj.foreign_amount)
 
 
 class PackageDetailsSerializer(serializers.ModelSerializer):
@@ -102,17 +129,24 @@ class ServiceRequestListSerializer(serializers.ModelSerializer):
     selling_price = serializers.SerializerMethodField()
     passengers = serializers.SerializerMethodField()
     pnr = serializers.SerializerMethodField()
+    excess_received = serializers.SerializerMethodField()
 
     class Meta:
         model = ServiceRequest
         fields = [
             'id', 'service', 'reference', 'title', 'status', 'approval_stage', 'payment_type', 'party_type',
             'client_name', 'selling_price', 'passengers', 'pnr', 'submitted_by', 'created_at', 'updated_at',
+            'review_status', 'review_day', 'excess_received',
         ]
         read_only_fields = fields
 
     def get_selling_price(self, obj):
         return _money(obj.selling_price)
+
+    def get_excess_received(self, obj):
+        """Cash received above the selling price ({amount, currency}), or null."""
+        excess = obj.excess_received
+        return None if excess is None else {'amount': _money(excess[0]), 'currency': excess[1]}
 
     def _ticket(self, obj):
         return _details(obj, 'ticket') if obj.service == 'ticket' else None
@@ -155,19 +189,28 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
     client_id = serializers.UUIDField(read_only=True)
     cost_price = serializers.SerializerMethodField()
     revenue = serializers.SerializerMethodField()
-    foreign_amount = serializers.SerializerMethodField()
-    exchange_rate = serializers.SerializerMethodField()
+    pricing_rate = RateField()
+    foreign_selling_price = MoneyField()
+    foreign_cost_price = MoneyField()
+    foreign_revenue = MoneyField()
     amount_paid = serializers.SerializerMethodField()
+    payment_rate = RateField()
+    foreign_amount_paid = MoneyField()
     evidence = serializers.SerializerMethodField()
     credit = serializers.SerializerMethodField()
     decisions = ApprovalDecisionSerializer(many=True, read_only=True)
     allowed = serializers.SerializerMethodField()
+    relationship_manager = UserSummarySerializer(read_only=True)
+    referrer = UserSummarySerializer(read_only=True)
+    reviewed_by = UserSummarySerializer(read_only=True)
+    day_closed = serializers.SerializerMethodField()
 
     class Meta(ServiceRequestListSerializer.Meta):
         fields = ServiceRequestListSerializer.Meta.fields + [
-            'ticket', 'visa', 'hotel', 'other_service', 'package', 'components', 'client_id', 'cost_price', 'revenue', 'foreign_currency', 'foreign_amount', 'exchange_rate',
-            'amount_paid', 'evidence', 'credit', 'decisions', 'closed_reason', 'completed_at', 'created_from',
-            'allowed',
+            'ticket', 'visa', 'hotel', 'other_service', 'package', 'components', 'client_id', 'cost_price', 'revenue',
+            'pricing_currency', 'pricing_rate', 'foreign_selling_price', 'foreign_cost_price', 'foreign_revenue',
+            'amount_paid', 'payment_currency', 'payment_rate', 'foreign_amount_paid', 'evidence', 'credit', 'decisions', 'closed_reason', 'completed_at', 'created_from',
+            'allowed', 'relationship_manager', 'referrer', 'review_note', 'reviewed_at', 'reviewed_by', 'day_closed',
         ]
         read_only_fields = fields
 
@@ -202,12 +245,6 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
     def get_revenue(self, obj):
         return _money(obj.revenue)
 
-    def get_foreign_amount(self, obj):
-        return _money(obj.foreign_amount)
-
-    def get_exchange_rate(self, obj):
-        return None if obj.exchange_rate is None else f'{obj.exchange_rate.normalize():f}'
-
     def get_amount_paid(self, obj):
         return _money(obj.amount_paid)
 
@@ -231,17 +268,28 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
             'balance_after_request': _money(obj.balance_after_request),
         }
 
+    def get_day_closed(self, obj):
+        # Asked twice per request (here and by `allowed`): one query.
+        cache = self.__dict__.setdefault('_closed_days', {})
+        if obj.review_day not in cache:
+            cache[obj.review_day] = review.is_closed(obj.review_day)
+        return cache[obj.review_day]
+
     def get_allowed(self, obj):
         """What the signed-in user may do with this request now."""
         user = self.context['request'].user
         mine = obj.submitted_by_id == user.pk
         decide = services.can_decide(user, obj)
+        open_day = not self.get_day_closed(obj)
         return {
             'approve': decide,
             'reject': decide,
-            'complete': mine and obj.status in (ServiceRequest.Status.SUBMITTED, ServiceRequest.Status.APPROVED),
-            'cancel': mine and obj.status in ServiceRequest.OPEN_STATUSES,
-            'copy': mine and obj.status in (ServiceRequest.Status.CANCELLED, ServiceRequest.Status.REJECTED),
+            'cancel': services.can_cancel(user, obj),
+            'void': services.can_void(user, obj),
+            'copy': mine and obj.status in ServiceRequest.CLOSED_STATUSES,
+            'review': open_day and review.can_review(user, obj),
+            'request_change': open_day and review.can_request_change(user, obj),
+            'resubmit': services.can_resubmit(user, obj),
         }
 
 
@@ -250,12 +298,34 @@ class RequestEventSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = RequestEvent
-        fields = ['id', 'action', 'actor', 'note', 'created_at']
+        fields = ['id', 'action', 'actor', 'note', 'changes', 'created_at']
         read_only_fields = fields
+
+
+class ReviewDaySerializer(serializers.Serializer):
+    day = serializers.DateField()
+    total = serializers.IntegerField()
+    awaiting = serializers.IntegerField()
+    reviewed = serializers.IntegerField()
+    changes_requested = serializers.IntegerField()
+    pending_approval = serializers.IntegerField()
+    closed_at = serializers.DateTimeField(allow_null=True)
+    closed_by = UserSummarySerializer(allow_null=True)
+    can_review_all = serializers.IntegerField()
+    can_close = serializers.BooleanField()
+
+
+class ReviewAllSerializer(serializers.Serializer):
+    # How many the reviewer saw and confirmed.
+    count = serializers.IntegerField(min_value=0)
 
 
 class ReasonSerializer(serializers.Serializer):
     reason = serializers.CharField(max_length=1000, trim_whitespace=True)
+
+
+class CommentSerializer(serializers.Serializer):
+    text = serializers.CharField(max_length=2000, trim_whitespace=True)
 
 
 class EvidenceUploadSerializer(serializers.Serializer):

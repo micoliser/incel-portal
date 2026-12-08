@@ -6,6 +6,7 @@ import { useParams } from "next/navigation";
 import { ArrowLeft, ClipboardList, FileSpreadsheet, History, Loader2, Pencil, PlusCircle } from "lucide-react";
 
 import { ClientFormDialog } from "@/components/clients/client-form-dialog";
+import { personName } from "@/components/clients/staff-picker";
 import { PageErrorCard } from "@/components/page-error-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -19,7 +20,7 @@ import {
   formatMoney,
   isNegative,
   type ClientChange,
-  type ClientFormValues,
+  type ClientField,
   type CreditClient,
 } from "@/lib/api/clients";
 import { hasNextPage } from "@/lib/api/types";
@@ -134,7 +135,14 @@ export default function ClientDetailPage() {
             </Badge>
           </div>
           <p className="mt-1 text-sm text-muted-foreground">
-            TIN <span className="font-mono">{client.tin}</span> · {client.currency} · {client.credit_days} credit days
+            {client.tin ? (
+              <>
+                TIN <span className="font-mono">{client.tin}</span>
+              </>
+            ) : (
+              "No TIN"
+            )}{" "}
+            · {client.currency} · {client.credit_days} credit days
           </p>
         </div>
         {canManage ? (
@@ -185,6 +193,8 @@ export default function ClientDetailPage() {
             ) : null}
           </Detail>
           <Detail label="Address">{client.address}</Detail>
+          <Detail label="Relationship manager">{client.relationship_manager ? personName(client.relationship_manager) : null}</Detail>
+          <Detail label="Referrer">{client.referrer ? personName(client.referrer) : null}</Detail>
           <Detail label="Notes" className="sm:col-span-2">
             {client.notes ? <span className="whitespace-pre-wrap">{client.notes}</span> : null}
           </Detail>
@@ -248,7 +258,7 @@ export default function ClientDetailPage() {
                         {Object.entries(entry.changes).map(([field, [before, after]]) => (
                           <li key={field} className="break-words">
                             <span className="font-medium text-foreground">
-                              {FIELD_LABELS[field as keyof ClientFormValues] ?? field}
+                              {FIELD_LABELS[field as ClientField] ?? field}
                             </span>
                             : {changeValue(field, before, client.currency)} →{" "}
                             <span className="text-foreground">{changeValue(field, after, client.currency)}</span>

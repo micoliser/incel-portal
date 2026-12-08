@@ -24,9 +24,11 @@ from common.viewsets import (
     RetrieveModelMixin,
 )
 
-from . import importer
+from common.serializers import UserSummarySerializer
+
+from . import importer, people
 from .models import CreditClient, CreditClientChange, CreditClientImport, Currency
-from .permissions import CanManageClients, CanViewOrManageClients
+from .permissions import CanManageClients, CanViewOrManageClients, can_view_clients
 from .serializers import (
     CreditClientChangeSerializer,
     CreditClientImportSerializer,
@@ -72,7 +74,7 @@ class CreditClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, 
     lookup_value_converter = 'uuid'
 
     def get_queryset(self):
-        queryset = CreditClient.objects.select_related('created_by', 'updated_by')
+        queryset = CreditClient.objects.select_related('created_by', 'updated_by', 'relationship_manager', 'referrer')
         params = self.request.query_params
         search = (params.get('search') or '').strip()
         if search:
@@ -226,6 +228,37 @@ class CreditClientImportTemplateView(APIView):
         )
         response['Content-Disposition'] = 'attachment; filename="credit-clients-template.xlsx"'
         return response
+
+
+class CanPickPeople(IsAuthenticated):
+    """Whoever fills in a client (client viewers and managers) or a service
+    request (anyone involved in a service) picks from these lists."""
+
+    def has_permission(self, request, view):
+        from service_requests import access
+
+        return super().has_permission(request, view) and (
+            can_view_clients(request.user) or access.can_view_requests(request.user)
+        )
+
+
+class PeopleView(APIView):
+    """The staff who can be a relationship manager or a referrer (clients.people),
+    for the form pickers: `?kind=relationship_manager|referrer&search=`."""
+
+    permission_classes = [CanPickPeople]
+
+    def get(self, request):
+        kind = choice_param(request.query_params, 'kind', set(people.KINDS))
+        if kind is None:
+            raise ValidationError({'kind': f'Must be one of: {", ".join(people.KINDS)}.'})
+        queryset = people.choices(kind)
+        search = (request.query_params.get('search') or '').strip()
+        if search:
+            queryset = queryset.filter(
+                Q(first_name__icontains=search) | Q(last_name__icontains=search) | Q(email__icontains=search)
+            )
+        return paginate(queryset.order_by('first_name', 'last_name', 'email'), request, UserSummarySerializer)
 
 
 class CreditClientImportListView(APIView):

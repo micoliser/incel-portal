@@ -199,11 +199,16 @@ class MeSerializer(UserWithProfileSerializer):
     can_approve_requests = serializers.SerializerMethodField()
     request_services = serializers.SerializerMethodField()
     submit_services = serializers.SerializerMethodField()
+    can_see_review = serializers.SerializerMethodField()
+    can_review_requests = serializers.SerializerMethodField()
+    can_close_days = serializers.SerializerMethodField()
+    can_export_requests = serializers.SerializerMethodField()
 
     class Meta(UserWithProfileSerializer.Meta):
         fields = UserWithProfileSerializer.Meta.fields + [
             'can_view_clients', 'can_manage_clients', 'can_view_requests', 'can_submit_requests',
-            'can_approve_requests', 'request_services', 'submit_services',
+            'can_approve_requests', 'request_services', 'submit_services', 'can_see_review',
+            'can_review_requests', 'can_close_days', 'can_export_requests',
         ]
 
     def _involved(self, obj):
@@ -234,6 +239,26 @@ class MeSerializer(UserWithProfileSerializer):
         from service_requests.access import submittable_services
 
         return submittable_services(obj, involved=self._involved(obj))
+
+    def get_can_see_review(self, obj):
+        from service_requests.access import can_see_review
+
+        return can_see_review(obj, involved=self._involved(obj))
+
+    def get_can_review_requests(self, obj):
+        from service_requests.access import can_review
+
+        return can_review(obj, involved=self._involved(obj))
+
+    def get_can_close_days(self, obj):
+        from service_requests.access import can_close_day
+
+        return can_close_day(obj, involved=self._involved(obj))
+
+    def get_can_export_requests(self, obj):
+        from service_requests.export import can_export
+
+        return can_export(obj, involved=self._involved(obj))
 
     def get_can_approve_requests(self, obj):
         from service_requests.access import can_approve

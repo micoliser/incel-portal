@@ -253,7 +253,7 @@ class ImportTests(ClientTestBase):
         self.assertFalse(data['can_import'])
         for column in ('Contact Person', 'Phone', 'Email'):
             self.assertIn(column, data['column_errors'][0])
-        self.assertIn('TIN', data['column_errors'][0])
+        self.assertNotIn('TIN', data['column_errors'][0])  # optional since 2026-12-07
         self.assertIn('Credit Limit', data['column_errors'][0])
         self.assertIn('Credit Days', data['column_errors'][0])
         self.assertEqual(data['notices'], [])

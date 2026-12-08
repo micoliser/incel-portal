@@ -10,6 +10,7 @@ from .models import (
     PnrClaim,
     ReferenceCounter,
     RequestEvent,
+    ReviewDay,
     ServiceRequest,
     TicketDetails,
     VisaDetails,
@@ -58,8 +59,8 @@ class DecisionInline(admin.TabularInline):
 class ServiceRequestAdmin(admin.ModelAdmin):
     """Read-only: requests change only through the portal, so every change is recorded."""
 
-    list_display = ('reference', 'title', 'status', 'payment_type', 'submitted_by', 'created_at')
-    list_filter = ('service', 'status', 'payment_type', 'party_type')
+    list_display = ('reference', 'title', 'status', 'review_status', 'review_day', 'payment_type', 'submitted_by', 'created_at')
+    list_filter = ('service', 'status', 'review_status', 'payment_type', 'party_type')
     search_fields = ('reference', 'title', 'client_name', 'ticket__pnr')
     inlines = [
         TicketDetailsInline, _details_inline(VisaDetails), _details_inline(HotelDetails),
@@ -84,6 +85,20 @@ class RequestEventAdmin(admin.ModelAdmin):
 
 
 admin.site.register(ReferenceCounter)
+
+
+@admin.register(ReviewDay)
+class ReviewDayAdmin(admin.ModelAdmin):
+    """Read-only: days are closed in the portal, so the close is audited."""
+
+    list_display = ('day', 'reviewed_notice_at', 'closed_at', 'closed_by')
+    readonly_fields = ('day', 'reviewed_notice_at', 'closed_at', 'closed_by')
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(PnrClaim)

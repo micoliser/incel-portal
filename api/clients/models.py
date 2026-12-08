@@ -33,8 +33,9 @@ class CreditClient(TimeStampedModel):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=200)
-    # Stored without spaces (clients.validation.clean_tin), so uniqueness ignores spacing.
-    tin = models.CharField('TIN', max_length=20)
+    # Optional. Stored without spaces (clients.validation.clean_tin), so
+    # uniqueness ignores spacing; unique only when given.
+    tin = models.CharField('TIN', max_length=20, blank=True, db_default='')
     # Contact person, phone and email are required by the form and the import
     # (clients.validation); the columns allow blank only for rows saved before that.
     contact_person = models.CharField(max_length=150, blank=True)
@@ -47,6 +48,14 @@ class CreditClient(TimeStampedModel):
     currency = models.CharField(max_length=3, choices=Currency.choices, default=Currency.NGN)
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.ACTIVE)
     notes = models.TextField(max_length=2000, blank=True)
+    # Optional (clients.people): who manages the client (from Sales) and who
+    # introduced it (any member of staff). Copied onto each credit request.
+    relationship_manager = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    referrer = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
     )
@@ -58,7 +67,7 @@ class CreditClient(TimeStampedModel):
         ordering = ['name']
         constraints = [
             models.UniqueConstraint(Lower('name'), name='credit_client_name_unique_ci'),
-            models.UniqueConstraint('tin', name='credit_client_tin_unique'),
+            models.UniqueConstraint('tin', condition=~models.Q(tin=''), name='credit_client_tin_unique'),
             models.CheckConstraint(condition=models.Q(credit_limit__gt=0), name='credit_client_limit_positive'),
             models.CheckConstraint(condition=models.Q(credit_utilization__gte=0), name='credit_client_utilization_not_negative'),
         ]
@@ -74,15 +83,15 @@ class CreditClient(TimeStampedModel):
         """Why this client's currency cannot be changed now, or ''.
 
         Requests store their amount in the client's currency, so the currency is
-        fixed while any request is still open. The utilization is a figure in the
+        fixed while any request's credit can still move (ServiceRequest.still_open). The utilization is a figure in the
         current currency too, so a change must also set it (unless it is 0).
         """
         from service_requests.models import ServiceRequest
 
-        if self.service_requests.filter(status__in=ServiceRequest.OPEN_STATUSES).exists():
+        if self.service_requests.filter(ServiceRequest.still_open()).exists():
             return (
-                'The currency cannot be changed while this client has open requests. '
-                'Complete or cancel them first.'
+                'The currency cannot be changed while this client has open requests '
+                '(waiting for approval, or in a day that Tourism Accounts has not closed).'
             )
         if self.credit_utilization and not sets_utilization:
             return (

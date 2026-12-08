@@ -50,9 +50,10 @@ def clean_name(value):
 
 
 def clean_tin(value):
+    """Optional: blank means no TIN."""
     text = re.sub(r'\s+', '', _text(value))
     if not text:
-        raise FieldError('TIN is required.')
+        return ''
     if not TIN_PATTERN.match(text):
         raise FieldError('TIN must be 8 to 15 digits, optionally followed by a hyphen and 4 digits (e.g. 12345678-0001).')
     return text

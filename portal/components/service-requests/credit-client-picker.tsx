@@ -133,7 +133,12 @@ export function CreditClientPicker({
                       {client.name}
                     </span>
                     <span className="block text-xs text-muted-foreground">
-                      TIN <span className="font-mono">{client.tin}</span> · {client.currency} · {client.credit_days} credit days
+                      {client.tin ? (
+                        <>
+                          TIN <span className="font-mono">{client.tin}</span> ·{" "}
+                        </>
+                      ) : null}
+                      {client.currency} · {client.credit_days} credit days
                     </span>
                   </span>
                   <span className="text-xs sm:text-right">

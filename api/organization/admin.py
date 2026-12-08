@@ -19,8 +19,11 @@ class DepartmentAdmin(admin.ModelAdmin):
 
 @admin.register(Unit)
 class UnitAdmin(admin.ModelAdmin):
-    list_display = ('name', 'code', 'department', 'supervisor', 'credit_client_access', 'is_active', 'updated_at')
-    list_filter = ('is_active', 'credit_client_access', 'department')
+    list_display = (
+        'name', 'code', 'department', 'supervisor', 'credit_client_access', 'provides_relationship_managers',
+        'is_active', 'updated_at',
+    )
+    list_filter = ('is_active', 'credit_client_access', 'provides_relationship_managers', 'department')
     search_fields = ('name', 'code')
 
 

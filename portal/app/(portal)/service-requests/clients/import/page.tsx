@@ -25,7 +25,7 @@ import {
   fetchClientImports,
   formatMoney,
   previewImport,
-  type ClientFormValues,
+  type ClientField,
   type ClientImportRecord,
   type DuplicateGroup,
   type ImportDecisions,
@@ -35,7 +35,7 @@ import {
 import { extractApiErrorMessage } from "@/lib/api-errors";
 import { cn } from "@/lib/utils";
 
-const COMPARE_FIELDS: (keyof ClientFormValues)[] = [
+const COMPARE_FIELDS: ClientField[] = [
   "name",
   "tin",
   "contact_person",
@@ -48,10 +48,12 @@ const COMPARE_FIELDS: (keyof ClientFormValues)[] = [
   "currency",
   "status",
   "notes",
+  "relationship_manager",
+  "referrer",
 ];
 const PREVIEW_LIMIT = 50;
 
-function show(field: keyof ClientFormValues, values: ImportRowValues | undefined, currency?: string) {
+function show(field: ClientField, values: ImportRowValues | undefined, currency?: string) {
   if (!values || !(field in values)) return null;
   const value = values[field];
   if (value === "" || value === undefined || value === null) return "";

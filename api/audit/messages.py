@@ -263,6 +263,19 @@ def build_message(action, metadata, target_type='', target_id=''):
         returned_by = _clean_text(payload.get('returned_by_user'), fallback='a user')
         return f'Admin marked {item_name} as returned by {returned_by}.'
 
+    if action in ('SERVICE_REQUESTS_DAY_REVIEWED', 'SERVICE_REQUESTS_DAY_CLOSED'):
+        day = _clean_text(payload.get('day'), fallback='a day')
+        count = payload.get('count')
+        what = 'reviewed all' if action == 'SERVICE_REQUESTS_DAY_REVIEWED' else 'closed the day with'
+        return f'Service requests of {day}: {what} {count} transaction{"" if count == 1 else "s"}.'
+
+    if action == 'SERVICE_REQUESTS_EXPORTED':
+        start = _clean_text(payload.get('start'), fallback='a day')
+        end = _clean_text(payload.get('end'), fallback=start)
+        count = payload.get('count')
+        days = start if start == end else f'{start} to {end}'
+        return f'Exported {count} reviewed service request transaction{"" if count == 1 else "s"} of {days}.'
+
     if action.startswith('SERVICE_REQUEST_'):
         reference = _clean_text(payload.get('reference'), fallback='A service request')
         verb = {
@@ -271,6 +284,13 @@ def build_message(action, metadata, target_type='', target_id=''):
             'SERVICE_REQUEST_REJECTED': 'was rejected',
             'SERVICE_REQUEST_COMPLETED': 'was marked completed',
             'SERVICE_REQUEST_CANCELLED': 'was cancelled',
+            'SERVICE_REQUEST_REVIEWED': 'was reviewed',
+            'SERVICE_REQUEST_CHANGES_REQUESTED': (
+                'was reopened for changes' if payload.get('reopened') else 'was sent back for changes'
+            ),
+            'SERVICE_REQUEST_RESUBMITTED': 'was changed and resubmitted',
+            'SERVICE_REQUEST_VOIDED': 'was voided',
+            'SERVICE_REQUEST_COMMENTED': 'was commented on',
         }.get(action, 'changed')
         message = f'{reference} {verb}: {_clean_text(payload.get("title"), fallback="")}'.rstrip(': ') + '.'
         moved = payload.get('utilization')

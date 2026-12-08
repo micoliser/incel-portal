@@ -2,8 +2,10 @@
 
 A request is checked when it is submitted and goes straight through, except a
 credit request that would take the client below zero, which needs two
-approvals (first stage, then the ED). The submitter marks it completed once
-the service is delivered (for a ticket: once it is issued).
+approvals (first stage, then the ED). Once through, it is done (there is no
+"completed" step since 2026-12-07) and joins the daily review: the head of
+Operations reviews each day's transactions, and Tourism Accounts closes the
+day, which locks them (service_requests/review.py).
 
 Tickets (client and affiliate tickets share one form), visas, hotel bookings
 and other services exist so far. Each service has its own details model, with
@@ -53,6 +55,11 @@ class Audience(TimeStampedModel):
         NOTIFY = 'notify', 'Notified of every request'
         FIRST_APPROVAL = 'first_approval', 'Gives the first approval'
         FINAL_APPROVAL = 'final_approval', 'Gives the final approval'
+        REVIEW = 'review', "Reviews the day's transactions"
+        # These three see only requests that have been reviewed.
+        VIEW_REVIEWED = 'view_reviewed', 'Can view reviewed requests only'
+        CLOSE_DAY = 'close_day', 'Closes the day (sees reviewed requests only)'
+        EXPORT = 'export', 'Exports reviewed transactions (sees reviewed requests only)'
 
     class Kind(models.TextChoices):
         UNIT_MEMBERS = 'unit_members', 'Members of a unit'
@@ -95,8 +102,16 @@ class ServiceRequest(TimeStampedModel):
         PENDING_APPROVAL = 'pending_approval', 'Pending approval'
         APPROVED = 'approved', 'Approved'
         REJECTED = 'rejected', 'Rejected'
-        COMPLETED = 'completed', 'Completed'
         CANCELLED = 'cancelled', 'Cancelled'
+        # An issued booking undone at no cost, on the day it was submitted.
+        VOIDED = 'voided', 'Voided'
+
+    class ReviewStatus(models.TextChoices):
+        # Not in the daily review: waiting for approval, rejected or cancelled.
+        NONE = '', 'Not in review'
+        AWAITING = 'awaiting', 'Awaiting review'
+        REVIEWED = 'reviewed', 'Reviewed'
+        CHANGES_REQUESTED = 'changes_requested', 'Changes requested'
 
     class PaymentType(models.TextChoices):
         CASH = 'cash', 'Cash'
@@ -112,6 +127,10 @@ class ServiceRequest(TimeStampedModel):
         FINAL = 'final', 'Final approval'
 
     OPEN_STATUSES = (Status.SUBMITTED, Status.PENDING_APPROVAL, Status.APPROVED)
+    # The request went through: it is a transaction of its review day.
+    THROUGH_STATUSES = (Status.SUBMITTED, Status.APPROVED)
+    # Over: it gives up its PNRs, its evidence file and its place in the review.
+    CLOSED_STATUSES = (Status.CANCELLED, Status.REJECTED, Status.VOIDED)
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     service = models.CharField(max_length=20, choices=Service.choices)
@@ -129,17 +148,27 @@ class ServiceRequest(TimeStampedModel):
     # The client's or affiliate's name: typed for cash, the credit client's name for credit.
     client_name = models.CharField(max_length=200)
 
-    # Pricing, in Naira.
+    # Pricing, in Naira (worked out from the amounts typed when it is priced in
+    # another currency; validation.py).
     selling_price = models.DecimalField(**MONEY)
     cost_price = models.DecimalField(**MONEY)
     revenue = models.DecimalField(**MONEY)
-    # "Amount in other currencies" and the rate used, when there is one.
-    foreign_currency = models.CharField(max_length=3, blank=True)
-    foreign_amount = models.DecimalField(**MONEY, null=True, blank=True)
-    exchange_rate = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True)
+    # The currency the transaction is priced in, when not Naira, with its rate
+    # and the prices as typed in it (since 2026-12-07; before, these columns
+    # held an "amount in other currency" checked against the Naira price).
+    pricing_currency = models.CharField(max_length=3, blank=True, db_column='foreign_currency')
+    pricing_rate = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True, db_column='exchange_rate')
+    foreign_selling_price = models.DecimalField(**MONEY, null=True, blank=True, db_column='foreign_amount')
+    foreign_cost_price = models.DecimalField(**MONEY, null=True, blank=True)
+    foreign_revenue = models.DecimalField(**MONEY, null=True, blank=True)
 
-    # Cash: what the client paid, and the proof (an image or a PDF in private storage).
+    # Cash: what the client paid in Naira, and the proof (an image or a PDF in
+    # private storage). Paid in another currency: that currency, its rate and
+    # the amount as typed.
     amount_paid = models.DecimalField(**MONEY, null=True, blank=True)
+    payment_currency = models.CharField(max_length=3, blank=True, default='', db_default='')
+    payment_rate = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True)
+    foreign_amount_paid = models.DecimalField(**MONEY, null=True, blank=True)
     evidence_key = models.CharField(max_length=500, blank=True)
     evidence_name = models.CharField(max_length=255, blank=True)
     evidence_type = models.CharField(max_length=100, blank=True)
@@ -156,33 +185,84 @@ class ServiceRequest(TimeStampedModel):
     utilization_applied = models.BooleanField(default=False)
 
     submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='+')
+    # Optional (clients.people). A credit request copies its client's two people
+    # when it is submitted, and keeps them if the client's change later; a cash
+    # request has them picked on the form.
+    relationship_manager = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name='+',
+    )
+    referrer = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name='+',
+    )
     # "New request from this one": the cancelled request it was copied from.
     created_from = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    # No longer set (the "completed" step was removed on 2026-12-07); kept so no data is dropped.
     completed_at = models.DateTimeField(null=True, blank=True)
     closed_reason = models.TextField(blank=True)  # why it was cancelled or rejected
     # Made by the form once and sent with every attempt, so a retry after a lost
     # response returns the request already made instead of making another.
     client_token = models.UUIDField(null=True, blank=True, editable=False)
 
+    # The daily review (service_requests/review.py), separate from the status.
+    review_status = models.CharField(
+        max_length=20, choices=ReviewStatus.choices, blank=True, default='', db_default='',
+    )
+    # The Lagos date it went through (submitted, or given the final approval).
+    # It keeps it when changes are made, so it stays in that day's review.
+    review_day = models.DateField(null=True, blank=True)
+    # The last review. Kept when the reviewer reopens it, so those who see only
+    # reviewed requests can still follow it.
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name='+',
+    )
+    # Why the reviewer asked for changes (while they are pending).
+    review_note = models.TextField(blank=True, default='', db_default='')
+
     class Meta:
         ordering = ['-created_at']
-        indexes = [models.Index(fields=['status', '-created_at']), models.Index(fields=['service', '-created_at'])]
+        indexes = [
+            models.Index(fields=['status', '-created_at']), models.Index(fields=['service', '-created_at']),
+            models.Index(fields=['review_day', 'review_status']),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=['submitted_by', 'client_token'], condition=models.Q(client_token__isnull=False),
                 name='service_request_unique_client_token',
             ),
-            # One payment evidence file belongs to one live request; a cancelled or
-            # rejected one gives it up (a copy of that request reuses it).
+            # One payment evidence file belongs to one live request; a cancelled,
+            # rejected or voided one gives it up (a copy of that request reuses it).
             models.UniqueConstraint(
                 fields=['evidence_key'],
-                condition=~models.Q(evidence_key='') & ~models.Q(status__in=['cancelled', 'rejected']),
+                condition=~models.Q(evidence_key='') & ~models.Q(status__in=['cancelled', 'rejected', 'voided']),
                 name='service_request_unique_live_evidence',
             ),
         ]
 
     def __str__(self):
         return f'{self.reference} {self.title}'
+
+    @classmethod
+    def still_open(cls):
+        """Requests whose credit can still move (be given back or changed): open,
+        and not in a closed review day."""
+        closed_days = ReviewDay.objects.filter(closed_at__isnull=False).values('day')
+        return models.Q(status__in=cls.OPEN_STATUSES) & ~models.Q(review_day__in=closed_days)
+
+    @property
+    def excess_received(self):
+        """Cash received above the selling price: (amount, currency), in the
+        payment's currency when it is the pricing's (as typed), otherwise in
+        Naira; None when there is no excess."""
+        if self.payment_type != self.PaymentType.CASH or self.amount_paid is None:
+            return None
+        if self.payment_currency == self.pricing_currency and self.payment_currency:
+            if self.foreign_amount_paid is None or self.foreign_selling_price is None:
+                return None
+            excess, currency = self.foreign_amount_paid - self.foreign_selling_price, self.payment_currency
+        else:
+            excess, currency = self.amount_paid - self.selling_price, 'NGN'
+        return (excess, currency) if excess > 0 else None
 
     @property
     def available_at_submit(self):
@@ -210,11 +290,18 @@ class TicketDetails(models.Model):
     return_date = models.DateField(null=True, blank=True)
     route = models.CharField(max_length=100)
     vendor = models.CharField(max_length=150)
-    # The optional discount section (required for affiliates).
+    # The optional discount section (required for affiliates), in Naira.
     published_fare = models.DecimalField(**MONEY, null=True, blank=True)
     net_commission = models.DecimalField(**MONEY, null=True, blank=True)
     commission_given = models.DecimalField(**MONEY, null=True, blank=True)
     balance_commission = models.DecimalField(**MONEY, null=True, blank=True)
+    # The discount in another currency: that currency, its rate and the amounts as typed.
+    discount_currency = models.CharField(max_length=3, blank=True, default='', db_default='')
+    discount_rate = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True)
+    foreign_published_fare = models.DecimalField(**MONEY, null=True, blank=True)
+    foreign_net_commission = models.DecimalField(**MONEY, null=True, blank=True)
+    foreign_commission_given = models.DecimalField(**MONEY, null=True, blank=True)
+    foreign_balance_commission = models.DecimalField(**MONEY, null=True, blank=True)
 
     def __str__(self):
         return f'{self.pnr} ({self.route})'
@@ -287,10 +374,12 @@ class PackageComponent(models.Model):
     position = models.PositiveSmallIntegerField()
     kind = models.CharField(max_length=20, choices=Kind.choices)
     details = models.JSONField(default=dict)
+    # In Naira. A flight's discount (with its own currency, when it has one) is in `details`.
     selling_price = models.DecimalField(**MONEY)
     cost_price = models.DecimalField(**MONEY)
-    # In the package's other currency, when it uses one.
-    foreign_amount = models.DecimalField(**MONEY, null=True, blank=True)
+    # As typed, when the package is priced in another currency.
+    foreign_selling_price = models.DecimalField(**MONEY, null=True, blank=True, db_column='foreign_amount')
+    foreign_cost_price = models.DecimalField(**MONEY, null=True, blank=True)
 
     class Meta:
         ordering = ['request', 'position']
@@ -336,17 +425,46 @@ class RequestEvent(CreatedAtModel):
         FIRST_APPROVED = 'first_approved', 'First approval given'
         APPROVED = 'approved', 'Approved'
         REJECTED = 'rejected', 'Rejected'
+        # Only on requests from before 2026-12-07, when requests were marked completed.
         COMPLETED = 'completed', 'Completed'
         CANCELLED = 'cancelled', 'Cancelled'
+        REVIEWED = 'reviewed', 'Reviewed'
+        CHANGES_REQUESTED = 'changes_requested', 'Changes requested'
+        REOPENED = 'reopened', 'Reopened'
+        RESUBMITTED = 'resubmitted', 'Changed and resubmitted'
+        VOIDED = 'voided', 'Voided'
+        # A comment (`note`). Comments cannot be changed or removed.
+        COMMENTED = 'commented', 'Commented'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     request = models.ForeignKey(ServiceRequest, on_delete=models.CASCADE, related_name='events')
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     action = models.CharField(max_length=20, choices=Action.choices)
     note = models.TextField(blank=True)
+    # A resubmission's changes: [[label, old, new], ...] as text, in form order.
+    changes = models.JSONField(null=True, blank=True)
 
     class Meta:
         ordering = ['-created_at']
+
+
+class ReviewDay(models.Model):
+    """A day of the review, once something has happened to it: when Tourism
+    Accounts was told it was fully reviewed, and when they closed it. A closed
+    day's transactions can no longer be changed or cancelled."""
+
+    day = models.DateField(primary_key=True)
+    reviewed_notice_at = models.DateTimeField(null=True, blank=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+    closed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name='+',
+    )
+
+    class Meta:
+        ordering = ['-day']
+
+    def __str__(self):
+        return f'{self.day:%d %b %Y}' + (' (closed)' if self.closed_at else '')
 
 
 class ReferenceCounter(models.Model):

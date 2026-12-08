@@ -315,6 +315,12 @@
       "get"
     ]
   },
+  "api/v1/clients/people": {
+    "name": "credit-client-people",
+    "methods": [
+      "get"
+    ]
+  },
   "api/v1/clients/{}": {
     "name": "credit-client-detail",
     "methods": [
@@ -694,6 +700,12 @@
       "post"
     ]
   },
+  "api/v1/service-requests/export": {
+    "name": "service-request-export",
+    "methods": [
+      "get"
+    ]
+  },
   "api/v1/service-requests/hotels": {
     "name": "service-request-hotels",
     "methods": [
@@ -702,6 +714,24 @@
   },
   "api/v1/service-requests/other-services": {
     "name": "service-request-other-services",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/review-days": {
+    "name": "service-request-review-days",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/service-requests/review-days/{}/close": {
+    "name": "service-request-review-day-close",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/review-days/{}/review": {
+    "name": "service-request-review-day-all",
     "methods": [
       "post"
     ]
@@ -748,8 +778,8 @@
       "post"
     ]
   },
-  "api/v1/service-requests/{}/complete": {
-    "name": "service-request-complete",
+  "api/v1/service-requests/{}/comments": {
+    "name": "service-request-comments",
     "methods": [
       "post"
     ]
@@ -768,6 +798,30 @@
   },
   "api/v1/service-requests/{}/reject": {
     "name": "service-request-reject",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/{}/request-change": {
+    "name": "service-request-request-change",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/{}/resubmit": {
+    "name": "service-request-resubmit",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/{}/review": {
+    "name": "service-request-review",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/{}/void": {
+    "name": "service-request-void",
     "methods": [
       "post"
     ]

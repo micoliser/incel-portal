@@ -4,7 +4,15 @@
 - view: may see every request of that service (so does everyone in its other
   purposes; executives with global access see every service);
 - notify: told of every request;
-- first_approval / final_approval: approve over-limit credit requests.
+- first_approval / final_approval: approve over-limit credit requests;
+- review: reviews each day's transactions (the head of Operations), and sees
+  every request of the service;
+- view_reviewed: sees only requests that have been reviewed (Tourism Accounts);
+- close_day: closes a fully reviewed day, which locks its transactions, and
+  likewise sees only reviewed requests (Tourism Accounts);
+- export: downloads the reviewed transactions as a workbook (export.py), and
+  likewise sees only reviewed requests unless another purpose shows it more
+  (Tourism Accounts and Internal Control).
 
 Only active people count, and only through active units, departments and roles. Superusers and executives can view every request
 but submit or approve only if an audience names them, so the approvals stay
@@ -125,13 +133,45 @@ def can_approve(user, stage=None, service=None, *, involved=None):
     return any(has_purpose(user, each, *purposes, involved=involved) for each in services)
 
 
+# Purposes that show only reviewed requests; every other purpose shows them all.
+REVIEWED_ONLY = (Audience.Purpose.VIEW_REVIEWED, Audience.Purpose.CLOSE_DAY, Audience.Purpose.EXPORT)
+FULL_VIEW = tuple(purpose for purpose in Audience.Purpose.values if purpose not in REVIEWED_ONLY)
+
+
 def viewable_services(user, *, involved=None):
-    """The services whose requests this user sees: all of them for executives,
-    otherwise those whose audiences (any purpose) name them."""
+    """The services whose requests this user sees, in full or reviewed only: all
+    of them for executives, otherwise those whose audiences (any purpose) name them."""
     if has_global_access(user):
         return list(Service.values)
     involved = involvement(user) if involved is None else involved
     return [service for service in Service.values if has_purpose(user, service, *Audience.Purpose.values, involved=involved)]
+
+
+def fully_viewable_services(user, *, involved=None):
+    """The services whose every request this user sees, reviewed or not."""
+    if has_global_access(user):
+        return list(Service.values)
+    involved = involvement(user) if involved is None else involved
+    return [service for service in Service.values if has_purpose(user, service, *FULL_VIEW, involved=involved)]
+
+
+def reviewable_services(user, *, involved=None):
+    involved = involvement(user) if involved is None else involved
+    return [service for service in Service.values if has_purpose(user, service, Audience.Purpose.REVIEW, involved=involved)]
+
+
+def can_review(user, service=None, *, involved=None):
+    """For one service, or (no service given) any of them."""
+    involved = involvement(user) if involved is None else involved
+    services = [service] if service else Service.values
+    return any(has_purpose(user, each, Audience.Purpose.REVIEW, involved=involved) for each in services)
+
+
+def can_close_day(user, *, involved=None):
+    """A day holds every service's transactions, so anyone who closes days for
+    any service closes the whole day."""
+    involved = involvement(user) if involved is None else involved
+    return any(has_purpose(user, each, Audience.Purpose.CLOSE_DAY, involved=involved) for each in Service.values)
 
 
 def submittable_services(user, *, involved=None):
@@ -139,10 +179,26 @@ def submittable_services(user, *, involved=None):
     return [service for service in Service.values if has_purpose(user, service, Audience.Purpose.SUBMIT, involved=involved)]
 
 
-def visible_condition(user, services=None):
-    """A filter on ServiceRequest: the user's services, plus anything they submitted."""
-    services = viewable_services(user) if services is None else services
-    return Q(service__in=services) | Q(submitted_by=user)
+def can_see_review(user, *, involved=None):
+    """The daily review page: reviewers, Tourism Accounts, exporters and executives."""
+    if has_global_access(user):
+        return True
+    involved = involvement(user) if involved is None else involved
+    purposes = (Audience.Purpose.REVIEW, *REVIEWED_ONLY)
+    return any(has_purpose(user, each, *purposes, involved=involved) for each in Service.values)
+
+
+def visible_condition(user, *, involved=None):
+    """A filter on ServiceRequest: every request of the services the user sees in
+    full, reviewed requests of those they see reviewed only, and anything they
+    submitted. A request reopened after its review stays visible."""
+    involved = involvement(user) if involved is None else involved
+    full = fully_viewable_services(user, involved=involved)
+    reviewed_only = [service for service in viewable_services(user, involved=involved) if service not in full]
+    condition = Q(service__in=full) | Q(submitted_by=user)
+    if reviewed_only:
+        condition |= Q(service__in=reviewed_only, reviewed_at__isnull=False)
+    return condition
 
 
 def can_view_requests(user, *, involved=None):

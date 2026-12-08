@@ -4,6 +4,7 @@ from decimal import Decimal
 from django.contrib.auth import get_user_model
 from django.core import mail
 from django.test import override_settings
+from django.utils import timezone
 
 from accounts.models import StaffProfile
 from applications.models import AuditLog
@@ -60,6 +61,8 @@ class RequestTestBase(BaseAPITestCase):
         audience('first_approval', 'unit_supervisor', unit=self.operations)
         audience('first_approval', 'department_manager', department=self.tourism)
         audience('final_approval', 'role', role=self.role_ed)
+        audience('review', 'unit_supervisor', unit=self.operations)
+        audience('close_day', 'unit_members', unit=self.accounts)
         # Visas, hotels and other services involve the same people (migration 0004 copies them).
         for row in list(Audience.objects.filter(service='ticket')):
             for service in ('visa', 'hotel', 'other_service', 'travel_package'):
@@ -219,10 +222,10 @@ class ValidationTests(RequestTestBase):
             commission_given='50000', cost_price='1', selling_price='960000', amount_paid='960000',
         ))
         self.assertEqual(response.status_code, 201, response.data)
-        # Cost = published fare - commission given; balance commission = net - given.
-        self.assertEqual(response.data['cost_price'], '950000.00')
+        # Cost = published fare - net commission; balance commission = net - given.
+        self.assertEqual(response.data['cost_price'], '800000.00')
         self.assertEqual(response.data['ticket']['balance_commission'], '150000.00')
-        self.assertEqual(response.data['revenue'], '10000.00')
+        self.assertEqual(response.data['revenue'], '160000.00')
 
     def test_pnr_cannot_be_on_two_live_requests(self):
         first = self.submit(self.ticket()).data
@@ -234,15 +237,16 @@ class ValidationTests(RequestTestBase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(str(response.data['created_from']), str(first['id']))
 
-    def test_other_currency_for_cash(self):
-        details = self.errors(self.ticket(exchange_rate='1500'))
-        self.assertIn('foreign_amount', details)
-        self.assertIn('foreign_currency', details)
-        details = self.errors(self.ticket(foreign_currency='USD', foreign_amount='90', exchange_rate='1500'))
-        self.assertIn('less than the selling price', str(details['foreign_amount'][0]))
-        response = self.submit(self.ticket(foreign_currency='usd', foreign_amount='100', exchange_rate='1500'))
+    def test_priced_in_another_currency(self):
+        # More currency cases are in test_currency.py.
+        details = self.errors(self.ticket(pricing_currency='USD'))
+        self.assertIn('pricing_rate', details)
+        response = self.submit(self.ticket(
+            pricing_currency='usd', pricing_rate='1500', selling_price='100', cost_price='98', amount_paid='150000',
+        ))
         self.assertEqual(response.status_code, 201, response.data)
-        self.assertEqual(response.data['foreign_currency'], 'USD')
+        self.assertEqual(response.data['pricing_currency'], 'USD')
+        self.assertEqual((response.data['selling_price'], response.data['foreign_selling_price']), ('150000.00', '100.00'))
 
 
 class CreditTests(RequestTestBase):
@@ -273,10 +277,12 @@ class CreditTests(RequestTestBase):
         self.assertIn('client_id', self.submit(self.credit_ticket()).data['error']['details'])
 
     def test_client_in_another_currency(self):
+        # Priced in the client's currency, whatever the form sends: the rate is needed.
         details = self.submit(self.credit_ticket(client=self.client_usd)).data['error']['details']
-        self.assertIn('foreign_amount', details)
-        self.assertIn('exchange_rate', details)
-        response = self.submit(self.credit_ticket(client=self.client_usd, foreign_amount='100', exchange_rate='1500'))
+        self.assertIn('pricing_rate', details)
+        response = self.submit(self.credit_ticket(
+            client=self.client_usd, pricing_currency='USD', pricing_rate='1500', selling_price='100', cost_price='98',
+        ))
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data['credit']['requested_amount'], '100.00')
         self.client_usd.refresh_from_db()
@@ -308,8 +314,9 @@ class CreditTests(RequestTestBase):
         self.assertEqual(self.client_ngn.credit_utilization, Decimal('1100000.00'))
         self.assertEqual([d['decision'] for d in response.data['decisions']], ['approved', 'approved'])
 
-        self.as_user(self.agent)
-        self.assertEqual(self.client.post(f'{url}/complete').data['status'], 'completed')
+        # Approved: it went through, so it is a transaction of today awaiting review.
+        self.assertEqual(response.data['review_status'], 'awaiting')
+        self.assertEqual(response.data['review_day'], str(timezone.localdate()))
         self.assertTrue(mail.outbox)
 
     def test_nobody_approves_their_own_request(self):
@@ -333,26 +340,28 @@ class CreditTests(RequestTestBase):
 
 
 class SubmitterActionTests(RequestTestBase):
-    def test_only_the_submitter_completes_or_cancels(self):
+    def test_only_the_submitter_cancels(self):
         created = self.submit(self.ticket()).data
+        # Submitted is done: there is no "completed" step any more.
+        self.assertEqual((created['status'], created['review_status']), ('submitted', 'awaiting'))
+        self.assertNotIn('complete', created['allowed'])
         for user in (self.agent2, self.ops_head, self.ed):
             self.as_user(user)
-            self.assertEqual(self.client.post(f'{BASE}/{created["id"]}/complete').status_code, 403)
+            self.assertEqual(self.client.post(f'{BASE}/{created["id"]}/complete').status_code, 404)
             self.assertEqual(self.client.post(f'{BASE}/{created["id"]}/cancel', {'reason': 'x'}, format='json').status_code, 403)
         self.as_user(self.agent)
-        self.assertEqual(self.client.post(f'{BASE}/{created["id"]}/complete').data['status'], 'completed')
-        self.assertEqual(self.client.post(f'{BASE}/{created["id"]}/cancel', {'reason': 'x'}, format='json').status_code, 409)
+        self.assertEqual(self.client.post(f'{BASE}/{created["id"]}/cancel', {'reason': 'x'}, format='json').data['status'], 'cancelled')
 
-    def test_pending_requests_cannot_be_completed_but_can_be_cancelled(self):
+    def test_pending_requests_can_be_cancelled(self):
         created = self.submit(self.credit_ticket(selling_price='900000', cost_price='800000')).data
-        self.assertEqual(self.client.post(f'{BASE}/{created["id"]}/complete').status_code, 409)
+        self.assertEqual(created['review_status'], '')  # not a transaction until approved
         self.assertEqual(self.client.post(f'{BASE}/{created["id"]}/cancel', {'reason': 'Not needed'}, format='json').data['status'], 'cancelled')
 
     def test_history_and_audit(self):
         created = self.submit(self.ticket()).data
-        self.client.post(f'{BASE}/{created["id"]}/complete')
+        self.client.post(f'{BASE}/{created["id"]}/cancel', {'reason': 'Typo'}, format='json')
         history = self.client.get(f'{BASE}/{created["id"]}/history').data
-        self.assertEqual([event['action'] for event in history['results']], ['completed', 'submitted'])
+        self.assertEqual([event['action'] for event in history['results']], ['cancelled', 'submitted'])
         self.assertEqual(AuditLog.objects.filter(action__startswith='SERVICE_REQUEST_').count(), 2)
 
 
@@ -556,24 +565,24 @@ class TravelPackageTests(RequestTestBase):
         details = self.post(self.package(components=[self.hotel(selling_price='100', cost_price='150')], amount_paid='100')).data['error']['details']
         self.assertIn('selling_price', details)
 
-    def test_one_other_currency_for_the_whole_package(self):
-        hotel = self.hotel(foreign_amount='100')
-        details = self.post(self.package(
-            components=[self.flight(), hotel], foreign_currency='USD', exchange_rate='1500',
-        )).data['error']['details']['components']
-        self.assertIn('foreign_amount', details['0'])  # every component needs its amount
-        self.assertIn('less than its selling price', details['1']['foreign_amount'][0])  # 100 x 1500 < 175,000
+    def test_one_pricing_currency_for_the_whole_package(self):
+        # Every component is priced in the package's currency.
         response = self.post(self.package(
-            components=[self.flight(foreign_amount='219'), self.hotel(foreign_amount='117')],
-            foreign_currency='usd', exchange_rate='1500',
+            components=[self.flight(selling_price='219', cost_price='215'), self.hotel(selling_price='117', cost_price='110')],
+            pricing_currency='usd', pricing_rate='1500', amount_paid='504000',
         ))
         self.assertEqual(response.status_code, 201, response.data)
-        self.assertEqual((response.data['foreign_currency'], response.data['foreign_amount']), ('USD', '336.00'))
+        data = response.data
+        self.assertEqual((data['pricing_currency'], data['foreign_selling_price'], data['foreign_cost_price']), ('USD', '336.00', '325.00'))
+        self.assertEqual((data['selling_price'], data['cost_price'], data['revenue']), ('504000.00', '487500.00', '16500.00'))
+        self.assertEqual(data['components'][1]['foreign_selling_price'], '117.00')
+        self.assertEqual(data['components'][1]['selling_price'], '175500.00')
 
     def test_credit_client_in_usd_is_charged_the_sum(self):
         response = self.post(self.package(
             payment_type='credit', client_id=str(self.client_usd.id), client_name=..., amount_paid=..., evidence=...,
-            components=[self.flight(foreign_amount='219'), self.hotel(foreign_amount='117')], exchange_rate='1500',
+            components=[self.flight(selling_price='219', cost_price='215'), self.hotel(selling_price='117', cost_price='110')],
+            pricing_rate='1500',
         ))
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data['credit']['requested_amount'], '336.00')

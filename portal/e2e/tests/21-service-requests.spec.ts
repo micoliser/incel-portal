@@ -39,6 +39,8 @@ type Ticket = {
   selling: string;
   cost: string;
   route?: string;
+  /** Cash received; the selling price when left out. */
+  paid?: string;
 };
 
 const continueButton = (page: Page) => main(page).getByRole("button", { name: "Continue" });
@@ -96,7 +98,7 @@ async function startCashTicket(page: Page, ticket: Ticket) {
   await field(main(page), "Client name").fill("AFRIWINGS");
   await continueButton(page).click();
   await fillFlightAndPricing(page, ticket);
-  await field(main(page), "Amount received").fill(ticket.selling);
+  await field(main(page), "Amount received").fill(ticket.paid ?? ticket.selling);
   const before = uploads.length;
   await page.locator("#ticket-evidence").setInputFiles(PDF);
   await expect(main(page).getByText("receipt.pdf")).toBeVisible();
@@ -169,15 +171,12 @@ test.describe("service requests for a submitter", () => {
     await continueButton(page).click();
     await expect(body.getByText("Selling price is below the cost price.", { exact: true })).toBeVisible();
     await field(body, "Cost price").fill("90000");
-    // An amount in another currency far above the selling price is flagged, not blocked (a likely typo).
-    await body.getByRole("switch", { name: "Client pays in another currency" }).click();
-    await page.locator("#ticket-foreign_currency").click();
-    await page.getByRole("option", { name: "USD" }).click();
-    await page.locator("#ticket-foreign_amount").fill("1000");
-    await page.locator("#ticket-exchange_rate").fill("1600");
-    await expect(body.getByText(/This is far more than the selling price\. Check the amount in USD/)).toBeVisible();
-    await page.locator("#ticket-foreign_amount").fill("70");
-    await expect(body.getByText(/This is far more than the selling price/)).toHaveCount(0);
+    // Priced in another currency: the currency and its rate are needed.
+    await body.getByRole("switch", { name: "Priced in another currency" }).click();
+    await continueButton(page).click();
+    await expect(body.getByText("Choose the currency.")).toBeVisible();
+    await expect(body.getByText("Exchange rate is required.")).toBeVisible();
+    await body.getByRole("switch", { name: "Priced in another currency" }).click();
     await continueButton(page).click();
 
     await expectStep(page, "Payment");
@@ -185,6 +184,57 @@ test.describe("service requests for a submitter", () => {
     await continueButton(page).click();
     await expect(body.getByText(/Cash requests must be paid in full/)).toBeVisible();
     await expect(body.getByText("Attach the payment evidence (an image or a PDF).").first()).toBeVisible();
+  });
+
+  test("prices a ticket in USD from a USD discount, paid in Naira", async ({ page }) => {
+    await fakeStorage(page);
+    await start(page, "Cash");
+    const body = main(page);
+    await field(body, "Client name").fill("AFRIWINGS");
+    await continueButton(page).click();
+    await expectStep(page, "Passengers & flight");
+    await body.getByRole("textbox", { name: "Passenger 1" }).fill("OKAFOR/NGOZI MRS");
+    await field(body, /^Airline \*/).fill("EMIRATES");
+    await field(body, "PNR").fill(uniquePnr());
+    await field(body, "Departure date").fill("2026-12-20");
+    await field(body, "Route").fill("los-dxb");
+    await field(body, "Vendor").fill("INCEL/KIU");
+    await continueButton(page).click();
+
+    await expectStep(page, "Pricing");
+    await body.getByRole("switch", { name: "Airline commission" }).click();
+    await body.getByRole("switch", { name: "Discount in another currency" }).click();
+    await choose(page, page.locator("#ticket-discount_currency"), "USD");
+    await page.locator("#ticket-discount_rate").fill("1500");
+    await field(body, "Published fare").fill("1000");
+    await field(body, "Net commission").fill("100");
+    await field(body, "Commission given").fill("40");
+    await expect(body.getByText("= ₦1,500,000.00")).toBeVisible();
+    // The prices follow the discount's currency, at its rate: one rate per currency.
+    await expect(body.getByRole("switch", { name: "Priced in another currency" })).toHaveAttribute("aria-checked", "true");
+    await expect(page.locator("#ticket-pricing_currency")).toContainText("USD");
+    await expect(body.getByText("USD already has this rate on this transaction.")).toBeVisible();
+    await expect(body.getByText("US$900.00").first()).toBeVisible(); // cost = fare − net commission
+    await field(body, "Selling price").fill("950");
+    await expect(body.getByText("= ₦1,425,000.00")).toBeVisible();
+    await continueButton(page).click();
+
+    await expectStep(page, "Payment");
+    await field(body, "Amount received").fill("1400000");
+    await page.locator("#ticket-evidence").setInputFiles(PDF);
+    await continueButton(page).click();
+    await expect(body.getByText(/Cash requests must be paid in full/)).toBeVisible();
+    await field(body, "Amount received").fill("1425000");
+    await continueButton(page).click();
+
+    await expectStep(page, "Review & submit");
+    await expect(page.getByRole("complementary", { name: "Request summary" })).toContainText("Amount: ₦1,425,000]");
+    await body.getByRole("button", { name: "Submit request" }).click();
+    await expect(page).toHaveURL(/\/service-requests\/requests\/[0-9a-f-]{36}$/);
+    await expect(body.getByRole("heading", { level: 1 })).toContainText("Amount: ₦1,425,000]");
+    await expect(body.getByText("Priced in USD at ₦1,500 per USD.")).toBeVisible();
+    await expect(body.getByText("US$950.00", { exact: true })).toBeVisible();
+    await expect(body.getByText("US$1,000.00 · ₦1,500,000.00")).toBeVisible(); // published fare
   });
 
   test("goes back a step, by button, by the browser and by the step list, keeping what was typed", async ({ page }) => {
@@ -212,7 +262,7 @@ test.describe("service requests for a submitter", () => {
     await expect(main(page).getByRole("radio", { name: /^Cash/ })).toHaveAttribute("aria-checked", "true");
   });
 
-  test("submits a cash ticket after a review, then marks it completed", async ({ page }) => {
+  test("submits a cash ticket after a review; it then waits for the daily review", async ({ page }) => {
     const pnr = uniquePnr();
     await startCashTicket(page, { pnr, selling: "149300", cost: "146300", passenger: "STELLA CHIZENA ENOCK" });
     const body = main(page);
@@ -237,11 +287,10 @@ test.describe("service requests for a submitter", () => {
     await expect(body.getByRole("button", { name: "receipt.pdf" })).toBeVisible();
     await expect(body.getByText(`${USERS.peer.name} submitted the request`)).toBeVisible();
 
-    await body.getByRole("button", { name: "Mark ticket issued" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Mark ticket issued" }).click();
-    await expectToast(page, "Ticket marked issued.");
-    await expect(body.getByText("Completed", { exact: true })).toBeVisible();
-    await expect(body.getByRole("button", { name: "Cancel request" })).toHaveCount(0);
+    // Submitted means done: there is no completion step, only the daily review.
+    await expect(body.getByText("Awaiting review", { exact: true })).toBeVisible();
+    await expect(body.getByRole("button", { name: /^Mark .* (issued|completed)$/ })).toHaveCount(0);
+    await expect(body.getByRole("button", { name: "Cancel request" })).toBeVisible();
   });
 
   test("sends you back to the step with the problem when the server refuses", async ({ page }) => {
@@ -290,13 +339,17 @@ test.describe("service requests for a submitter", () => {
     await field(body, "Net commission").fill("200000");
     await field(body, "Commission given").fill("50000");
     await expect(body.getByText("₦150,000.00").first()).toBeVisible(); // balance commission
-    await expect(body.getByText("₦950,000.00").first()).toBeVisible(); // cost price, locked
+    // Cost price = published fare − net commission.
+    await expect(body.getByText("₦800,000.00").first()).toBeVisible(); // cost price, locked
     await expect(body.getByRole("textbox", { name: /^Cost price/ })).toHaveCount(0);
   });
 
   test("puts a credit ticket on the client's balance, and gives it back on cancelling", async ({ page }) => {
     await start(page, "Credit");
     await chooseClient(page, REQUEST_CLIENTS.roomy.name);
+    // A credit request takes the client's relationship manager and referrer.
+    await expect(main(page).getByText(USERS.warehouse.name)).toBeVisible();
+    await expect(main(page).getByText(USERS.manager.name)).toBeVisible();
     await continueButton(page).click();
     await fillFlightAndPricing(page, { pnr: uniquePnr(), selling: "250000", cost: "240000" });
     const body = main(page);
@@ -305,6 +358,8 @@ test.describe("service requests for a submitter", () => {
     await body.getByRole("button", { name: "Submit request" }).click();
     await expect(page).toHaveURL(/\/service-requests\/requests\/[0-9a-f-]{36}$/);
     await expect(body.getByText("The client's credit when the request was submitted.")).toBeVisible();
+    await expect(body.getByText("Copied from the credit client when the request was submitted.")).toBeVisible();
+    await expect(body.getByText(USERS.warehouse.name, { exact: true })).toBeVisible();
     await expect(body.getByText("Submitted", { exact: true })).toBeVisible();
     const reference = (await body.getByText(/^TKT-\d{4}-\d{5}$/).textContent()) ?? "";
 
@@ -321,6 +376,106 @@ test.describe("service requests for a submitter", () => {
     await body.getByRole("link", { name: "Open the client" }).click();
     await expect(main(page).getByText(`changed its balance: ${reference} cancelled`)).toBeVisible();
     await expect(main(page).getByText(`changed its balance: ${reference} submitted`)).toBeVisible();
+  });
+});
+
+test.describe("comments, same-day voids and overpayments", () => {
+  test.use({ role: "peer" });
+
+  test("labels an overpayment, takes comments from anyone who can see it, then the submitter voids it", async ({ page, browser }) => {
+    const pnr = uniquePnr();
+    await submitCash(page, { pnr, selling: "50000", cost: "45000", paid: "51000" });
+    const body = main(page);
+    const url = page.url();
+    await expect(body.getByText("Overpaid", { exact: true })).toBeVisible();
+    await expect(body.getByText("₦1,000.00 more than the selling price.")).toBeVisible();
+
+    // A comment needs text; then it shows in the activity, newest first.
+    await body.getByRole("button", { name: "Comment" }).click();
+    await expect(body.getByText("Write a comment first.")).toBeVisible();
+    await body.getByRole("textbox", { name: "Add a comment" }).fill("Client sent ₦1,000 too much; keeping it as credit.");
+    await body.getByRole("button", { name: "Comment" }).click();
+    await expect(body.getByText(`${USERS.peer.name} commented`)).toBeVisible();
+    await expect(body.getByText("Client sent ₦1,000 too much; keeping it as credit.")).toBeVisible();
+    await expect(body.getByRole("textbox", { name: "Add a comment" })).toHaveValue("");
+
+    // The reviewer comments too; the submitter sees it. The reviewer cannot void it.
+    const reviewer = await pageAs(browser, "supervisor");
+    await reviewer.goto(url);
+    await expect(main(reviewer).getByRole("button", { name: "Void" })).toHaveCount(0);
+    await main(reviewer).getByRole("textbox", { name: "Add a comment" }).fill("Noted.");
+    await main(reviewer).getByRole("button", { name: "Comment" }).click();
+    await expect(main(reviewer).getByText(`${USERS.supervisor.name} commented`)).toBeVisible();
+    await reviewer.close();
+    await page.reload();
+    await expect(body.getByText(`${USERS.supervisor.name} commented`)).toBeVisible();
+
+    // Void is its own action, separate from Cancel.
+    await expect(body.getByRole("button", { name: "Cancel request" })).toBeVisible();
+    await body.getByRole("button", { name: "Void" }).click();
+    const dialog = page.getByRole("dialog", { name: "Void this transaction" });
+    await expect(dialog.getByText(/After today, a refund is the way back/)).toBeVisible();
+    await dialog.getByRole("button", { name: "Void" }).click();
+    await expect(dialog.getByText("Give a reason.")).toBeVisible();
+    await dialog.getByRole("textbox", { name: "Reason" }).fill("Airline voided the booking the same day");
+    await dialog.getByRole("button", { name: "Void" }).click();
+    await expect(body.getByText("Voided", { exact: true }).first()).toBeVisible();
+    await expect(body.getByText("Why it was voided")).toBeVisible();
+    await expect(body.getByText(`${USERS.peer.name} voided it`)).toBeVisible();
+    await expect(body.getByRole("button", { name: "Void" })).toHaveCount(0);
+    await expect(body.getByRole("button", { name: "Cancel request" })).toHaveCount(0);
+    // Comments still go on a voided transaction.
+    await expect(body.getByRole("textbox", { name: "Add a comment" })).toBeVisible();
+
+    // The list shows it as voided, with the status filter.
+    await page.goto("/service-requests/requests");
+    await main(page).getByRole("textbox", { name: "Search requests" }).fill(pnr);
+    await expect(main(page).getByText("Voided", { exact: true })).toBeVisible();
+  });
+});
+
+test.describe("relationship manager and referrer on requests", () => {
+  test.use({ role: "peer" });
+
+  test("are picked on a cash request, shown, and filter the list", async ({ page }) => {
+    const pnr = uniquePnr();
+    await fakeStorage(page);
+    await start(page, "Cash");
+    const body = main(page);
+    await field(body, "Client name").fill("AFRIWINGS");
+    for (const [label, name] of [
+      ["Relationship manager", USERS.warehouse.name],
+      ["Referrer", USERS.lead.name],
+    ]) {
+      await body.getByRole("combobox", { name: new RegExp(`^${label}`) }).click();
+      await page.getByPlaceholder("Search users...").fill(name.split(" ")[0]);
+      await page.getByRole("option", { name: new RegExp(name) }).click();
+      // The list closes before the next picker opens.
+      await expect(page.getByPlaceholder("Search users...")).toHaveCount(0);
+    }
+    await continueButton(page).click();
+    await fillFlightAndPricing(page, { pnr, selling: "80000", cost: "75000" });
+    await field(body, "Amount received").fill("80000");
+    await page.locator("#ticket-evidence").setInputFiles(PDF);
+    await continueButton(page).click();
+    await expectStep(page, "Review & submit");
+    await expect(body.getByText(USERS.lead.name)).toBeVisible();
+    await body.getByRole("button", { name: "Submit request" }).click();
+    await expect(page).toHaveURL(/\/service-requests\/requests\/[0-9a-f-]{36}$/);
+    await expect(body.getByText(USERS.warehouse.name, { exact: true })).toBeVisible();
+    await expect(body.getByText(USERS.lead.name, { exact: true })).toBeVisible();
+
+    await page.goto("/service-requests/requests");
+    await body.getByRole("textbox", { name: "Search requests" }).fill(pnr);
+    await expect(body.getByRole("row").filter({ hasText: pnr })).toHaveCount(1);
+    await body.getByRole("combobox", { name: "Filter by referrer" }).click();
+    await page.getByPlaceholder("Search users...").fill("Mary");
+    await page.getByRole("option", { name: new RegExp(USERS.manager.name) }).click();
+    await expect(body.getByRole("row").filter({ hasText: pnr })).toHaveCount(0);
+    await body.getByRole("combobox", { name: "Filter by referrer" }).click();
+    await page.getByPlaceholder("Search users...").fill("Lola");
+    await page.getByRole("option", { name: new RegExp(USERS.lead.name) }).click();
+    await expect(body.getByRole("row").filter({ hasText: pnr })).toHaveCount(1);
   });
 });
 
@@ -365,12 +520,10 @@ test.describe("over-limit credit requests", () => {
     await expect(main(director).getByText("Approved", { exact: true }).first()).toBeVisible();
     await director.context().close();
 
-    // The submitter issues the ticket.
+    // Once approved it joins the day's review.
     await page.reload();
     await expect(main(page).getByText(`${USERS.director.name} gave the final approval`)).toBeVisible();
-    await main(page).getByRole("button", { name: "Mark ticket issued" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Mark ticket issued" }).click();
-    await expect(main(page).getByText("Completed", { exact: true })).toBeVisible();
+    await expect(main(page).getByText("Awaiting review", { exact: true })).toBeVisible();
   });
 
   test("can be rejected, then started again from the rejected one", async ({ page, browser }) => {
@@ -415,7 +568,7 @@ test.describe("service requests for an executive", () => {
   test("shows every part and cannot submit", async ({ page }) => {
     await page.goto("/service-requests/requests");
     const nav = main(page).getByRole("navigation", { name: "Service Requests" });
-    await expect(nav.getByRole("link")).toHaveText([/^Requests/, /^Approvals/, /^Clients/]);
+    await expect(nav.getByRole("link")).toHaveText([/^Requests/, /^Approvals/, /^Daily review/, /^Clients/]);
     await expect(main(page).getByRole("link", { name: "New request" })).toHaveCount(0);
     await page.goto("/service-requests/requests/new");
     await expect(page).toHaveURL("/service-requests/requests");
@@ -473,7 +626,7 @@ test.describe("visa, hotel and other service requests", () => {
     await expect(page).toHaveURL(/\/service-requests\/requests\/[0-9a-f-]{36}$/);
   }
 
-  test("submits a visa request and marks the visa issued", async ({ page }) => {
+  test("submits a visa request", async ({ page }) => {
     await cashTo(
       page,
       "visa",
@@ -493,10 +646,7 @@ test.describe("visa, hotel and other service requests", () => {
     await expect(body.getByText(/^VSA-\d{4}-\d{5}$/)).toBeVisible();
     await expect(body.getByText("United Kingdom")).toBeVisible();
     await expect(body.getByText("₦5,675.20")).toBeVisible();
-    await body.getByRole("button", { name: "Mark visa issued" }).click();
-    await page.getByRole("dialog", { name: "Mark the visa as issued?" }).getByRole("button", { name: "Mark visa issued" }).click();
-    await expectToast(page, "Visa marked issued.");
-    await expect(body.getByText(`${USERS.peer.name} marked the visa issued`)).toBeVisible();
+    await expect(body.getByText("Awaiting review", { exact: true })).toBeVisible();
   });
 
   test("checks the hotel dates, then submits a hotel booking", async ({ page }) => {
@@ -520,7 +670,7 @@ test.describe("visa, hotel and other service requests", () => {
     const body = main(page);
     await expect(body.getByText(/^HTL-\d{4}-\d{5}$/)).toBeVisible();
     await expect(body.getByText("Avenue Suites")).toBeVisible();
-    await expect(body.getByRole("button", { name: "Mark hotel booked" })).toBeVisible();
+    await expect(body.getByText("Awaiting review", { exact: true })).toBeVisible();
   });
 
   test("submits another service and finds it with the service filter", async ({ page }) => {
@@ -627,7 +777,7 @@ test.describe("travel packages", () => {
     await expect(body.getByText(/^PKG-\d{4}-\d{5}$/)).toBeVisible();
     await expect(body.getByText("Components (2)")).toBeVisible();
     await expect(body.getByText("₦15,002.00")).toBeVisible();
-    await expect(body.getByRole("button", { name: "Mark completed" })).toBeVisible();
+    await expect(body.getByText("Awaiting review", { exact: true })).toBeVisible();
   });
 
   test("a package with exactly zero revenue is not blocked by rounding", async ({ page }) => {
@@ -663,5 +813,139 @@ test.describe("travel packages", () => {
     await expect(visa.getByText("Selling price is required.")).toBeVisible();
     await visa.getByRole("button", { name: "Remove" }).click();
     await expect(body.getByRole("region", { name: "Visa 1" })).toHaveCount(0);
+  });
+});
+
+/** A day in Lagos, some days before today, as YYYY-MM-DD. */
+function lagosDay(daysAgo: number): string {
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Lagos" }).format(new Date());
+  const day = new Date(`${today}T12:00:00Z`);
+  day.setUTCDate(day.getUTCDate() - daysAgo);
+  return day.toISOString().slice(0, 10);
+}
+
+test.describe("the daily review", () => {
+  test.use({ role: "peer" });
+
+  test("the reviewer asks for changes, the submitter resubmits, then it is reviewed and locked", async ({ page, browser }) => {
+    const pnr = uniquePnr();
+    await submitCash(page, { pnr, selling: "50000", cost: "45000" });
+    const url = page.url();
+    const reference = (await main(page).getByText(/^TKT-\d{4}-\d{5}$/).textContent())!;
+
+    // Tourism Accounts (Wale, in e2e) sees reviewed transactions only.
+    const accounts = await pageAs(browser, "warehouse");
+    await accounts.goto("/service-requests/requests");
+    await main(accounts).getByRole("textbox", { name: "Search requests" }).fill(pnr);
+    await expect(main(accounts).getByText("No requests match")).toBeVisible();
+
+    // Sam, the reviewer, sends it back.
+    const reviewer = await pageAs(browser, "supervisor");
+    await reviewer.goto(url);
+    await main(reviewer).getByRole("button", { name: "Ask for changes" }).click();
+    const ask = reviewer.getByRole("dialog", { name: "Ask for changes" });
+    await ask.getByRole("textbox").fill("The cost price is wrong.");
+    await ask.getByRole("button", { name: "Send back" }).click();
+    await expectToast(reviewer, "Sent back to the submitter for changes.");
+    await expect(main(reviewer).getByText("Changes requested", { exact: true }).first()).toBeVisible();
+
+    // The submitter changes it and resubmits.
+    await page.reload();
+    const body = main(page);
+    await expect(body.getByText("The reviewer asked for changes")).toBeVisible();
+    // In the banner and in the history.
+    await expect(body.getByText("The cost price is wrong.")).toHaveCount(2);
+    await body.getByRole("link", { name: "Make the changes" }).click();
+    await expect(body.getByRole("heading", { level: 1 })).toHaveText(`Change ${reference}`);
+    await expectStep(page, "Review & submit");
+    const steps = body.getByRole("navigation", { name: "Request steps" });
+    await expect(steps.getByRole("button", { name: /Payment type/ })).toBeDisabled();
+    await body.getByRole("button", { name: "Change Pricing" }).click();
+    await expectStep(page, "Pricing");
+    await field(body, "Cost price").fill("44000");
+    await continueButton(page).click();
+    await expectStep(page, "Payment");
+    await continueButton(page).click();
+    await body.getByRole("button", { name: "Resubmit" }).click();
+    await expect(page).toHaveURL(url);
+    await expectToast(page, `${reference} resubmitted.`);
+    await expect(body.getByText(`${USERS.peer.name} changed it and resubmitted it`)).toBeVisible();
+    await expect(body.locator("li", { hasText: /^Cost price: / })).toBeVisible();
+    await expect(body.getByText("Awaiting review", { exact: true })).toBeVisible();
+
+    // Sam reviews it; the submitter can no longer cancel it, and Accounts now sees it.
+    await reviewer.reload();
+    await main(reviewer).getByRole("button", { name: "Mark reviewed" }).click();
+    await expectToast(reviewer, "Marked reviewed.");
+    await expect(main(reviewer).getByText("Reviewed", { exact: true }).first()).toBeVisible();
+    await reviewer.context().close();
+
+    await page.reload();
+    await expect(body.getByText("Reviewed", { exact: true }).first()).toBeVisible();
+    await expect(body.getByRole("button", { name: "Cancel request" })).toHaveCount(0);
+
+    await accounts.reload();
+    await main(accounts).getByRole("textbox", { name: "Search requests" }).fill(pnr);
+    await expect(main(accounts).getByText(reference)).toBeVisible();
+    await accounts.context().close();
+  });
+
+  test("the reviewer reviews a past day at once, then Tourism Accounts closes it", async ({ browser }) => {
+    const day = lagosDay(3);
+    const reviewer = await pageAs(browser, "supervisor");
+    await reviewer.goto(`/service-requests/review?day=${day}`);
+    const reviewBody = main(reviewer);
+    await expect(reviewBody.getByText("E2EDAY1")).toBeVisible();
+    await expect(reviewBody.getByRole("button", { name: "Close day" })).toHaveCount(0);
+    await reviewBody.getByRole("button", { name: /^Review all \(\d+\)$/ }).click();
+    const confirm = reviewer.getByRole("dialog", { name: "Review the whole day" });
+    await confirm.getByRole("button", { name: /^Mark \d+ reviewed$/ }).click();
+    await expectToast(reviewer, /marked reviewed/);
+    await expect(reviewBody.getByText("All reviewed").first()).toBeVisible();
+    await reviewer.context().close();
+
+    const accounts = await pageAs(browser, "warehouse");
+    await accounts.goto(`/service-requests/review?day=${day}`);
+    const body = main(accounts);
+    await expect(body.getByText("E2EDAY1")).toBeVisible();
+    await body.getByRole("button", { name: "Close day" }).click();
+    await accounts.getByRole("dialog", { name: "Close this day" }).getByRole("button", { name: "Close day" }).click();
+    await expectToast(accounts, /is closed/);
+    await expect(body.getByText(`Closed by ${USERS.warehouse.name}`, { exact: false })).toBeVisible();
+    await expect(body.getByRole("button", { name: "Close day" })).toHaveCount(0);
+
+    // Today cannot be closed yet.
+    await accounts.goto(`/service-requests/review?day=${lagosDay(0)}`);
+    await expect(body.getByRole("button", { name: "Close day" })).toHaveCount(0);
+    await accounts.context().close();
+  });
+
+  test("Tourism Accounts exports the reviewed transactions; the reviewer cannot", async ({ browser }) => {
+    const reviewer = await pageAs(browser, "supervisor");
+    await reviewer.goto("/service-requests/review");
+    await expect(main(reviewer).getByRole("heading", { name: "Daily review" })).toBeVisible();
+    await expect(main(reviewer).getByRole("button", { name: "Export" })).toHaveCount(0);
+    await reviewer.context().close();
+
+    const accounts = await pageAs(browser, "warehouse");
+    await accounts.goto(`/service-requests/review?day=${lagosDay(3)}`);
+    await main(accounts).getByRole("button", { name: "Export" }).click();
+    const dialog = accounts.getByRole("dialog", { name: "Export transactions" });
+    await expect(dialog.getByLabel("From")).toHaveValue(lagosDay(3));
+
+    // More than 31 days is refused before anything is asked of the server.
+    await dialog.getByLabel("From").fill(lagosDay(40));
+    await dialog.getByLabel("To").fill(lagosDay(0));
+    await dialog.getByRole("button", { name: "Download" }).click();
+    await expect(dialog.getByText("Export at most 31 days at a time.")).toBeVisible();
+
+    await dialog.getByLabel("From").fill(lagosDay(3));
+    const download = accounts.waitForEvent("download");
+    await dialog.getByRole("button", { name: "Download" }).click();
+    const file = await download;
+    expect(file.suggestedFilename()).toBe(`service-requests-${lagosDay(3)}-to-${lagosDay(0)}.xlsx`);
+    await expectToast(accounts, /Downloaded service-requests-/);
+    await expect(dialog).toHaveCount(0);
+    await accounts.context().close();
   });
 });

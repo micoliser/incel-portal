@@ -6,16 +6,21 @@ import { SuggestInput } from "@/components/service-requests/suggest-input";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { formatMoney } from "@/lib/api/clients";
-import type { ComponentKind, SuggestedField } from "@/lib/api/service-requests";
+import { parseAmount, type ComponentKind, type SuggestedField } from "@/lib/api/service-requests";
 import { cn } from "@/lib/utils";
 
+import { CurrencyFields } from "./currency-fields";
 import {
   COMPONENT_LABEL,
   PREFILLS,
-  componentFigures,
+  currencyOf,
+  inCurrency,
   newComponent,
+  packageParts,
+  toNaira,
   type ComponentValues,
   type Errors,
+  type Fx,
   type TicketValues,
 } from "./model";
 import { Computed, Field, Toggle } from "./parts";
@@ -23,14 +28,19 @@ import { Computed, Field, Toggle } from "./parts";
 const ICONS = { ticket: Plane, hotel: BedDouble, visa: FileCheck2, other_service: Sparkles } as const;
 const KINDS: ComponentKind[] = ["ticket", "hotel", "visa", "other_service"];
 const naira = (value: number | null) => (value === null ? "—" : formatMoney(value, "NGN"));
+const symbol = (fx: Fx) => (fx ? fx.currency || "other currency" : "₦");
+/** The Naira amount under an amount typed in another currency. */
+const nairaHint = (amount: number | null, fx: Fx) => {
+  if (!fx) return undefined;
+  const value = toNaira(amount, fx);
+  return value === null ? `In Naira at the ${currencyOf(fx)} rate.` : `= ${naira(value)}`;
+};
 
 type Props = {
   values: TicketValues;
   errors: Errors;
-  /** The package's other currency, when it uses one (its rate may still be missing). */
-  usesForeign: boolean;
-  currency: string;
-  rate: number | null;
+  /** The package's pricing currency (null for Naira): every component's prices are typed in it. */
+  pricingFx: Fx;
   onChange: (components: ComponentValues[]) => void;
 };
 
@@ -40,8 +50,9 @@ type Props = {
  * package already knows (travellers, dates, primary vendor) are filled in and
  * follow it until they are changed here.
  */
-export function PackageComponents({ values, errors, usesForeign, currency, rate, onChange }: Props) {
+export function PackageComponents({ values, errors, pricingFx, onChange }: Props) {
   const components = values.components;
+  const parts = packageParts(values, pricingFx);
   const counts: Record<ComponentKind, number> = { ticket: 0, hotel: 0, visa: 0, other_service: 0 };
 
   const update = (index: number, field: keyof ComponentValues, value: unknown) => {
@@ -69,7 +80,7 @@ export function PackageComponents({ values, errors, usesForeign, currency, rate,
         const number = counts[component.kind];
         const label = `${COMPONENT_LABEL[component.kind]} ${number}`;
         const Icon = ICONS[component.kind];
-        const f = componentFigures(component, rate);
+        const f = parts[index];
         const id = (field: string) => `component-${component.key}-${field}`;
         const err = (field: string) => errors[`components.${index}.${field}`];
         const invalid = (field: string) => ({
@@ -262,47 +273,68 @@ export function PackageComponents({ values, errors, usesForeign, currency, rate,
                     label="Airline commission"
                   />
                   {component.discount ? (
-                    <div className="grid gap-x-4 gap-y-5 sm:grid-cols-3">
-                      {field("published_fare", "Published fare (₦)", text("published_fare", { inputMode: "decimal" }), { required: true })}
-                      {field("net_commission", "Net commission (₦)", text("net_commission", { inputMode: "decimal" }), {
-                        required: true,
-                        hint: "After withholding tax.",
-                      })}
-                      {field("commission_given", "Commission given (₦)", text("commission_given", { inputMode: "decimal" }), {
-                        required: true,
-                        hint: "To the customer.",
-                      })}
-                      <Computed
-                        label="Balance commission"
-                        value={naira(f.balanceCommission)}
-                        tone={f.balanceCommission !== null && f.balanceCommission < 0 ? "bad" : undefined}
+                    <div className="space-y-4">
+                      <Toggle
+                        checked={component.discount_fx}
+                        onChange={(value) => update(index, "discount_fx", value)}
+                        label="Discount in another currency"
                       />
+                      {f.discountFx ? (
+                        <CurrencyFields
+                          id={id("discount")}
+                          fx={f.discountFx}
+                          currency={component.discount_currency}
+                          rate={component.discount_rate}
+                          onCurrency={(value) => update(index, "discount_currency", value)}
+                          onRate={(value) => update(index, "discount_rate", value)}
+                          currencyError={err("discount_currency")}
+                          rateError={err("discount_rate")}
+                        />
+                      ) : null}
+                      <div className="grid gap-x-4 gap-y-5 sm:grid-cols-3">
+                        {field("published_fare", `Published fare (${symbol(f.discountFx)})`, text("published_fare", { inputMode: "decimal" }), {
+                          required: true,
+                          hint: nairaHint(parseAmount(component.published_fare), f.discountFx),
+                        })}
+                        {field("net_commission", `Net commission (${symbol(f.discountFx)})`, text("net_commission", { inputMode: "decimal" }), {
+                          required: true,
+                          hint: nairaHint(parseAmount(component.net_commission), f.discountFx) ?? "After withholding tax.",
+                        })}
+                        {field("commission_given", `Commission given (${symbol(f.discountFx)})`, text("commission_given", { inputMode: "decimal" }), {
+                          required: true,
+                          hint: nairaHint(parseAmount(component.commission_given), f.discountFx) ?? "To the customer.",
+                        })}
+                        <Computed
+                          label="Balance commission"
+                          value={inCurrency(f.balanceCommission, f.discountFx)}
+                          tone={f.balanceCommission !== null && f.balanceCommission < 0 ? "bad" : undefined}
+                        />
+                      </div>
                     </div>
                   ) : null}
                 </div>
               ) : null}
-              <div className={cn("grid gap-x-4 gap-y-5", usesForeign ? "sm:grid-cols-3" : "sm:grid-cols-2")}>
-                {field("selling_price", "Selling price (₦)", text("selling_price", { inputMode: "decimal" }), { required: true })}
+              <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
+                {field("selling_price", `Selling price (${symbol(pricingFx)})`, text("selling_price", { inputMode: "decimal" }), {
+                  required: true,
+                  hint: nairaHint(f.selling, pricingFx),
+                })}
                 {component.kind === "ticket" && component.discount ? (
-                  <Computed label="Cost price (₦)" value={naira(f.costFromDiscount)} hint="Published fare − commission given." />
+                  <Computed
+                    label={`Cost price (${symbol(pricingFx)})`}
+                    value={inCurrency(f.costFromDiscount, pricingFx)}
+                    hint={
+                      currencyOf(f.discountFx) === currencyOf(pricingFx)
+                        ? `Published fare − net commission.${pricingFx ? ` ${nairaHint(f.cost, pricingFx)}` : ""}`
+                        : `Published fare − net commission, converted at the rates. ${nairaHint(f.cost, pricingFx) ?? ""}`.trim()
+                    }
+                  />
                 ) : (
-                  field("cost_price", "Cost price (₦)", text("cost_price", { inputMode: "decimal" }), { required: true })
+                  field("cost_price", `Cost price (${symbol(pricingFx)})`, text("cost_price", { inputMode: "decimal" }), {
+                    required: true,
+                    hint: nairaHint(f.cost, pricingFx),
+                  })
                 )}
-                {usesForeign
-                  ? field(`foreign_amount`, `Amount (${currency || "other currency"})`, text("foreign_amount", { inputMode: "decimal" }), {
-                      required: true,
-                      hint:
-                        f.converted !== null
-                          ? `× ${rate?.toLocaleString("en-NG")} = ${naira(f.converted)}${
-                              f.coverageShort
-                                ? ": less than its selling price"
-                                : f.coverageHigh
-                                  ? ": far more than its selling price. Check the amount."
-                                  : ""
-                            }`
-                          : "At the package's rate.",
-                    })
-                  : null}
               </div>
             </div>
           </section>
