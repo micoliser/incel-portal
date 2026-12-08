@@ -25,3 +25,14 @@ def tell_accounts_of_reviewed_days() -> dict[str, int]:
     told = _tell()
     logger.info('Service request days ready to close: %d', told)
     return {'days': told}
+
+
+@shared_task(name='service_requests.remind_unpaid_balances')
+def remind_unpaid_balances() -> dict[str, int]:
+    """Mondays at 9:00 Lagos time: each person told about cash transactions that
+    still owe money gets one list of them."""
+    from .services import remind_unpaid_balances as _remind
+
+    people = _remind()
+    logger.info('Service request unpaid balance reminders: %d people', people)
+    return {'people': people}

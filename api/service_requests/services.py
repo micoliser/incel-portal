@@ -22,7 +22,7 @@ from common.users import display_name
 from emails.services.base_email_service import BaseEmailService
 from notifications.services import create_notification
 
-from . import access, review
+from . import access, payments, refunds, review
 from .models import (
     SERVICE_CODES,
     PackageComponent,
@@ -30,11 +30,14 @@ from .models import (
     PnrClaim,
     HotelDetails,
     OtherServiceDetails,
+    RefundDetails,
     VisaDetails,
     ApprovalDecision,
     Audience,
     ReferenceCounter,
     RequestEvent,
+    RequestPayment,
+    ReviewDay,
     Service,
     ServiceRequest,
     TicketDetails,
@@ -264,6 +267,7 @@ def create_request(service, data, *, user, names, request=None):
                 cost_price=data['cost_price'],
                 revenue=data['revenue'],
                 amount_paid=data.get('amount_paid'),
+                part_payment_reason=data.get('part_payment_reason') or '',
                 **{field: data.get(field) for field in REQUEST_CURRENCY_FIELDS},
                 relationship_manager_id=_pk(data.get('relationship_manager')),
                 referrer_id=_pk(data.get('referrer')),
@@ -301,9 +305,14 @@ def create_request(service, data, *, user, names, request=None):
                 if client.available_balance - requested < 0:
                     fields.update(status=Status.PENDING_APPROVAL, approval_stage=ServiceRequest.ApprovalStage.FIRST)
 
+            if data.get('part_paid'):
+                # Cash received below the selling price: a first approval, then the ED's (stage F).
+                fields.update(status=Status.PENDING_APPROVAL, approval_stage=ServiceRequest.ApprovalStage.FIRST)
             if fields['status'] == Status.SUBMITTED:
                 fields.update(review_status=ServiceRequest.ReviewStatus.AWAITING, review_day=review.today())
-            service_request = ServiceRequest.objects.create(**fields)
+            service_request = ServiceRequest(**fields)
+            payments.refresh_balance(service_request, save=False)
+            service_request.save(force_insert=True)
             _save_details(service, service_request, data)
             moved = None
             if client and service_request.status == Status.SUBMITTED:
@@ -318,7 +327,7 @@ def create_request(service, data, *, user, names, request=None):
             RequestEvent.objects.create(
                 request=service_request, actor=user,
                 action=RequestEvent.Action.SENT_FOR_APPROVAL if pending else RequestEvent.Action.SUBMITTED,
-                note='Over the credit limit: needs approval.' if pending else '',
+                note=_approval_note(service_request) if pending else '',
             )
             _audit(service_request, AuditAction.SERVICE_REQUEST_SUBMITTED, request, user, utilization=moved)
             notify(service_request, 'approval_needed' if pending else 'submitted', actor=user)
@@ -380,18 +389,25 @@ def approve(service_request, *, user, request=None):
         ApprovalDecision.objects.create(
             request=service_request, stage=stage, decision=ApprovalDecision.Decision.APPROVED, decided_by=user,
         )
+        is_refund = service_request.service == Service.REFUND
         if stage == ServiceRequest.ApprovalStage.FIRST:
-            service_request.approval_stage = ServiceRequest.ApprovalStage.FINAL
+            # A refund goes to Internal Control next, then to the ED (stage G).
+            service_request.approval_stage = (
+                ServiceRequest.ApprovalStage.RECOMMEND if is_refund else ServiceRequest.ApprovalStage.FINAL
+            )
             service_request.save(update_fields=['approval_stage', 'updated_at'])
             RequestEvent.objects.create(request=service_request, actor=user, action=RequestEvent.Action.FIRST_APPROVED)
             _audit(service_request, AuditAction.SERVICE_REQUEST_APPROVED, request, user, stage='first')
-            notify(service_request, 'first_approved', actor=user)
+            notify(service_request, 'refund_first_approved' if is_refund else 'first_approved', actor=user)
             return service_request
 
         service_request.status = Status.APPROVED
         service_request.approval_stage = ServiceRequest.ApprovalStage.NONE
         moved = None
-        if service_request.client_id and not service_request.utilization_applied:
+        if is_refund:
+            # A credit note comes off what the client owes; a transfer awaits Accounts.
+            moved = refunds.approved(service_request, user)
+        elif service_request.client_id and not service_request.utilization_applied:
             moved = _move_utilization(
                 service_request.client_id, service_request.requested_amount,
                 currency=service_request.requested_currency, user=user,
@@ -404,6 +420,8 @@ def approve(service_request, *, user, request=None):
         RequestEvent.objects.create(request=service_request, actor=user, action=RequestEvent.Action.APPROVED)
         _audit(service_request, AuditAction.SERVICE_REQUEST_APPROVED, request, user, stage='final', utilization=moved)
         notify(service_request, 'approved', actor=user)
+        if is_refund and service_request.refund.method == RefundDetails.Method.TRANSFER:
+            notify(service_request, 'refund_to_pay', actor=user)
         return service_request
 
 
@@ -434,13 +452,18 @@ def _decide_refusal(service_request, user):
         return 'You cannot approve or reject your own request.'
     if service_request.approval_stage == ServiceRequest.ApprovalStage.FINAL:
         return 'This request is waiting for the final approval, which only the ED gives.'
+    if service_request.approval_stage == ServiceRequest.ApprovalStage.RECOMMEND:
+        return 'This refund is waiting for Internal Control to recommend it or send it back.'
     return 'You are not one of the first-stage approvers.'
 
 
 # The submitter's actions ---------------------------------------------------
 
 def can_cancel(user, service_request):
-    """The submitter, while it is open, not reviewed and its day not closed."""
+    """The submitter, while it is open, not reviewed and its day not closed. A
+    refund only until the ED approves it (its money may already have moved)."""
+    if service_request.service == Service.REFUND and service_request.status in ServiceRequest.THROUGH_STATUSES:
+        return False
     return (
         service_request.submitted_by_id == user.pk
         and service_request.status in ServiceRequest.OPEN_STATUSES
@@ -450,11 +473,17 @@ def can_cancel(user, service_request):
 
 
 def can_resubmit(user, service_request):
+    """The submitter, after the reviewer asked for changes, or once granted an
+    edit after review (stage E; its day closed or not)."""
+    if service_request.service == Service.REFUND:
+        return refunds.can_change(user, service_request)
+    if service_request.submitted_by_id != user.pk or service_request.status not in ServiceRequest.THROUGH_STATUSES:
+        return False
+    if service_request.edit_status == ServiceRequest.EditStatus.GRANTED:
+        return service_request.edit_kind == ServiceRequest.EditKind.EDIT
     return (
-        service_request.submitted_by_id == user.pk
-        and service_request.review_status == ServiceRequest.ReviewStatus.CHANGES_REQUESTED
-        and service_request.status in ServiceRequest.THROUGH_STATUSES
-        and not review.is_closed(service_request.review_day)
+        service_request.review_status == ServiceRequest.ReviewStatus.CHANGES_REQUESTED
+        and not review.locked_by_close(service_request)
     )
 
 
@@ -465,7 +494,9 @@ def cancel(service_request, *, user, reason, request=None):
             raise PermissionDenied('Only the person who submitted this request can cancel it.')
         if service_request.status not in ServiceRequest.OPEN_STATUSES:
             raise Conflict(f'This request is {service_request.get_status_display().lower()} and cannot be cancelled.')
-        review._refuse_if_closed(service_request)
+        if service_request.service == Service.REFUND and service_request.status in ServiceRequest.THROUGH_STATUSES:
+            raise Conflict('This refund has been approved, so it can no longer be cancelled.')
+        review.refuse_if_day_closed(service_request)
         if service_request.review_status == ServiceRequest.ReviewStatus.REVIEWED:
             raise Conflict(
                 'This transaction has been reviewed, so it can no longer be cancelled. '
@@ -499,9 +530,11 @@ def can_void(user, service_request):
     next day the way back is a refund."""
     return (
         service_request.submitted_by_id == user.pk
+        and service_request.service != Service.REFUND
         and service_request.status in ServiceRequest.THROUGH_STATUSES
         and timezone.localdate(service_request.created_at) == review.today()
         and not review.is_closed(service_request.review_day)
+        and not refunds.live_refunds(service_request).exists()
     )
 
 
@@ -514,11 +547,15 @@ def void(service_request, *, user, reason, request=None):
             raise PermissionDenied('Only the person who submitted this request can void it.')
         if service_request.status not in ServiceRequest.THROUGH_STATUSES:
             raise Conflict(f'This request is {service_request.get_status_display().lower()} and cannot be voided.')
+        if service_request.service == Service.REFUND:
+            raise Conflict('A refund cannot be voided.')
         if timezone.localdate(service_request.created_at) != review.today():
             raise Conflict(
                 'A transaction can be voided only on the day it was submitted. Make a refund request instead.'
             )
-        review._refuse_if_closed(service_request)
+        if refunds.live_refunds(service_request).exists():
+            raise Conflict('This transaction has a refund request. Cancel the refund before voiding it.')
+        review.refuse_if_day_closed(service_request)
         moved = None
         if service_request.utilization_applied:
             moved = _move_utilization(
@@ -530,7 +567,11 @@ def void(service_request, *, user, reason, request=None):
         service_request.status = Status.VOIDED
         service_request.approval_stage = ServiceRequest.ApprovalStage.NONE
         service_request.closed_reason = reason
-        service_request.save(update_fields=['status', 'approval_stage', 'closed_reason', 'utilization_applied', 'updated_at'])
+        # An edit asked for or granted has nothing left to change.
+        service_request.edit_status = ServiceRequest.EditStatus.NONE
+        service_request.save(update_fields=[
+            'status', 'approval_stage', 'closed_reason', 'utilization_applied', 'edit_status', 'updated_at',
+        ])
         _free_pnr(service_request)
         RequestEvent.objects.create(request=service_request, actor=user, action=RequestEvent.Action.VOIDED, note=reason)
         _audit(service_request, AuditAction.SERVICE_REQUEST_VOIDED, request, user, utilization=moved)
@@ -596,10 +637,16 @@ DETAIL_LABELS = {
         ('travellers', 'Travellers'), ('travel_start', 'Travel start'), ('travel_end', 'Travel end'),
         ('package_name', 'Package name'), ('primary_vendor', 'Primary vendor'),
     ],
+    Service.REFUND: [
+        ('payee_name', 'Payee'), ('payment_purpose', 'Payment purpose'), ('vendor_refund', 'Airline / vendor refund'),
+        ('cancellation_charge', 'Cancellation charge'), ('service_charge', 'Service charge'), ('reason', 'Reason'),
+        ('client_approval', 'Client approval obtained'), ('method', 'Refund by'), ('bank_name', 'Bank'),
+        ('account_number', 'Account number'), ('account_name', 'Account name'),
+    ],
 }
 DETAILS_RELATION = {
     Service.TICKET: 'ticket', Service.VISA: 'visa', Service.HOTEL: 'hotel', Service.OTHER: 'other_service',
-    Service.PACKAGE: 'package',
+    Service.PACKAGE: 'package', Service.REFUND: 'refund',
 }
 DETAILS_MODEL = {
     Service.TICKET: TicketDetails, Service.VISA: VisaDetails, Service.HOTEL: HotelDetails,
@@ -610,6 +657,8 @@ DETAILS_MODEL = {
 def _text(value):
     if value is None or value == '':
         return ''
+    if isinstance(value, bool):
+        return 'Yes' if value else 'No'
     if isinstance(value, list):
         return ', '.join(str(item) for item in value)
     if isinstance(value, Decimal):
@@ -635,7 +684,16 @@ def snapshot(service_request):
     details = getattr(service_request, DETAILS_RELATION[service_request.service], None)
     for field, label in DETAIL_LABELS[service_request.service]:
         source = service_request if field == 'party_type' else details
-        rows.append((label, getattr(source, field, None) if source is not None else None))
+        display = getattr(source, f'get_{field}_display', None) if field == 'method' else None
+        rows.append((label, display() if display else getattr(source, field, None) if source is not None else None))
+    if service_request.service == Service.REFUND:
+        rows += [
+            ('Refund currency', service_request.pricing_currency),
+            ('Amount to refund (in refund currency)', service_request.foreign_selling_price),
+            ('Amount to refund', service_request.selling_price),
+            ('Supporting document', service_request.evidence_name),
+        ]
+        return [(label, _text(value)) for label, value in rows]
     if service_request.service == Service.PACKAGE:
         for component in service_request.components.all():
             foreign = ''
@@ -674,6 +732,7 @@ def snapshot(service_request):
         ('Amount received (in payment currency)', service_request.foreign_amount_paid),
         ('Amount received', service_request.amount_paid),
         ('Payment evidence', service_request.evidence_name),
+        ('Why it was part paid', service_request.part_payment_reason),
         ('Charged to the client', service_request.requested_amount),
     ]
     return [(label, _text(value)) for label, value in rows]
@@ -701,11 +760,18 @@ def resubmit(service_request, data, *, user, names, request=None):
             raise PermissionDenied('Only the person who submitted this request can change it.')
         review._refuse_if_closed(service_request)
         if not can_resubmit(user, service_request):
-            raise Conflict('This request can be changed only after the reviewer asks for changes.')
+            raise Conflict(
+                'This request can be changed only after the reviewer asks for changes, '
+                'or once the reviewer grants an edit you asked for.'
+            )
+        # An edit after review (stage E): one round, then it is reviewed again.
+        editing = service_request.edit_status == ServiceRequest.EditStatus.GRANTED
+        after_close = editing and review.is_closed(service_request.review_day)
         _check_unchangeable(service_request, data)
 
         service = service_request.service
         before = snapshot(service_request)
+        owed_before = payments.owed_in_naira(service_request)
         evidence = data.get('evidence')
         if evidence and evidence['object_key'] != service_request.evidence_key:
             evidence = _check_evidence(evidence, user)
@@ -721,6 +787,7 @@ def resubmit(service_request, data, *, user, names, request=None):
             setattr(service_request, field, data[field])
         for field in ('amount_paid', *REQUEST_CURRENCY_FIELDS):
             setattr(service_request, field, data.get(field))
+        service_request.part_payment_reason = data.get('part_payment_reason') or ''
         if service_request.payment_type == ServiceRequest.PaymentType.CASH:
             service_request.relationship_manager_id = _pk(data.get('relationship_manager'))
             service_request.referrer_id = _pk(data.get('referrer'))
@@ -739,10 +806,22 @@ def resubmit(service_request, data, *, user, names, request=None):
         pending = False
         if service_request.payment_type == ServiceRequest.PaymentType.CREDIT:
             pending, moves = _recharge(service_request, data, user)
+        elif data.get('part_paid') and payments.owed_in_naira(service_request) > owed_before:
+            # A part payment that now leaves more owed than was approved (or a
+            # new one) needs the two approvals again.
+            pending = True
+            service_request.status = Status.PENDING_APPROVAL
+            service_request.approval_stage = ServiceRequest.ApprovalStage.FIRST
+        payments.refresh_balance(service_request, save=False)
 
         Review = ServiceRequest.ReviewStatus
         service_request.review_status = Review.NONE if pending else Review.AWAITING
         service_request.review_note = ''
+        if editing:
+            service_request.edit_status = ServiceRequest.EditStatus.NONE
+            service_request.edit_kind = ServiceRequest.EditKind.NONE
+            service_request.edit_reason = ''
+            service_request.edited_after_close = service_request.edited_after_close or after_close
         service_request.save()
 
         fresh = ServiceRequest.objects.select_related(
@@ -750,20 +829,302 @@ def resubmit(service_request, data, *, user, names, request=None):
         ).prefetch_related('components').get(pk=service_request.pk)
         changes = changes_between(before, snapshot(fresh))
         RequestEvent.objects.create(
-            request=service_request, actor=user, action=RequestEvent.Action.RESUBMITTED, changes=changes,
+            request=service_request, actor=user, changes=changes,
+            action=RequestEvent.Action.EDITED if editing else RequestEvent.Action.RESUBMITTED,
+            note='Its day had been closed.' if after_close else '',
         )
         if pending:
             RequestEvent.objects.create(
                 request=service_request, actor=user, action=RequestEvent.Action.SENT_FOR_APPROVAL,
-                note='The changed amount takes the client over its credit limit: it needs approval again.',
+                note=(
+                    'The changed amount takes the client over its credit limit: it needs approval again.'
+                    if service_request.payment_type == ServiceRequest.PaymentType.CREDIT
+                    else 'More is now owed than was approved: the part payment needs approval again.'
+                ),
             )
         _audit(
-            service_request, AuditAction.SERVICE_REQUEST_RESUBMITTED, request, user,
-            utilization=moves[-1] if moves else None, changes=changes,
+            service_request,
+            AuditAction.SERVICE_REQUEST_EDITED if editing else AuditAction.SERVICE_REQUEST_RESUBMITTED,
+            request, user, utilization=moves[-1] if moves else None, changes=changes,
             **({'given_back': moves[0]} if len(moves) > 1 else {}),
+            **({'after_close': after_close} if editing else {}),
         )
-        notify(service_request, 'approval_needed' if pending else 'resubmitted', actor=user)
+        if editing and not after_close:
+            # Accounts may already have been told the day was done: they will be told again.
+            ReviewDay.objects.filter(day=service_request.review_day).update(reviewed_notice_at=None)
+        notify(service_request, 'approval_needed' if pending else ('edited' if editing else 'resubmitted'), actor=user)
+        if after_close:
+            # A closed day changed: Accounts, and everyone told when it was submitted, hear of it.
+            notify(service_request, 'edited_after_close', actor=user)
         return service_request
+
+
+# Edit after review (stage E), and adding a later payment (stage F) ------------
+#
+# Both follow one pattern: the submitter asks, the reviewer (head of
+# Operations) grants or declines, then the submitter makes one change (an edit
+# through `resubmit`, or a payment through `add_payment`) and it is reviewed again.
+
+Kind = ServiceRequest.EditKind
+
+ASK = {
+    # kind: (events asked, granted, declined; audit actions asked, granted, declined; notice events)
+    Kind.EDIT: (
+        (RequestEvent.Action.EDIT_REQUESTED, RequestEvent.Action.EDIT_GRANTED, RequestEvent.Action.EDIT_DECLINED),
+        (AuditAction.SERVICE_REQUEST_EDIT_REQUESTED, AuditAction.SERVICE_REQUEST_EDIT_GRANTED,
+         AuditAction.SERVICE_REQUEST_EDIT_DECLINED),
+        ('edit_requested', 'edit_granted', 'edit_declined'),
+    ),
+    Kind.PAYMENT: (
+        (RequestEvent.Action.PAYMENT_REQUESTED, RequestEvent.Action.PAYMENT_GRANTED, RequestEvent.Action.PAYMENT_DECLINED),
+        (AuditAction.SERVICE_REQUEST_PAYMENT_REQUESTED, AuditAction.SERVICE_REQUEST_PAYMENT_GRANTED,
+         AuditAction.SERVICE_REQUEST_PAYMENT_DECLINED),
+        ('payment_requested', 'payment_granted', 'payment_declined'),
+    ),
+}
+
+
+def _may_ask(user, service_request):
+    """The submitter, once the transaction is reviewed (its day closed or not),
+    with nothing else asked for or granted."""
+    return (
+        service_request.submitted_by_id == user.pk
+        and service_request.service != Service.REFUND
+        and service_request.status in ServiceRequest.THROUGH_STATUSES
+        and service_request.review_status == ServiceRequest.ReviewStatus.REVIEWED
+        and service_request.edit_status == ServiceRequest.EditStatus.NONE
+    )
+
+
+def can_request_edit(user, service_request):
+    return _may_ask(user, service_request)
+
+
+def can_request_payment(user, service_request):
+    """Also: a cash transaction that still owes something."""
+    return (
+        _may_ask(user, service_request)
+        and service_request.payment_type == ServiceRequest.PaymentType.CASH
+        and service_request.balance_due is not None
+        and service_request.balance_due > 0
+    )
+
+
+def can_add_payment(user, service_request):
+    return (
+        service_request.submitted_by_id == user.pk
+        and service_request.status in ServiceRequest.THROUGH_STATUSES
+        and service_request.edit_status == ServiceRequest.EditStatus.GRANTED
+        and service_request.edit_kind == Kind.PAYMENT
+    )
+
+
+def can_decide_edit(user, service_request):
+    """The reviewer (head of Operations) grants or declines what was asked."""
+    return (
+        service_request.edit_status == ServiceRequest.EditStatus.REQUESTED
+        and service_request.status in ServiceRequest.THROUGH_STATUSES
+        and access.can_review(user, service_request.service)
+    )
+
+
+def request_edit(service_request, *, user, reason, request=None):
+    return _ask(service_request, user=user, kind=Kind.EDIT, reason=reason, request=request)
+
+
+def request_payment(service_request, *, user, note='', request=None):
+    return _ask(service_request, user=user, kind=Kind.PAYMENT, reason=note, request=request)
+
+
+def _ask(service_request, *, user, kind, reason, request=None):
+    with transaction.atomic():
+        service_request = _locked(service_request)
+        if service_request.submitted_by_id != user.pk:
+            raise PermissionDenied(
+                'Only the person who submitted this transaction can '
+                + ('ask to edit it.' if kind == Kind.EDIT else 'ask to add a payment.')
+            )
+        allowed = can_request_edit if kind == Kind.EDIT else can_request_payment
+        if not allowed(user, service_request):
+            raise Conflict(_ask_refusal(service_request, kind))
+        service_request.edit_status = ServiceRequest.EditStatus.REQUESTED
+        service_request.edit_kind = kind
+        service_request.edit_reason = reason
+        service_request.save(update_fields=['edit_status', 'edit_kind', 'edit_reason', 'updated_at'])
+        events, actions, notices = ASK[kind]
+        RequestEvent.objects.create(request=service_request, actor=user, action=events[0], note=reason)
+        _audit(service_request, actions[0], request, user, reason=reason)
+        notify(service_request, notices[0], actor=user)
+        return service_request
+
+
+def _ask_refusal(service_request, kind):
+    asked = 'An edit' if service_request.edit_kind == Kind.EDIT else 'A payment'
+    if service_request.edit_status == ServiceRequest.EditStatus.REQUESTED:
+        return f'{asked} has already been asked for. The head of Operations grants or declines it.'
+    if service_request.edit_status == ServiceRequest.EditStatus.GRANTED:
+        return f'{asked} has already been granted: make it first.'
+    if service_request.status not in ServiceRequest.THROUGH_STATUSES:
+        return f'This request is {service_request.get_status_display().lower()} and cannot be changed.'
+    if service_request.review_status != ServiceRequest.ReviewStatus.REVIEWED:
+        if kind == Kind.EDIT:
+            return 'An edit can be asked for once the transaction is reviewed. Until then the reviewer asks for changes.'
+        return 'A payment can be added once the transaction is reviewed.'
+    return 'Nothing is owed on this transaction.'
+
+
+def grant_edit(service_request, *, user, request=None):
+    return _decide_edit(service_request, user=user, grant=True, request=request)
+
+
+def decline_edit(service_request, *, user, reason, request=None):
+    return _decide_edit(service_request, user=user, grant=False, reason=reason, request=request)
+
+
+def _decide_edit(service_request, *, user, grant, reason='', request=None):
+    with transaction.atomic():
+        service_request = _locked(service_request)
+        if not access.can_review(user, service_request.service):
+            raise PermissionDenied('Only the head of Operations grants or declines this.')
+        if not can_decide_edit(user, service_request):
+            raise Conflict('Nothing is waiting to be granted or declined on this transaction.')
+        kind = service_request.edit_kind or Kind.EDIT
+        if grant:
+            service_request.edit_status = ServiceRequest.EditStatus.GRANTED
+        else:
+            service_request.edit_status = ServiceRequest.EditStatus.NONE
+            service_request.edit_kind = Kind.NONE
+            service_request.edit_reason = ''
+        service_request.save(update_fields=['edit_status', 'edit_kind', 'edit_reason', 'updated_at'])
+        events, actions, notices = ASK[kind]
+        RequestEvent.objects.create(
+            request=service_request, actor=user, note=reason, action=events[1] if grant else events[2],
+        )
+        _audit(service_request, actions[1] if grant else actions[2], request, user, **({} if grant else {'reason': reason}))
+        notify(service_request, notices[1] if grant else notices[2], actor=user, note=reason)
+        return service_request
+
+
+def add_payment(service_request, data, *, user, request=None):
+    """Record a later payment the head of Operations granted (one), with its
+    proof. The transaction is then reviewed again; Tourism Accounts is told."""
+    evidence = _check_payment_evidence(data['evidence'], user)
+    with transaction.atomic():
+        service_request = _locked(service_request)
+        if service_request.submitted_by_id != user.pk:
+            raise PermissionDenied('Only the person who submitted this transaction can add a payment.')
+        if not can_add_payment(user, service_request):
+            raise Conflict('A payment can be added once the head of Operations grants it.')
+        try:
+            with transaction.atomic():
+                payment = RequestPayment.objects.create(
+                    request=service_request, amount=data['amount'], currency=data.get('currency') or '',
+                    rate=data.get('rate'), foreign_amount=data.get('foreign_amount'),
+                    evidence_key=evidence['object_key'], evidence_name=evidence['file_name'][:255],
+                    evidence_type=evidence['content_type'], evidence_size=evidence['size'], recorded_by=user,
+                )
+        except IntegrityError:
+            raise ValidationError({'evidence': [EVIDENCE_IN_USE]})
+        after_close = review.is_closed(service_request.review_day)
+        payments.refresh_balance(service_request, save=False)
+        service_request.edit_status = ServiceRequest.EditStatus.NONE
+        service_request.edit_kind = Kind.NONE
+        service_request.edit_reason = ''
+        service_request.review_status = ServiceRequest.ReviewStatus.AWAITING
+        service_request.review_note = ''
+        service_request.save()
+        described = payments.describe(payment.amount, payment.currency, payment.rate, payment.foreign_amount)
+        RequestEvent.objects.create(
+            request=service_request, actor=user, action=RequestEvent.Action.PAYMENT_ADDED,
+            note=f'{described} received. ' + _balance_text(service_request),
+        )
+        _audit(
+            service_request, AuditAction.SERVICE_REQUEST_PAYMENT_ADDED, request, user,
+            payment_id=str(payment.id), amount=f'{payment.amount:.2f}', currency=payment.currency,
+            foreign_amount=f'{payment.foreign_amount:.2f}' if payment.foreign_amount is not None else None,
+            payment_status=service_request.payment_status, after_close=after_close,
+        )
+        if not after_close:
+            # Accounts may already have been told the day was done: they will be told again.
+            ReviewDay.objects.filter(day=service_request.review_day).update(reviewed_notice_at=None)
+        notify(service_request, 'payment_added', actor=user, note=described)
+        return service_request
+
+
+def _balance_text(service_request):
+    due, currency = service_request.balance_due, service_request.balance_currency
+    if due is None:  # credit
+        return ''
+    label = (lambda amount: f'₦{amount:,.2f}') if currency == payments.NAIRA else (lambda amount: f'{currency} {amount:,.2f}')
+    if due > 0:
+        return f'Still owed: {label(due)}.'
+    if due < 0:
+        return f'Paid in full, with {label(-due)} more than the selling price.'
+    return 'Paid in full.'
+
+
+def _check_payment_evidence(evidence, user):
+    """A later payment's proof: this user's upload, used by nothing else."""
+    key = evidence['object_key']
+    if not key or not key.startswith(evidence_prefix(user)):
+        raise ValidationError({'evidence': ['This file was not uploaded by you. Upload the payment evidence again.']})
+    if ServiceRequest.objects.filter(evidence_key=key).exists() or RequestPayment.objects.filter(evidence_key=key).exists():
+        raise ValidationError({'evidence': [EVIDENCE_IN_USE]})
+    evidence['size'], evidence['content_type'] = checked_upload(
+        key, field='evidence', claimed_size=evidence['size'], claimed_type=evidence['content_type'],
+        max_size=EVIDENCE_MAX_BYTES, allowed_types=EVIDENCE_TYPES,
+    )
+    return evidence
+
+
+def remind_unpaid_balances():
+    """Mondays at 9am: each person told about cash transactions that still owe
+    something gets one list of them (in the portal and by email; stage F)."""
+    owed = {}
+    for service_request in payments.unpaid().select_related('submitted_by').order_by('created_at'):
+        for person in recipients(service_request, 'approved'):
+            owed.setdefault(person, []).append(service_request)
+    for person, items in owed.items():
+        count = len(items)
+        rows = [
+            (item.reference, f'{_owed_label(item)} owed by {item.client_name} ({item.get_payment_status_display().lower()})')
+            for item in items
+        ]
+        body = f'{count} transaction{"s" if count != 1 else ""} still {"owe" if count != 1 else "owes"} money: ' + '; '.join(
+            f'{reference}: {text}' for reference, text in rows
+        )
+        create_notification(
+            recipient=person, actor=None, notification_type='service_request_unpaid_balances',
+            title='Unpaid balances', body=body[:1000], link_url='/service-requests/requests?payment_status=unpaid',
+            payload={'event': 'unpaid_balances', 'count': count}, send_push=False,
+        )
+        email = (person.email or '').strip()
+        if email:
+            BaseEmailService.send_email(
+                subject=f'Unpaid balances: {count} transaction{"s" if count != 1 else ""}',
+                recipients=[email],
+                template_name='emails/service_requests/request_update.html',
+                context={
+                    'title': 'Unpaid balances', 'rows': rows, 'heading': 'Unpaid balances',
+                    'message': 'These transactions still owe money. Add each payment as it comes in.',
+                    'recipient_name': display_name(person), 'button_label': 'Open the requests',
+                    'link_url': f'{getattr(settings, "PORTAL_BASE_URL", "")}/service-requests/requests?payment_status=unpaid',
+                },
+            )
+    return len(owed)
+
+
+def _owed_label(service_request):
+    due, currency = service_request.balance_due, service_request.balance_currency
+    if due is None:  # credit
+        return ''
+    return f'₦{due:,.2f}' if currency == payments.NAIRA else f'{currency} {due:,.2f}'
+
+
+def _approval_note(service_request):
+    if service_request.payment_type == ServiceRequest.PaymentType.CREDIT:
+        return 'Over the credit limit: needs approval.'
+    return f'Part paid ({_owed_label(service_request)} still owed): needs approval. {service_request.part_payment_reason}'
 
 
 def _check_unchangeable(service_request, data):
@@ -853,8 +1214,9 @@ def _audit(service_request, action, request, user, *, utilization=None, **extra)
         if person_id:
             metadata[f'{person}_id'] = str(person_id)
     if service_request.client_id:
+        metadata['client_id'] = str(service_request.client_id)
+    if service_request.requested_amount is not None:  # not on a refund
         metadata.update(
-            client_id=str(service_request.client_id),
             requested_amount=f'{service_request.requested_amount:.2f}',
             requested_currency=service_request.requested_currency,
         )
@@ -880,6 +1242,23 @@ EVENTS = {
     'changes_requested': ('Changes requested', 'service_request_changes_requested'),
     'reopened': ('Reviewed transaction reopened', 'service_request_reopened'),
     'resubmitted': ('Changed and resubmitted', 'service_request_resubmitted'),
+    'edit_requested': ('Edit requested', 'service_request_edit_requested'),
+    'edit_granted': ('Edit granted', 'service_request_edit_decided'),
+    'edit_declined': ('Edit declined', 'service_request_edit_decided'),
+    'edited': ('Edited after review', 'service_request_edited'),
+    'edited_after_close': ('Closed day changed', 'service_request_edited'),
+    'payment_requested': ('Payment to add', 'service_request_payment_requested'),
+    'payment_granted': ('Payment granted', 'service_request_payment_decided'),
+    'payment_declined': ('Payment declined', 'service_request_payment_decided'),
+    'payment_added': ('Payment added', 'service_request_payment_added'),
+    # Refunds (stage G).
+    'refund_submitted': ('Refund to approve', 'service_request_approval_needed'),
+    'refund_resubmitted': ('Changed refund to approve', 'service_request_approval_needed'),
+    'refund_first_approved': ('Refund to check', 'service_request_refund_to_check'),
+    'refund_recommended': ('Refund recommended', 'service_request_approval_needed'),
+    'refund_sent_back': ('Refund sent back', 'service_request_refund_sent_back'),
+    'refund_to_pay': ('Refund to pay out', 'service_request_refund_to_pay'),
+    'refund_paid_out': ('Refund paid out', 'service_request_refund_paid_out'),
     # Not about one request (review.py sends them with `tell`).
     'day_reviewed': ('Day ready to close', 'service_request_day_reviewed'),
     'review_reminder': ('Transactions awaiting review', 'service_request_review_reminder'),
@@ -889,6 +1268,8 @@ EVENTS = {
 def recipients(service_request, event):
     """Who is told of an event (the person who caused it is left out by notify)."""
     service = service_request.service
+    if service == Service.REFUND:
+        return refunds.recipients(service_request, event)
     stakeholders = set(access.users_for(service, Audience.Purpose.NOTIFY))
     went_through_approval = service_request.decisions.exists() or event in ('approval_needed', 'first_approved')
     approvers = set()
@@ -901,8 +1282,18 @@ def recipients(service_request, event):
         return [person for person in submitter if person.is_active]
     if event == 'reopened':
         return review.accounts()
-    if event == 'resubmitted':
+    if event in ('resubmitted', 'edit_requested', 'edited', 'payment_requested'):
         return [person for person in access.users_for(service, Audience.Purpose.REVIEW) if person.is_active]
+    if event in ('edit_granted', 'edit_declined', 'payment_granted', 'payment_declined'):
+        return [person for person in submitter if person.is_active]
+    if event == 'payment_added':
+        # Back to the reviewers for review, and Tourism Accounts.
+        people = set(access.users_for(service, Audience.Purpose.REVIEW)) | set(review.accounts())
+        return [person for person in people if person.is_active]
+    if event == 'edited_after_close':
+        # Tourism Accounts, and everyone told when it went through (the reviewers already were).
+        people = stakeholders | approvers | (final_approvers if went_through_approval else set()) | set(review.accounts())
+        return [person for person in people if person.is_active]
     if event == 'submitted':
         people = stakeholders
     elif event == 'approval_needed':
@@ -911,7 +1302,7 @@ def recipients(service_request, event):
         people = submitter | final_approvers
     elif event in ('approved', 'rejected'):
         people = submitter | stakeholders | approvers | final_approvers
-    if event == 'voided':
+    elif event == 'voided':
         # Everyone who was told about it, and the reviewer if it was in the review.
         reviewers = set(access.users_for(service, Audience.Purpose.REVIEW)) if service_request.review_day else set()
         people = stakeholders | approvers | (final_approvers if went_through_approval else set()) | reviewers
@@ -921,11 +1312,19 @@ def recipients(service_request, event):
     return [person for person in people if person.is_active]
 
 
-def _message(service_request, event, actor):
+def _message(service_request, event, actor, note=''):
     who = display_name(actor)
+    if event.startswith('refund_'):
+        return refunds.messages(service_request, who, note)[event]
+    day = _day(service_request.review_day) if service_request.review_day else ''
     return {
         'submitted': f'{who} submitted {service_request.reference}.',
-        'approval_needed': f'{who} submitted {service_request.reference}. It takes the client over its credit limit and needs your approval.',
+        'approval_needed': (
+            f'{who} submitted {service_request.reference}. It takes the client over its credit limit and needs your approval.'
+            if service_request.payment_type == ServiceRequest.PaymentType.CREDIT
+            else f'{who} submitted {service_request.reference}, part paid ({_owed_label(service_request)} still owed): '
+                 f'{service_request.part_payment_reason}. It needs your approval.'
+        ),
         'first_approved': f'{who} gave the first approval to {service_request.reference}. It needs the final approval.',
         'approved': f'{who} gave the final approval to {service_request.reference}.',
         'rejected': f'{who} rejected {service_request.reference}: {service_request.closed_reason}',
@@ -938,12 +1337,33 @@ def _message(service_request, event, actor):
             if service_request.review_day else ''
         ),
         'resubmitted': f'{who} changed {service_request.reference} as asked and resubmitted it for review.',
+        'edit_requested': (
+            f'{who} asks to edit {service_request.reference}, which has been reviewed: {service_request.edit_reason}. '
+            'Grant or decline it.'
+        ),
+        'edit_granted': f'{who} granted your edit of {service_request.reference}. Make the changes: it is then reviewed again.',
+        'edit_declined': f'{who} declined your edit of {service_request.reference}: {note}',
+        'edited': f'{who} edited {service_request.reference} after its review. It needs reviewing again.',
+        'payment_requested': (
+            f'{who} asks to add a payment to {service_request.reference} ({_owed_label(service_request)} still owed)'
+            + (f': {service_request.edit_reason}' if service_request.edit_reason else '') + '. Grant or decline it.'
+        ),
+        'payment_granted': f'{who} granted adding a payment to {service_request.reference}. Add it with its proof.',
+        'payment_declined': f'{who} declined adding a payment to {service_request.reference}: {note}',
+        'payment_added': (
+            f'{who} added a payment of {note} to {service_request.reference}. {_balance_text(service_request)} '
+            'It needs reviewing again.'
+        ),
+        'edited_after_close': (
+            f'{who} edited {service_request.reference} of {day} after Tourism Accounts closed the day. '
+            'The head of Operations reviews it again.'
+        ),
     }[event]
 
 
-def notify(service_request, event, *, actor):
+def notify(service_request, event, *, actor, note=''):
     heading, notification_type = EVENTS[event]
-    body = _message(service_request, event, actor)
+    body = _message(service_request, event, actor, note)
     path = f'/service-requests/requests/{service_request.id}'
     context = email_context(service_request)
     for person in recipients(service_request, event):
@@ -1005,6 +1425,15 @@ def email_context(service_request):
             ('Route', ticket.route),
         ]
     rows += service_detail_rows(service_request)
+    if service_request.service == Service.REFUND:
+        amount = format_amount(service_request.selling_price)
+        if service_request.foreign_selling_price is not None:
+            amount = f'{service_request.pricing_currency} {service_request.foreign_selling_price:,.2f} ({amount})'
+        rows += [('Amount to refund', amount), ('Submitted by', display_name(service_request.submitted_by))]
+        return {
+            'title': service_request.title, 'rows': rows,
+            'link_url': f'{getattr(settings, "PORTAL_BASE_URL", "")}/service-requests/requests/{service_request.id}',
+        }
     selling, revenue = format_amount(service_request.selling_price), format_amount(service_request.revenue)
     if service_request.pricing_currency and service_request.foreign_selling_price is not None:
         currency = service_request.pricing_currency
@@ -1049,6 +1478,13 @@ def service_detail_rows(service_request):
                 f'{component.get_kind_display()} {component.position + 1}',
                 f'{component_summary(component)} · {format_amount(component.selling_price)}',
             ))
+        return rows
+    if service == Service.REFUND:
+        refund = service_request.refund
+        rows = [('Refund of', f'{refund.original.reference} ({refund.original.get_service_display()})'),
+                ('Payee', refund.payee_name), ('Reason', refund.reason), ('Refund by', refund.get_method_display())]
+        if refund.method == RefundDetails.Method.TRANSFER:
+            rows.append(('Bank', f'{refund.bank_name}, {refund.account_number} ({refund.account_name})'))
         return rows
     if service == Service.OTHER:
         other = service_request.other_service

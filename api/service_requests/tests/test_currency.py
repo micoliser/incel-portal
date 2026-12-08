@@ -97,25 +97,37 @@ class DiscountTests(CurrencyTestBase):
 
 
 class PaymentTests(CurrencyTestBase):
+    # Short of the selling price is a part payment: it needs a reason, and the
+    # balance is compared as typed only when paid in the pricing currency.
     def test_paid_in_usd_for_a_naira_price_is_compared_in_naira(self):
         # 99.50 USD x 1,500 = 149,250 Naira, short of 149,300.
         details = self.errors(self.ticket(payment_currency='USD', payment_rate='1500', amount_paid='99.50'))
-        self.assertIn('₦149,250.00', details['amount_paid'][0])
+        self.assertIn('part_payment_reason', details)
+        data = self.created(self.ticket(
+            payment_currency='USD', payment_rate='1500', amount_paid='99.50', part_payment_reason='Balance next week', pnr='PARTNG1', evidence=self.evidence(key='part-ng.pdf'),
+        ))
+        self.assertEqual((data['payment_status'], data['balance_due']), ('partially_paid', {'amount': '50.00', 'currency': 'NGN'}))
         data = self.created(self.ticket(payment_currency='USD', payment_rate='1500', amount_paid='100'))
         self.assertEqual((data['amount_paid'], data['foreign_amount_paid'], data['payment_currency']), ('150000.00', '100.00', 'USD'))
 
     def test_paid_in_the_pricing_currency_is_compared_as_typed(self):
         common = {'pricing_currency': 'USD', 'pricing_rate': '1500', 'selling_price': '100', 'cost_price': '90'}
         details = self.errors(self.ticket(**common, payment_currency='USD', payment_rate='1500', amount_paid='99'))
-        self.assertIn('USD 99.00', details['amount_paid'][0])
+        self.assertIn('part_payment_reason', details)
+        data = self.created(self.ticket(
+            **common, payment_currency='USD', payment_rate='1500', amount_paid='99', part_payment_reason='Balance next week', pnr='PARTUS1', evidence=self.evidence(key='part-us.pdf'),
+        ))
+        self.assertEqual(data['balance_due'], {'amount': '1.00', 'currency': 'USD'})
         details = self.errors(self.ticket(**common, payment_currency='USD', payment_rate='1400', amount_paid='100'))
         self.assertIn('payment_rate', details)
-        self.created(self.ticket(**common, payment_currency='USD', payment_rate='1500', amount_paid='100'))
+        data = self.created(self.ticket(**common, payment_currency='USD', payment_rate='1500', amount_paid='100'))
+        self.assertEqual(data['payment_status'], 'paid')
 
     def test_paid_in_naira_for_a_usd_price(self):
         common = {'pricing_currency': 'USD', 'pricing_rate': '1500', 'selling_price': '100', 'cost_price': '90'}
-        self.assertIn('amount_paid', self.errors(self.ticket(**common, amount_paid='149999')))
-        self.created(self.ticket(**common, amount_paid='150000'))
+        self.assertIn('part_payment_reason', self.errors(self.ticket(**common, amount_paid='149999')))
+        data = self.created(self.ticket(**common, amount_paid='150000'))
+        self.assertEqual((data['payment_status'], data['balance_due']), ('paid', {'amount': '0.00', 'currency': 'NGN'}))
 
     def test_credit_has_no_payment(self):
         data = self.created(self.credit_ticket(payment_currency='USD', payment_rate='1500', amount_paid='5'))

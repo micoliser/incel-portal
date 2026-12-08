@@ -7,8 +7,8 @@ approvals (first stage, then the ED). Once through, it is done (there is no
 Operations reviews each day's transactions, and Tourism Accounts closes the
 day, which locks them (service_requests/review.py).
 
-Tickets (client and affiliate tickets share one form), visas, hotel bookings
-and other services exist so far. Each service has its own details model, with
+Tickets (client and affiliate tickets share one form), visas, hotel bookings,
+other services, travel packages and refunds of any of them exist. Each service has its own details model, with
 exactly the fields of its approval email template, next to the shared
 ServiceRequest.
 """
@@ -29,6 +29,8 @@ class Service(models.TextChoices):
     HOTEL = 'hotel', 'Hotel booking'
     OTHER = 'other_service', 'Other service'
     PACKAGE = 'travel_package', 'Travel package'
+    # A refund of a transaction that went through (stage G): linked to it.
+    REFUND = 'refund', 'Refund'
 
 
 # Reference prefix and title label for each service: TKT-2026-00042, [TICKET].
@@ -38,6 +40,7 @@ SERVICE_CODES = {
     Service.HOTEL: ('HTL', 'HOTEL'),
     Service.OTHER: ('SVC', 'SERVICE'),
     Service.PACKAGE: ('PKG', 'TRAVEL PACKAGE'),
+    Service.REFUND: ('RFD', 'REFUND'),
 }
 
 
@@ -60,6 +63,9 @@ class Audience(TimeStampedModel):
         VIEW_REVIEWED = 'view_reviewed', 'Can view reviewed requests only'
         CLOSE_DAY = 'close_day', 'Closes the day (sees reviewed requests only)'
         EXPORT = 'export', 'Exports reviewed transactions (sees reviewed requests only)'
+        # Refunds only (stage G): Internal Control checks a refund after the
+        # first approval and recommends it to the ED, or sends it back.
+        RECOMMEND = 'recommend', 'Recommends refunds to the ED (Internal Control)'
 
     class Kind(models.TextChoices):
         UNIT_MEMBERS = 'unit_members', 'Members of a unit'
@@ -105,6 +111,8 @@ class ServiceRequest(TimeStampedModel):
         CANCELLED = 'cancelled', 'Cancelled'
         # An issued booking undone at no cost, on the day it was submitted.
         VOIDED = 'voided', 'Voided'
+        # A refund Internal Control sent back to its submitter for changes.
+        SENT_BACK = 'sent_back', 'Sent back'
 
     class ReviewStatus(models.TextChoices):
         # Not in the daily review: waiting for approval, rejected or cancelled.
@@ -112,6 +120,30 @@ class ServiceRequest(TimeStampedModel):
         AWAITING = 'awaiting', 'Awaiting review'
         REVIEWED = 'reviewed', 'Reviewed'
         CHANGES_REQUESTED = 'changes_requested', 'Changes requested'
+
+    class EditStatus(models.TextChoices):
+        NONE = '', 'None'
+        REQUESTED = 'requested', 'Edit requested'
+        GRANTED = 'granted', 'Edit granted'
+
+    class EditKind(models.TextChoices):
+        # What the submitter asked to do once it was reviewed (stage E, F).
+        NONE = '', 'None'
+        EDIT = 'edit', 'Edit'
+        PAYMENT = 'payment', 'Add a payment'
+
+    class PaymentStatus(models.TextChoices):
+        # Cash only (stage F); '' for credit.
+        NONE = '', 'None'
+        NOT_PAID = 'not_paid', 'Not paid'
+        PARTIALLY_PAID = 'partially_paid', 'Partially paid'
+        PAID = 'paid', 'Paid'
+
+    class RefundStatus(models.TextChoices):
+        # A transaction's refunds the ED approved, against what the client paid (stage G).
+        NONE = '', 'None'
+        PARTLY_REFUNDED = 'partly_refunded', 'Partly refunded'
+        REFUNDED = 'refunded', 'Refunded'
 
     class PaymentType(models.TextChoices):
         CASH = 'cash', 'Cash'
@@ -125,8 +157,10 @@ class ServiceRequest(TimeStampedModel):
         NONE = '', 'None'
         FIRST = 'first', 'First approval'
         FINAL = 'final', 'Final approval'
+        # Refunds: Internal Control's recommendation, between the two approvals.
+        RECOMMEND = 'recommend', 'Internal Control recommendation'
 
-    OPEN_STATUSES = (Status.SUBMITTED, Status.PENDING_APPROVAL, Status.APPROVED)
+    OPEN_STATUSES = (Status.SUBMITTED, Status.PENDING_APPROVAL, Status.APPROVED, Status.SENT_BACK)
     # The request went through: it is a transaction of its review day.
     THROUGH_STATUSES = (Status.SUBMITTED, Status.APPROVED)
     # Over: it gives up its PNRs, its evidence file and its place in the review.
@@ -219,6 +253,38 @@ class ServiceRequest(TimeStampedModel):
     # Why the reviewer asked for changes (while they are pending).
     review_note = models.TextField(blank=True, default='', db_default='')
 
+    # Edit after review (team review of 2026-12-07, stage E): the submitter asks,
+    # with a reason, to change a reviewed transaction (its day closed or not);
+    # the reviewer (head of Operations) grants or declines. A grant allows one
+    # round of changes (services.resubmit), after which it is reviewed again.
+    edit_status = models.CharField(
+        max_length=20, choices=EditStatus.choices, blank=True, default='', db_default='',
+    )
+    edit_reason = models.TextField(blank=True, default='', db_default='')  # the submitter's, while asked or granted
+    # What was asked: an edit, or to add a later payment (stage F).
+    edit_kind = models.CharField(max_length=10, choices=EditKind.choices, blank=True, default='', db_default='')
+    # Changed after Tourism Accounts closed its day (shown in the export).
+    edited_after_close = models.BooleanField(default=False, db_default=False)
+
+    # Part payments (team review of 2026-12-07, stage F), cash only: received
+    # less than the selling price at submission (nothing at all included), with
+    # the reason; it then needs a first approval and the ED's. Later payments
+    # are RequestPayment rows. The balance is kept up to date by
+    # payments.refresh_balance: what is still owed (negative: the excess
+    # received), in the pricing currency when every payment was in it, else in
+    # Naira ("NGN"); None for credit.
+    part_payment_reason = models.TextField(blank=True, default='', db_default='')
+    payment_status = models.CharField(
+        max_length=20, choices=PaymentStatus.choices, blank=True, default='', db_default='',
+    )
+    balance_due = models.DecimalField(**MONEY, null=True, blank=True)
+    balance_currency = models.CharField(max_length=3, blank=True, default='', db_default='')
+
+    # Its refunds the ED approved (stage G; refunds.refresh_original).
+    refund_status = models.CharField(
+        max_length=20, choices=RefundStatus.choices, blank=True, default='', db_default='',
+    )
+
     class Meta:
         ordering = ['-created_at']
         indexes = [
@@ -247,22 +313,17 @@ class ServiceRequest(TimeStampedModel):
         """Requests whose credit can still move (be given back or changed): open,
         and not in a closed review day."""
         closed_days = ReviewDay.objects.filter(closed_at__isnull=False).values('day')
-        return models.Q(status__in=cls.OPEN_STATUSES) & ~models.Q(review_day__in=closed_days)
+        # In a closed day, one granted an edit, or edited and not reviewed again, can still move.
+        reopened = models.Q(edit_status=cls.EditStatus.GRANTED) | ~models.Q(review_status=cls.ReviewStatus.REVIEWED)
+        return models.Q(status__in=cls.OPEN_STATUSES) & (~models.Q(review_day__in=closed_days) | reopened)
 
     @property
     def excess_received(self):
-        """Cash received above the selling price: (amount, currency), in the
-        payment's currency when it is the pricing's (as typed), otherwise in
-        Naira; None when there is no excess."""
-        if self.payment_type != self.PaymentType.CASH or self.amount_paid is None:
+        """Cash received above the selling price, all payments counted:
+        (amount, currency) as the balance is kept; None when there is no excess."""
+        if self.balance_due is None or self.balance_due >= 0:
             return None
-        if self.payment_currency == self.pricing_currency and self.payment_currency:
-            if self.foreign_amount_paid is None or self.foreign_selling_price is None:
-                return None
-            excess, currency = self.foreign_amount_paid - self.foreign_selling_price, self.payment_currency
-        else:
-            excess, currency = self.amount_paid - self.selling_price, 'NGN'
-        return (excess, currency) if excess > 0 else None
+        return -self.balance_due, self.balance_currency
 
     @property
     def available_at_submit(self):
@@ -388,6 +449,56 @@ class PackageComponent(models.Model):
         return f'{self.get_kind_display()} {self.position + 1}'
 
 
+class RefundDetails(models.Model):
+    """A refund's own fields (stage G), as the Refund approval template has
+    them. The refund request holds the rest: the amount to refund as its
+    selling price (in Naira, and as typed in the original's pricing currency),
+    who it is for (copied from the original), and the supporting document as
+    its evidence. Refunds stay out of the transaction totals."""
+
+    class Method(models.TextChoices):
+        # A credit client's refund goes back on its balance, or is transferred;
+        # a cash client's is always transferred.
+        CREDIT_NOTE = 'credit_note', 'Credit note'
+        TRANSFER = 'transfer', 'Transfer'
+
+    class PayoutStatus(models.TextChoices):
+        NONE = '', 'None'
+        AWAITING = 'awaiting', 'Awaiting payout'
+        PAID_OUT = 'paid_out', 'Paid out'
+
+    request = models.OneToOneField(ServiceRequest, on_delete=models.CASCADE, primary_key=True, related_name='refund')
+    original = models.ForeignKey(ServiceRequest, on_delete=models.PROTECT, related_name='refunds')
+    payee_name = models.CharField(max_length=200)
+    payment_purpose = models.CharField(max_length=300)
+    # Typed in the refund's currency (the original's pricing currency), all optional.
+    vendor_refund = models.DecimalField(**MONEY, null=True, blank=True)
+    cancellation_charge = models.DecimalField(**MONEY, null=True, blank=True)
+    service_charge = models.DecimalField(**MONEY, null=True, blank=True)
+    reason = models.TextField()
+    client_approval = models.BooleanField()
+    method = models.CharField(max_length=20, choices=Method.choices)
+    # The recipient's bank, for a transfer.
+    bank_name = models.CharField(max_length=100, blank=True)
+    account_number = models.CharField(max_length=10, blank=True)
+    account_name = models.CharField(max_length=200, blank=True)
+    # A credit note: given back on the client's balance when the ED approved it.
+    credit_restored = models.BooleanField(default=False)
+    # A transfer: Tourism Accounts marks it paid out, with the proof.
+    payout_status = models.CharField(max_length=20, choices=PayoutStatus.choices, blank=True, default='')
+    paid_out_at = models.DateTimeField(null=True, blank=True)
+    paid_out_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name='+',
+    )
+    payout_key = models.CharField(max_length=500, blank=True)
+    payout_name = models.CharField(max_length=255, blank=True)
+    payout_type = models.CharField(max_length=100, blank=True)
+    payout_size = models.PositiveIntegerField(null=True, blank=True)
+
+    def __str__(self):
+        return f'Refund of {self.original.reference}'
+
+
 class PnrClaim(models.Model):
     """A PNR held by a live request (a ticket, or a flight in a package). One
     row per PNR, so two live requests can never share one; the row goes when
@@ -404,6 +515,9 @@ class ApprovalDecision(CreatedAtModel):
     class Decision(models.TextChoices):
         APPROVED = 'approved', 'Approved'
         REJECTED = 'rejected', 'Rejected'
+        # Refunds: Internal Control sent it back to its submitter (stage G).
+        # Internal Control's recommendation is APPROVED at the stage `recommend`.
+        SENT_BACK = 'sent_back', 'Sent back'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     request = models.ForeignKey(ServiceRequest, on_delete=models.CASCADE, related_name='decisions')
@@ -435,6 +549,26 @@ class RequestEvent(CreatedAtModel):
         VOIDED = 'voided', 'Voided'
         # A comment (`note`). Comments cannot be changed or removed.
         COMMENTED = 'commented', 'Commented'
+        # Edit after review: asked (reason in `note`), granted, declined (reason
+        # in `note`), and the edit itself (its `changes`).
+        EDIT_REQUESTED = 'edit_requested', 'Edit requested'
+        EDIT_GRANTED = 'edit_granted', 'Edit granted'
+        EDIT_DECLINED = 'edit_declined', 'Edit declined'
+        EDITED = 'edited', 'Edited after review'
+        # Later payments (stage F): asked (optional note), granted, declined
+        # (reason in `note`), and the payment recorded (described in `note`).
+        PAYMENT_REQUESTED = 'payment_requested', 'Asked to add a payment'
+        PAYMENT_GRANTED = 'payment_granted', 'Payment granted'
+        PAYMENT_DECLINED = 'payment_declined', 'Payment declined'
+        PAYMENT_ADDED = 'payment_added', 'Payment added'
+        # Refunds (stage G): Internal Control recommends it to the ED or sends
+        # it back (note), and Tourism Accounts pays a transfer out.
+        RECOMMENDED = 'recommended', 'Recommended to the ED'
+        SENT_BACK = 'sent_back', 'Sent back'
+        PAID_OUT = 'paid_out', 'Paid out'
+        # On the refunded transaction: a refund of it asked for, and approved.
+        REFUND_REQUESTED = 'refund_requested', 'Refund requested'
+        REFUND_APPROVED = 'refund_approved', 'Refund approved'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     request = models.ForeignKey(ServiceRequest, on_delete=models.CASCADE, related_name='events')
@@ -476,3 +610,28 @@ class ReferenceCounter(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['service', 'year'], name='reference_counter_unique')]
+
+
+class RequestPayment(CreatedAtModel):
+    """A payment received after submission (stage F): recorded by the
+    submitter once the head of Operations granted it, with its proof. The
+    payment made at submission stays on the request (amount_paid)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    request = models.ForeignKey(ServiceRequest, on_delete=models.PROTECT, related_name='payments')
+    # In Naira; in another currency, that currency, its rate and the amount as typed.
+    amount = models.DecimalField(**MONEY)
+    currency = models.CharField(max_length=3, blank=True, default='')
+    rate = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True)
+    foreign_amount = models.DecimalField(**MONEY, null=True, blank=True)
+    evidence_key = models.CharField(max_length=500, unique=True)
+    evidence_name = models.CharField(max_length=255)
+    evidence_type = models.CharField(max_length=100)
+    evidence_size = models.PositiveIntegerField()
+    recorded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='+')
+
+    class Meta:
+        ordering = ['created_at']
+
+    def __str__(self):
+        return f'{self.request.reference} payment {self.amount}'

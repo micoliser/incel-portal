@@ -182,7 +182,7 @@ test.describe("service requests for a submitter", () => {
     await expectStep(page, "Payment");
     await field(body, "Amount received").fill("90000");
     await continueButton(page).click();
-    await expect(body.getByText(/Cash requests must be paid in full/)).toBeVisible();
+    await expect(body.getByText("Say why the client paid less than the selling price.")).toBeVisible();
     await expect(body.getByText("Attach the payment evidence (an image or a PDF).").first()).toBeVisible();
   });
 
@@ -223,7 +223,7 @@ test.describe("service requests for a submitter", () => {
     await field(body, "Amount received").fill("1400000");
     await page.locator("#ticket-evidence").setInputFiles(PDF);
     await continueButton(page).click();
-    await expect(body.getByText(/Cash requests must be paid in full/)).toBeVisible();
+    await expect(body.getByText("Say why the client paid less than the selling price.")).toBeVisible();
     await field(body, "Amount received").fill("1425000");
     await continueButton(page).click();
 
@@ -431,6 +431,256 @@ test.describe("comments, same-day voids and overpayments", () => {
     await page.goto("/service-requests/requests");
     await main(page).getByRole("textbox", { name: "Search requests" }).fill(pnr);
     await expect(main(page).getByText("Voided", { exact: true })).toBeVisible();
+  });
+});
+
+test.describe("editing a reviewed transaction", () => {
+  test.use({ role: "peer" });
+
+  test("the submitter asks, the head of Operations declines then grants, and the edit is reviewed again", async ({ page, browser }) => {
+    const pnr = uniquePnr();
+    await submitCash(page, { pnr, selling: "60000", cost: "55000" });
+    const url = page.url();
+    const reference = (await main(page).getByText(/^TKT-\d{4}-\d{5}$/).textContent())!;
+    const body = main(page);
+    // Not reviewed yet: the reviewer asks for changes instead.
+    await expect(body.getByRole("button", { name: "Ask to edit" })).toHaveCount(0);
+
+    const reviewer = await pageAs(browser, "supervisor");
+    await reviewer.goto(url);
+    await main(reviewer).getByRole("button", { name: "Mark reviewed" }).click();
+    await expectToast(reviewer, "Marked reviewed.");
+
+    // The submitter asks, with a reason.
+    await page.reload();
+    await body.getByRole("button", { name: "Ask to edit" }).click();
+    const ask = page.getByRole("dialog", { name: "Ask to edit" });
+    await ask.getByRole("button", { name: "Ask" }).click();
+    await expect(ask.getByText("Give a reason.")).toBeVisible();
+    await ask.getByRole("textbox", { name: "Reason" }).fill("The vendor charged less than booked.");
+    await ask.getByRole("button", { name: "Ask" }).click();
+    await expect(body.getByText("Edit requested", { exact: true }).first()).toBeVisible();
+    await expect(body.getByText("The head of Operations grants or declines it.")).toBeVisible();
+
+    // The head of Operations finds it with the filter, and declines with a reason.
+    await reviewer.goto("/service-requests/requests");
+    await choose(reviewer, main(reviewer).getByRole("combobox", { name: "Filter by review" }), "Edit requested");
+    await main(reviewer).getByRole("row").filter({ hasText: reference }).getByRole("link").click();
+    await expect(reviewer).toHaveURL(url);
+    await main(reviewer).getByRole("button", { name: "Decline" }).click();
+    const decline = reviewer.getByRole("dialog", { name: "Decline the edit" });
+    await decline.getByRole("textbox", { name: "Reason" }).fill("Attach the vendor's invoice first.");
+    await decline.getByRole("button", { name: "Decline" }).click();
+    await expectToast(reviewer, "Edit declined.");
+    await expect(main(reviewer).getByText(`${USERS.supervisor.name} declined the edit`)).toBeVisible();
+
+    // Asked again, then granted.
+    await page.reload();
+    await body.getByRole("button", { name: "Ask to edit" }).click();
+    await ask.getByRole("textbox", { name: "Reason" }).fill("Invoice attached: the cost is 54,000.");
+    await ask.getByRole("button", { name: "Ask" }).click();
+    await reviewer.reload();
+    await main(reviewer).getByRole("button", { name: "Grant edit" }).click();
+    await expectToast(reviewer, "Edit granted. The submitter is told.");
+
+    // One round of changes, through the same form.
+    await page.reload();
+    await expect(body.getByText("Edit granted", { exact: true }).first()).toBeVisible();
+    await body.getByRole("link", { name: "Make the changes" }).click();
+    await expect(body.getByRole("heading", { level: 1 })).toHaveText(`Change ${reference}`);
+    await expect(body.getByText("Invoice attached: the cost is 54,000.")).toBeVisible();
+    await body.getByRole("button", { name: "Change Pricing" }).click();
+    await field(body, "Cost price").fill("54000");
+    await continueButton(page).click();
+    await expectStep(page, "Payment");
+    await continueButton(page).click();
+    await body.getByRole("button", { name: "Resubmit" }).click();
+    await expect(page).toHaveURL(url);
+    await expect(body.getByText(`${USERS.peer.name} edited it after its review`)).toBeVisible();
+    await expect(body.getByText("Awaiting review", { exact: true })).toBeVisible();
+    await expect(body.getByRole("button", { name: "Ask to edit" })).toHaveCount(0);
+
+    // Back to the head of Operations for review.
+    await reviewer.reload();
+    await main(reviewer).getByRole("button", { name: "Mark reviewed" }).click();
+    await expectToast(reviewer, "Marked reviewed.");
+    await reviewer.close();
+  });
+});
+
+test.describe("part payments", () => {
+  test.use({ role: "peer" });
+
+  test("a part payment is approved, then the rest is added with its proof once granted", async ({ page, browser }) => {
+    await fakeStorage(page);
+    await start(page, "Cash");
+    await field(main(page), "Client name").fill("AFRIWINGS");
+    await continueButton(page).click();
+    await fillFlightAndPricing(page, { pnr: uniquePnr(), selling: "60000", cost: "55000" });
+    const body = main(page);
+    await field(body, "Amount received").fill("20000");
+    await expect(body.getByText(/A part payment: ₦40,000\.00 still owed/)).toBeVisible();
+    await page.locator("#ticket-evidence").setInputFiles(PDF);
+    await continueButton(page).click();
+    await expect(body.getByText("Say why the client paid less than the selling price.")).toBeVisible();
+    await field(body, "Why the client paid less").fill("Balance due on arrival.");
+    await continueButton(page).click();
+    await expectStep(page, "Review & submit");
+    await expect(body.getByText("Part paid: this goes for approval when you submit.")).toBeVisible();
+    await body.getByRole("button", { name: "Submit for approval" }).click();
+    await expect(page).toHaveURL(/\/service-requests\/requests\/[0-9a-f-]{36}$/);
+    const url = page.url();
+    await expect(body.getByText("Pending first approval")).toBeVisible();
+    await expect(body.getByText(/Part paid: ₦40,000\.00 still owed/)).toBeVisible();
+    await expect(body.getByText("Balance due on arrival.").first()).toBeVisible();
+
+    // A first approver, then the ED.
+    const supervisor = await pageAs(browser, "supervisor");
+    await supervisor.goto(url);
+    await main(supervisor).getByRole("button", { name: "Give first approval" }).click();
+    await supervisor.getByRole("dialog", { name: "Give the first approval?" }).getByRole("button", { name: "Give first approval" }).click();
+    await expect(main(supervisor).getByText("Waiting for the ED's final approval")).toBeVisible();
+    const director = await pageAs(browser, "director");
+    await director.goto(url);
+    await main(director).getByRole("button", { name: "Give final approval" }).click();
+    const finalDialog = director.getByRole("dialog", { name: "Give the final approval?" });
+    await expect(finalDialog).toContainText("part paid");
+    await finalDialog.getByRole("button", { name: "Give final approval" }).click();
+    await expect(main(director).getByText("Approved", { exact: true }).first()).toBeVisible();
+    await director.close();
+
+    // Reviewed; the submitter asks to add the rest, and the head of Operations grants it.
+    await supervisor.reload();
+    await main(supervisor).getByRole("button", { name: "Mark reviewed" }).click();
+    await expectToast(supervisor, "Marked reviewed.");
+    await page.reload();
+    await expect(body.getByText("Partially paid", { exact: true })).toBeVisible();
+    await expect(body.getByText("Still owed:")).toBeVisible();
+    await body.getByRole("button", { name: "Ask to add a payment" }).click();
+    const ask = page.getByRole("dialog", { name: "Ask to add a payment" });
+    await ask.getByRole("textbox", { name: "Note (optional)" }).fill("The client transferred the rest today.");
+    await ask.getByRole("button", { name: "Ask" }).click();
+    await expectToast(page, "Asked the head of Operations.");
+    await supervisor.reload();
+    await expect(main(supervisor).getByText(`${USERS.peer.name} asked to add a payment to this transaction`)).toBeVisible();
+    await main(supervisor).getByRole("button", { name: "Grant payment" }).click();
+    await expectToast(supervisor, "Payment granted. The submitter is told.");
+
+    // The payment, with its proof: checked, uploaded, saved.
+    await page.reload();
+    await body.getByRole("button", { name: "Add payment" }).click();
+    const add = page.getByRole("dialog", { name: "Add a payment" });
+    await expect(add.getByText(/₦40,000\.00 is still owed/)).toBeVisible();
+    await add.getByRole("button", { name: "Add payment" }).click();
+    await expect(add.getByText("Enter the amount received.")).toBeVisible();
+    await add.getByRole("textbox", { name: /^Amount received/ }).fill("40000");
+    const before = uploads.length;
+    await add.locator('input[type="file"]').setInputFiles(PDF);
+    expect(uploads.length).toBe(before); // choosing the file uploads nothing
+    await add.getByRole("button", { name: "Add payment" }).click();
+    await expectToast(page, "Payment added. It goes back for review.");
+    expect(uploads.length).toBe(before + 1);
+    await expect(body.getByText("Paid in full.", { exact: true })).toBeVisible();
+    await expect(body.getByText(`${USERS.peer.name} added a payment`)).toBeVisible();
+    await expect(body.getByText("₦40,000.00 received. Paid in full.")).toBeVisible();
+    await expect(body.getByText("Awaiting review", { exact: true })).toBeVisible();
+
+    // Back to the head of Operations for review.
+    await supervisor.reload();
+    await main(supervisor).getByRole("button", { name: "Mark reviewed" }).click();
+    await expectToast(supervisor, "Marked reviewed.");
+    await supervisor.close();
+  });
+});
+
+test.describe("refunds", () => {
+  test.use({ role: "peer" });
+
+  test("a transfer refund: first approval, Internal Control, the ED, then Accounts pays it out", async ({ page, browser }) => {
+    await submitCash(page, { pnr: uniquePnr(), selling: "50000", cost: "45000" });
+    const originalUrl = page.url();
+    const body = main(page);
+
+    // The form starts from the transaction, with what can be refunded.
+    await body.getByRole("link", { name: "Request a refund" }).click();
+    await expect(page).toHaveURL(/\/service-requests\/refunds\/new\?from=/);
+    await expect(body.getByText("Can still be refunded")).toBeVisible();
+    await expect(body.getByText("₦50,000.00").first()).toBeVisible();
+    await expect(field(body, "Payee name")).toHaveValue("AFRIWINGS");
+    await body.getByRole("button", { name: "Send for approval" }).click();
+    await expect(body.getByText("Enter the amount to refund.")).toBeVisible();
+    await expect(body.getByText("Say whether the client approved this refund.")).toBeVisible();
+    await expect(body.getByText("Enter the 10-digit account number.")).toBeVisible();
+    await expect(body.getByText("Attach the supporting document (an image or a PDF).")).toBeVisible();
+
+    // More than was paid is refused by the server, before anything is uploaded.
+    await field(body, "Amount to refund").fill("60000");
+    await field(body, "Reason").fill("Flight cancelled by the client.");
+    await body.getByRole("radio", { name: "Yes" }).click();
+    await field(body, "Bank").fill("GTBank");
+    await field(body, "Account number").fill("0123456789");
+    await field(body, "Account name").fill("Afriwings Ltd");
+    const before = uploads.length;
+    await page.locator("#ticket-evidence").setInputFiles(PDF);
+    await body.getByRole("button", { name: "Send for approval" }).click();
+    await expect(body.getByText(/more than the client paid/)).toBeVisible();
+    expect(uploads.length).toBe(before);
+    await field(body, "Amount to refund").fill("20000");
+    await body.getByRole("button", { name: "Send for approval" }).click();
+    await expect(page).toHaveURL(/\/service-requests\/requests\/[0-9a-f-]{36}$/);
+    expect(uploads.length).toBe(before + 1);
+    const url = page.url();
+    await expect(body.getByText("Pending first approval")).toBeVisible();
+    await expect(body.getByRole("link", { name: /^Open [A-Z]+-/ })).toBeVisible();
+
+    // A first approver; then Internal Control. The ED cannot see it yet.
+    const supervisor = await pageAs(browser, "supervisor");
+    await supervisor.goto(url);
+    await main(supervisor).getByRole("button", { name: "Give first approval" }).click();
+    await supervisor.getByRole("dialog", { name: "Give the first approval?" }).getByRole("button", { name: "Give first approval" }).click();
+    await expect(main(supervisor).getByText("Waiting for Internal Control")).toBeVisible();
+    await supervisor.close();
+    const director = await pageAs(browser, "director");
+    await director.goto(url);
+    await expect(main(director).getByText("Request not available")).toBeVisible();
+
+    const control = await pageAs(browser, "hrmanager");
+    await control.goto(url);
+    await main(control).getByRole("button", { name: "Recommend to the ED" }).click();
+    const recommend = control.getByRole("dialog", { name: "Recommend this refund to the ED" });
+    await recommend.getByRole("button", { name: "Recommend" }).click();
+    await expect(recommend.getByText("Add a comment for the ED.")).toBeVisible();
+    await recommend.getByRole("textbox", { name: "Comment" }).fill("Checked against the airline's refund notice.");
+    await recommend.getByRole("button", { name: "Recommend" }).click();
+    await expectToast(control, "Recommended to the ED.");
+    await control.close();
+
+    // The ED approves; Accounts is asked to pay it out.
+    await director.goto(url);
+    await main(director).getByRole("button", { name: "Give final approval" }).click();
+    const finalDialog = director.getByRole("dialog", { name: "Give the final approval?" });
+    await expect(finalDialog).toContainText("Tourism Accounts is then asked to transfer ₦20,000.00 to Afriwings Ltd");
+    await finalDialog.getByRole("button", { name: "Give final approval" }).click();
+    await expect(main(director).getByText("Approved: waiting to be paid out")).toBeVisible();
+    await director.close();
+
+    const accounts = await pageAs(browser, "warehouse");
+    await fakeStorage(accounts);
+    await accounts.goto(url);
+    await main(accounts).getByRole("button", { name: "Mark paid out" }).click();
+    const payout = accounts.getByRole("dialog", { name: "Mark the refund paid out" });
+    await payout.getByRole("button", { name: "Mark paid out" }).click();
+    await expect(payout.getByText("Attach the proof of the transfer (an image or a PDF).")).toBeVisible();
+    await payout.locator('input[type="file"]').setInputFiles(PDF);
+    await payout.getByRole("button", { name: "Mark paid out" }).click();
+    await expectToast(accounts, "Marked paid out. The submitter is told.");
+    await expect(main(accounts).getByText("Proof of payout", { exact: false })).toBeVisible();
+    await accounts.close();
+
+    // The transaction shows it is partly refunded, with the refund listed.
+    await page.goto(originalUrl);
+    await expect(body.getByText("Partly refunded", { exact: true })).toBeVisible();
+    await expect(body.getByRole("heading", { name: "Refunds (1)" })).toBeVisible();
   });
 });
 

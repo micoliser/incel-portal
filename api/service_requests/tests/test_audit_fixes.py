@@ -235,6 +235,18 @@ class SetupCheckTests(RequestTestBase):
         super().setUp()
         self.accounts.credit_client_access = Unit.CreditClientAccess.MANAGE
         self.accounts.save()
+        # Refunds involve the same people as tickets, plus Internal Control (as migration 0019 sets up).
+        for row in list(Audience.objects.filter(service='ticket')):
+            Audience.objects.create(
+                service='refund', purpose=row.purpose, kind=row.kind,
+                unit=row.unit, department=row.department, role=row.role,
+            )
+        Audience.objects.create(service='refund', purpose='recommend', kind='unit_members', unit=self.tic)
+
+    def test_fails_without_internal_control_for_refunds(self):
+        Audience.objects.filter(service='refund', purpose='recommend').delete()
+        with self.assertRaises(CommandError):
+            call_command('check_service_requests_setup', stdout=io.StringIO())
 
     def test_passes_when_everyone_is_there(self):
         out = io.StringIO()
@@ -247,6 +259,8 @@ class SetupCheckTests(RequestTestBase):
             call_command('check_service_requests_setup', stdout=io.StringIO())
 
     def test_warns_about_an_inactive_unit(self):
+        # Someone else can still recommend refunds, so this is a warning only.
+        Audience.objects.create(service='refund', purpose='recommend', kind='unit_members', unit=self.accounts)
         self.tic.is_active = False
         self.tic.save()
         out = io.StringIO()

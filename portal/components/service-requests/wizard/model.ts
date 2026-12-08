@@ -12,7 +12,7 @@ import {
   type PartyType,
   type ComponentKind,
   type PaymentType,
-  type ServiceKind,
+  type WizardService,
   type ServiceRequestDetail,
 } from "@/lib/api/service-requests";
 
@@ -32,7 +32,7 @@ export type StepId = (typeof STEPS)[number]["id"];
 export type Step = { id: StepId; label: string; short: string };
 
 /** The third step is the service's own: its name follows the service. */
-const DETAILS_STEP: Record<ServiceKind, { label: string; short: string }> = {
+const DETAILS_STEP: Record<WizardService, { label: string; short: string }> = {
   ticket: { label: "Passengers & flight", short: "Flight" },
   visa: { label: "Applicants & visa", short: "Visa" },
   hotel: { label: "Guests & hotel", short: "Hotel" },
@@ -40,7 +40,7 @@ const DETAILS_STEP: Record<ServiceKind, { label: string; short: string }> = {
   travel_package: { label: "Package", short: "Package" },
 };
 
-export function stepsFor(service: ServiceKind): Step[] {
+export function stepsFor(service: WizardService): Step[] {
   return STEPS.map((step) => {
     if (step.id === "details") return { id: step.id, ...DETAILS_STEP[service] };
     // A package's prices are its components', so its pricing step is where they are added.
@@ -50,7 +50,7 @@ export function stepsFor(service: ServiceKind): Step[] {
 }
 
 /** The services to choose from on the first step, with a line each. */
-export const SERVICE_CHOICES: Array<{ service: ServiceKind; text: string }> = [
+export const SERVICE_CHOICES: Array<{ service: WizardService; text: string }> = [
   { service: "ticket", text: "A flight ticket for a client or an affiliate." },
   { service: "visa", text: "A visa application for one or more applicants." },
   { service: "hotel", text: "A hotel stay for one or more guests." },
@@ -60,7 +60,7 @@ export const SERVICE_CHOICES: Array<{ service: ServiceKind; text: string }> = [
 
 /** The list of people each service names, one per line. */
 export const PEOPLE: Partial<
-  Record<ServiceKind, { field: "passengers" | "applicants" | "guests" | "travellers"; one: string; many: string }>
+  Record<WizardService, { field: "passengers" | "applicants" | "guests" | "travellers"; one: string; many: string }>
 > = {
   ticket: { field: "passengers", one: "Passenger", many: "Passengers" },
   visa: { field: "applicants", one: "Applicant", many: "Applicants" },
@@ -69,7 +69,7 @@ export const PEOPLE: Partial<
 };
 
 export type TicketValues = {
-  service: ServiceKind;
+  service: WizardService;
   payment_type: PaymentType | null;
   client: CreditClient | null;
   party_type: PartyType;
@@ -132,6 +132,8 @@ export type TicketValues = {
   evidence: Evidence | null;
   /** A file chosen now. It stays in the browser and is uploaded only when the request is submitted. */
   evidence_file: File | null;
+  /** Cash received below the selling price (nothing included): why. It then needs the approvals. */
+  part_payment_reason: string;
   confirm_zero_revenue: boolean;
 };
 
@@ -188,10 +190,11 @@ export const EMPTY_VALUES: TicketValues = {
   amount_paid: "",
   evidence: null,
   evidence_file: null,
+  part_payment_reason: "",
   confirm_zero_revenue: false,
 };
 
-export function emptyValues(service: ServiceKind): TicketValues {
+export function emptyValues(service: WizardService): TicketValues {
   return { ...EMPTY_VALUES, service };
 }
 
@@ -211,7 +214,8 @@ export function valuesFrom(request: ServiceRequestDetail, client: CreditClient |
   const typed = (fx: boolean, foreign: string | null | undefined, local: string | null | undefined) => text(fx ? foreign : local);
   return {
     ...EMPTY_VALUES,
-    service: request.service,
+    // Refunds have their own form and never reach the wizard.
+    service: request.service === "refund" ? "ticket" : request.service,
     payment_type: request.payment_type,
     client,
     party_type: request.party_type,
@@ -263,6 +267,7 @@ export function valuesFrom(request: ServiceRequestDetail, client: CreditClient |
     payment_rate: text(request.payment_rate),
     amount_paid: typed(paymentFx, request.foreign_amount_paid, request.amount_paid),
     evidence: request.evidence,
+    part_payment_reason: request.part_payment_reason,
   };
 }
 
@@ -587,6 +592,12 @@ export type Figures = {
   paidNaira: number | null;
   /** The amount received is less than the selling price. */
   paidShort: boolean;
+  /** Cash: less than the selling price received, nothing included (a part payment needing approval). */
+  partPaid: boolean;
+  /** Cash: nothing received (no evidence needed). */
+  nothingPaid: boolean;
+  /** What is still owed once submitted, in the payment's currency when it is the pricing's, else in Naira. */
+  owed: number | null;
   requested: number | null;
   available: number | null;
   balanceAfter: number | null;
@@ -663,6 +674,15 @@ export function figures(values: TicketValues): Figures {
     paid,
     paidNaira,
     paidShort,
+    partPaid: values.payment_type === "cash" && paidShort,
+    nothingPaid: values.payment_type === "cash" && paid === 0,
+    owed: !paidShort
+      ? null
+      : currencyOf(paymentFx) === currencyOf(pricingFx) && paid !== null && selling !== null
+        ? moneyMinus(selling, paid)
+        : sellingNaira !== null && paidNaira !== null
+          ? moneyMinus(sellingNaira, paidNaira)
+          : null,
     requested,
     available,
     balanceAfter,
@@ -778,11 +798,13 @@ export function checkStep(step: StepId, values: TicketValues): Errors {
   if (step === "settlement" && values.payment_type === "cash") {
     checkFx(f.paymentFx, values.payment_rate, "payment", put);
     const paid = amount("amount_paid", "Amount received");
-    if (paid !== null && paid <= 0) errors.amount_paid = "Amount received must be more than 0.";
-    else if (paid !== null && f.paidShort) {
-      errors.amount_paid = "Cash requests must be paid in full: this is less than the selling price.";
+    if (paid !== null && paid < 0) errors.amount_paid = "Amount received cannot be negative.";
+    else if (paid !== null && f.partPaid && !values.part_payment_reason.trim()) {
+      errors.part_payment_reason = "Say why the client paid less than the selling price.";
     }
-    if (!values.evidence && !values.evidence_file) errors.evidence = "Attach the payment evidence (an image or a PDF).";
+    if (paid !== 0 && !values.evidence && !values.evidence_file) {
+      errors.evidence = "Attach the payment evidence (an image or a PDF).";
+    }
   }
 
   if (step === "review" && zeroRevenue(f) && !values.confirm_zero_revenue) {
@@ -943,5 +965,6 @@ export const FIELD_STEP: Record<string, StepId> = {
   payment_currency: "settlement",
   payment_rate: "settlement",
   evidence: "settlement",
+  part_payment_reason: "settlement",
   confirm_zero_revenue: "review",
 };

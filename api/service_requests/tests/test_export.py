@@ -106,7 +106,7 @@ class ContentTests(ExportTestBase):
         self.post(f'{cancelled["id"]}/cancel', {'reason': 'wrong'}, user=self.agent)
 
         workbook = self.workbook(self.export(start=str(TODAY)))
-        self.assertEqual(workbook.sheetnames, ['Transactions', 'Package components', 'Summary', 'Voided'])
+        self.assertEqual(workbook.sheetnames, ['Transactions', 'Package components', 'Summary', 'Voided', 'Later payments', 'Refunds'])
 
         rows = self.records(workbook['Transactions'])
         self.assertEqual([row['Reference'] for row in rows], [cash['reference'], credit['reference'], package['reference']])

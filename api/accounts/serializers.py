@@ -261,9 +261,11 @@ class MeSerializer(UserWithProfileSerializer):
         return can_export(obj, involved=self._involved(obj))
 
     def get_can_approve_requests(self, obj):
-        from service_requests.access import can_approve
+        """The Approvals page: approvers, and Internal Control for refunds to recommend."""
+        from service_requests.access import can_approve, can_recommend
 
-        return can_approve(obj, involved=self._involved(obj))
+        involved = self._involved(obj)
+        return can_approve(obj, involved=involved) or can_recommend(obj, involved=involved)
 
     def get_can_view_clients(self, obj):
         from clients.permissions import can_view_clients

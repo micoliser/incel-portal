@@ -379,6 +379,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'service_requests.tell_accounts_of_reviewed_days',
         'schedule': crontab(hour=0, minute=10),  # Daily at 00:10
     },
+    # Part payments (stage F): unpaid balances, to everyone told about them.
+    'remind-service-request-unpaid-balances': {
+        'task': 'service_requests.remind_unpaid_balances',
+        'schedule': crontab(hour=9, minute=0, day_of_week=1),  # Mondays at 09:00
+    },
 }
 
 

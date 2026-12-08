@@ -393,6 +393,8 @@ class RequestSerializer(serializers.Serializer):
     payment_currency = currency_field()
     payment_rate = rate_field()
     evidence = EvidenceSerializer(required=False, allow_null=True)
+    # Cash received below the selling price (nothing included): why (stage F).
+    part_payment_reason = serializers.CharField(required=False, allow_blank=True, max_length=1000, trim_whitespace=True)
     # "New request from this one": the cancelled request this copies.
     created_from = serializers.UUIDField(required=False, allow_null=True)
     # Check everything but save nothing. The portal does this before uploading
@@ -507,39 +509,79 @@ class RequestSerializer(serializers.Serializer):
             errors['confirm_zero_revenue'] = 'There is no profit on this transaction. Confirm to submit anyway.'
 
     def check_payment(self, data, errors, field_errors, pricing_fx, rates):
-        """Cash: the amount received (in Naira or its own currency) covers the
-        selling price, and there is proof. Credit: nothing is paid."""
+        """Cash: the amount received (in Naira or its own currency) and its
+        proof. Less than the selling price, nothing at all included, is a part
+        payment: it needs a reason (and then the approvals; stage F). Nothing
+        received needs no proof. Credit: nothing is paid."""
+        data['part_paid'] = False
         if data.get('payment_type') != ServiceRequest.PaymentType.CASH:
             data['amount_paid'] = data['foreign_amount_paid'] = data['evidence'] = None
             data['payment_currency'], data['payment_rate'] = '', None
+            data['part_payment_reason'] = ''
             return
-        fx = check_currency(data, errors, field_errors, 'payment_currency', 'payment_rate', rates=rates)
         paid = data.get('amount_paid')
+        if paid is not None and paid == 0:
+            # Nothing received: no currency and no proof.
+            data['payment_currency'], data['payment_rate'] = '', None
+            data['foreign_amount_paid'] = data['evidence'] = None
+            fx = None
+        else:
+            fx = check_currency(data, errors, field_errors, 'payment_currency', 'payment_rate', rates=rates)
+        short = False
         if paid is None:
             if 'amount_paid' not in field_errors:
-                errors['amount_paid'] = 'Amount received is required.'
-        elif paid <= 0:
-            errors['amount_paid'] = 'Amount received must be more than 0.'
+                errors['amount_paid'] = 'Amount received is required. Enter 0 if nothing has been paid yet.'
+        elif paid < 0:
+            errors['amount_paid'] = 'Amount received cannot be negative.'
         elif 'selling_price' not in errors and fx is not INVALID and pricing_fx is not INVALID:
-            same = (fx[0] if fx else None) == (pricing_fx[0] if pricing_fx else None)
+            same = paid > 0 and (fx[0] if fx else None) == (pricing_fx[0] if pricing_fx else None)
             if same:
                 selling = data.get('foreign_selling_price') if pricing_fx else data.get('selling_price')
-                short = selling is not None and paid < selling
-                received, price = money_label(paid, fx), (money_label(selling, fx) if selling is not None else '')
             else:
-                paid_naira = to_naira(paid, fx)
                 selling = data.get('selling_price')
-                short = selling is not None and paid_naira < selling
-                received = f'{money_label(paid, fx)} = {naira(paid_naira)}'
-                price = naira(selling) if selling is not None else ''
-            if short:
-                errors['amount_paid'] = (
-                    f'Amount received ({received}) is less than the selling price ({price}). '
-                    'Cash requests must be paid in full.'
-                )
-        put_naira(data, errors, fx, ['amount_paid'])
-        if not data.get('evidence') and 'evidence' not in field_errors:
+                paid = to_naira(paid, fx)
+            short = selling is not None and paid < selling
+        if paid is not None and paid > 0 or fx:
+            put_naira(data, errors, fx, ['amount_paid'])
+        if data.get('amount_paid') and not data.get('evidence') and 'evidence' not in field_errors:
             errors['evidence'] = 'Attach the payment evidence (an image or a PDF).'
+        if short:
+            data['part_paid'] = True
+            if not data.get('part_payment_reason'):
+                errors['part_payment_reason'] = (
+                    'The amount received is less than the selling price. Say why: a part payment needs a first '
+                    "approval and the ED's."
+                )
+        else:
+            data['part_payment_reason'] = ''
+
+
+class PaymentSerializer(serializers.Serializer):
+    """A later payment (stage F): its amount in Naira or another currency with
+    its own rate (a later day's), and its proof."""
+
+    amount = money()
+    currency = currency_field()
+    rate = rate_field()
+    evidence = EvidenceSerializer()
+    check_only = serializers.BooleanField(required=False, default=False)
+
+    def to_internal_value(self, data):
+        if not isinstance(data, Mapping):
+            raise serializers.ValidationError({'non_field_errors': ['Send the payment as an object.']})
+        values, field_errors = collect(self, data)
+        errors = {}
+        fx = check_currency(values, errors, field_errors, 'currency', 'rate', rates={})
+        amount = values.get('amount')
+        if amount is not None and amount <= 0:
+            errors['amount'] = 'The amount must be more than 0.'
+        elif fx is not INVALID:
+            put_naira(values, errors, fx, ['amount'])
+        for field, message in errors.items():
+            field_errors.setdefault(field, [message])
+        if field_errors:
+            raise serializers.ValidationError(field_errors)
+        return values
 
 
 class TicketRequestSerializer(RequestSerializer, TicketFields):

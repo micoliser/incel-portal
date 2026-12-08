@@ -1,9 +1,11 @@
 import { apiClient } from "@/lib/api-client";
 import type { Paginated, UserSummary } from "@/lib/api/types";
 
-export type ServiceKind = "ticket" | "visa" | "hotel" | "other_service" | "travel_package";
+export type ServiceKind = "ticket" | "visa" | "hotel" | "other_service" | "travel_package" | "refund";
+/** The services made with the request wizard (a refund has its own form). */
+export type WizardService = Exclude<ServiceKind, "refund">;
 /** What a travel package can contain: the other four services. */
-export type ComponentKind = Exclude<ServiceKind, "travel_package">;
+export type ComponentKind = Exclude<ServiceKind, "travel_package" | "refund">;
 
 export const SERVICES: Record<ServiceKind, { label: string; noun: string; endpoint: string }> = {
   ticket: { label: "Ticket", noun: "ticket", endpoint: "tickets" },
@@ -11,11 +13,13 @@ export const SERVICES: Record<ServiceKind, { label: string; noun: string; endpoi
   hotel: { label: "Hotel booking", noun: "hotel booking", endpoint: "hotels" },
   other_service: { label: "Other service", noun: "service", endpoint: "other-services" },
   travel_package: { label: "Travel package", noun: "travel package", endpoint: "travel-packages" },
+  refund: { label: "Refund", noun: "refund", endpoint: "refunds" },
 };
 
 /** Submitted is done: there is no "completed" step (removed 2026-12-07). */
 /** Voided: undone by its submitter on the day it was submitted, with no charge (not a cancel). */
-export type RequestStatus = "submitted" | "pending_approval" | "approved" | "rejected" | "cancelled" | "voided";
+/** Sent back: a refund Internal Control returned to its submitter for changes. */
+export type RequestStatus = "submitted" | "pending_approval" | "approved" | "rejected" | "cancelled" | "voided" | "sent_back";
 /** The daily review mark, separate from the status ("" = not a transaction yet, or no longer). */
 export type ReviewStatus = "" | "awaiting" | "reviewed" | "changes_requested";
 
@@ -34,6 +38,7 @@ export const STATUS_LABELS: Record<RequestStatus, string> = {
   rejected: "Rejected",
   cancelled: "Cancelled",
   voided: "Voided",
+  sent_back: "Sent back",
 };
 
 export const FOREIGN_CURRENCIES = ["USD", "AED", "GBP", "EUR"] as const;
@@ -59,7 +64,8 @@ export type ServiceRequestSummary = {
   reference: string;
   title: string;
   status: RequestStatus;
-  approval_stage: "" | "first" | "final";
+  /** Refunds pass Internal Control ("recommend") between the two approvals. */
+  approval_stage: "" | "first" | "recommend" | "final";
   payment_type: PaymentType;
   party_type: PartyType;
   client_name: string;
@@ -75,6 +81,161 @@ export type ServiceRequestSummary = {
   review_day: string | null;
   /** Cash received above the selling price: in the pricing currency when paid in it, otherwise in Naira ("NGN"). */
   excess_received: { amount: string; currency: string } | null;
+  /** Edit after review: asked for by the submitter, or granted by the head of Operations ("" = neither). */
+  edit_status: EditStatus;
+  /** Changed after Tourism Accounts closed its day. */
+  edited_after_close: boolean;
+  /** Cash only ("" for credit). */
+  payment_status: PaymentStatus;
+  /** Cash: still owed (negative: the excess received), in the pricing currency when every payment was in it, else "NGN". */
+  balance_due: { amount: string; currency: string } | null;
+  /** Its refunds the ED approved, against what the client paid ("" = none). */
+  refund_status: RefundStatus;
+  /** A refund: the transaction it refunds. */
+  refund_of: { id: string; reference: string } | null;
+};
+
+export type RefundStatus = "" | "partly_refunded" | "refunded";
+
+export const REFUND_STATUS_LABELS: Record<Exclude<RefundStatus, "">, string> = {
+  partly_refunded: "Partly refunded",
+  refunded: "Refunded",
+};
+
+export type RefundMethod = "credit_note" | "transfer";
+
+export const REFUND_METHOD_LABELS: Record<RefundMethod, string> = {
+  credit_note: "Credit note",
+  transfer: "Transfer",
+};
+
+/** A refund's own fields. Its amount is the request's selling price (and foreign_selling_price, as typed). */
+export type RefundDetails = {
+  original: {
+    id: string;
+    reference: string;
+    title: string;
+    service: ServiceKind;
+    payment_type: PaymentType;
+    first_paid_on: string;
+    pnr: string;
+    selling_price: string;
+    foreign_selling_price: string | null;
+    pricing_currency: string;
+    /** What the client paid, in the currency it is compared in ("NGN" or the pricing currency). */
+    paid: { amount: string; currency: string };
+  };
+  payee_name: string;
+  payment_purpose: string;
+  /** Typed in the refund's currency. */
+  vendor_refund: string | null;
+  cancellation_charge: string | null;
+  service_charge: string | null;
+  reason: string;
+  client_approval: boolean;
+  method: RefundMethod;
+  bank_name: string;
+  account_number: string;
+  account_name: string;
+  /** A credit note taken off what the client owes. */
+  credit_restored: boolean;
+  /** A transfer: waiting for Tourism Accounts, or paid out with proof. */
+  payout_status: "" | "awaiting" | "paid_out";
+  paid_out_at: string | null;
+  paid_out_by: UserSummary | null;
+  payout_name: string;
+};
+
+/** One refund of a transaction, on the transaction's page. */
+export type RefundSummary = {
+  id: string;
+  reference: string;
+  status: RequestStatus;
+  approval_stage: ServiceRequestSummary["approval_stage"];
+  selling_price: string;
+  foreign_selling_price: string | null;
+  pricing_currency: string;
+  created_at: string;
+};
+
+/** What a refund of a transaction starts from. Amounts compared in `compared_in` ("NGN" or the pricing currency). */
+export type RefundInfo = {
+  original: {
+    id: string;
+    reference: string;
+    title: string;
+    service: ServiceKind;
+    service_label: string;
+    payment_type: PaymentType;
+    client_name: string;
+    first_paid_on: string;
+    selling_price: string;
+    foreign_selling_price: string | null;
+    pricing_currency: string;
+    pricing_rate: string | null;
+    pnr: string;
+  };
+  /** The refund's currency: the original's pricing currency ("" for Naira). */
+  currency: string;
+  compared_in: string;
+  paid: string;
+  refunded: string;
+  refundable: string;
+  /** Why it cannot be refunded ("" when it can). */
+  refusal: string;
+  /** A credit client: what it owes now. */
+  client_owes: { amount: string; currency: string } | null;
+};
+
+export type RefundPayload = {
+  original_id: string;
+  payee_name: string;
+  payment_purpose: string;
+  /** In the refund's currency, as typed. */
+  amount: string;
+  vendor_refund: string | null;
+  cancellation_charge: string | null;
+  service_charge: string | null;
+  reason: string;
+  client_approval: boolean | null;
+  /** Credit clients choose; cash is always a transfer. */
+  method: RefundMethod | "";
+  bank_name: string;
+  account_number: string;
+  account_name: string;
+  evidence: Evidence;
+  check_only?: boolean;
+  client_token?: string;
+};
+
+export type PaymentStatus = "" | "not_paid" | "partially_paid" | "paid";
+
+export const PAYMENT_STATUS_LABELS: Record<Exclude<PaymentStatus, "">, string> = {
+  not_paid: "Not paid",
+  partially_paid: "Partially paid",
+  paid: "Paid",
+};
+
+/** A payment added after submission, with its proof. */
+export type RequestPayment = {
+  id: string;
+  /** In Naira. */
+  amount: string;
+  /** "" for Naira; otherwise the currency, its rate and the amount as typed. */
+  currency: string;
+  rate: string | null;
+  foreign_amount: string | null;
+  evidence_name: string;
+  evidence_type: string;
+  recorded_by: UserSummary;
+  created_at: string;
+};
+
+export type EditStatus = "" | "requested" | "granted";
+
+export const EDIT_LABELS: Record<Exclude<EditStatus, "">, string> = {
+  requested: "Edit requested",
+  granted: "Edit granted",
 };
 
 export type TicketDetails = {
@@ -172,8 +333,9 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
   } | null;
   decisions: {
     id: string;
-    stage: "first" | "final";
-    decision: "approved" | "rejected";
+    /** "recommend": Internal Control's check of a refund ("approved" there means recommended). */
+    stage: "first" | "recommend" | "final";
+    decision: "approved" | "rejected" | "sent_back";
     decided_by: UserSummary;
     reason: string;
     created_at: string;
@@ -186,6 +348,18 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
   reviewed_by: UserSummary | null;
   /** Tourism Accounts closed its day: nothing can change any more. */
   day_closed: boolean;
+  /** Why the submitter asked to edit it (or their note on a payment), while asked or granted. */
+  edit_reason: string;
+  /** What was asked once it was reviewed: an edit, or to add a payment. */
+  edit_kind: "" | "edit" | "payment";
+  /** Cash received below the selling price: why. */
+  part_payment_reason: string;
+  /** Payments added after submission, oldest first. */
+  payments: RequestPayment[];
+  /** A refund's own fields (null for anything else). */
+  refund: RefundDetails | null;
+  /** The transaction's refunds, newest first. */
+  refunds: RefundSummary[];
   /** Optional. A credit request has its client's, copied when it was submitted. */
   relationship_manager: UserSummary | null;
   referrer: UserSummary | null;
@@ -199,6 +373,21 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
     review: boolean;
     request_change: boolean;
     resubmit: boolean;
+    /** The submitter, once it is reviewed. */
+    request_edit: boolean;
+    /** The head of Operations, while an edit or a payment is asked for. */
+    decide_edit: boolean;
+    /** The submitter, once it is reviewed, while something is still owed. */
+    request_payment: boolean;
+    /** The submitter, once adding a payment is granted. */
+    add_payment: boolean;
+    /** Operations: start a refund of this transaction. */
+    refund: boolean;
+    /** Internal Control, on a refund after its first approval. */
+    recommend: boolean;
+    send_back: boolean;
+    /** Tourism Accounts, on an approved refund transfer. */
+    pay_out: boolean;
   };
 };
 
@@ -218,7 +407,24 @@ export type RequestEvent = {
     | "resubmitted"
     | "voided"
     /** The comment is the note. */
-    | "commented";
+    | "commented"
+    /** Edit after review: asked (reason in the note), granted, declined (reason in the note), made. */
+    | "edit_requested"
+    | "edit_granted"
+    | "edit_declined"
+    | "edited"
+    /** Later payments: asked (optional note), granted, declined (reason in the note), added (described in the note). */
+    | "payment_requested"
+    | "payment_granted"
+    | "payment_declined"
+    | "payment_added"
+    /** Refunds: Internal Control recommended (comment in the note) or sent back (reason), and the transfer paid out. */
+    | "recommended"
+    | "sent_back"
+    | "paid_out"
+    /** On the refunded transaction: a refund of it asked for, and approved. */
+    | "refund_requested"
+    | "refund_approved";
   /** A resubmission's changes: [label, old, new] as text. */
   changes: [string, string, string][] | null;
   actor: UserSummary | null;
@@ -278,6 +484,8 @@ export type RequestPayload = {
   pricing_currency?: string;
   pricing_rate?: string | null;
   amount_paid?: string | null;
+  /** Cash received below the selling price: why. */
+  part_payment_reason?: string;
   payment_currency?: string;
   payment_rate?: string | null;
   evidence?: Evidence | null;
@@ -439,6 +647,91 @@ export async function voidRequest(id: string, reason: string) {
   return response.data;
 }
 
+/** The submitter asks to edit a reviewed transaction. */
+export async function requestEdit(id: string, reason: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/request-edit`, { reason });
+  return response.data;
+}
+
+export async function grantEdit(id: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/grant-edit`);
+  return response.data;
+}
+
+export async function declineEdit(id: string, reason: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/decline-edit`, { reason });
+  return response.data;
+}
+
+/** The submitter asks to add a later payment, with an optional note. */
+export async function requestPayment(id: string, note: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/request-payment`, { note });
+  return response.data;
+}
+
+export type PaymentPayload = {
+  /** As typed, in Naira or in `currency`. */
+  amount: string;
+  currency: string;
+  rate: string | null;
+  evidence: Evidence;
+  check_only?: boolean;
+};
+
+/** Checks a later payment without saving it (before its proof is uploaded). */
+export async function checkPayment(id: string, payload: PaymentPayload) {
+  const response = await apiClient.post<{ ok: true }>(`/service-requests/${id}/payments`, { ...payload, check_only: true });
+  return response.data;
+}
+
+export async function addPayment(id: string, payload: PaymentPayload) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/payments`, payload);
+  return response.data;
+}
+
+/** What a refund of the transaction starts from (Operations only); `editing` leaves out that refund's own amount. */
+export async function fetchRefundInfo(id: string, editing?: string) {
+  const params = editing ? { editing } : undefined;
+  const response = await apiClient.get<RefundInfo>(`/service-requests/${id}/refund-info`, { params });
+  return response.data;
+}
+
+/** Checks the refund form without saving it (before the supporting document is uploaded). */
+export async function checkRefund(payload: RefundPayload, editing?: string) {
+  const path = editing ? `/service-requests/${editing}/resubmit` : "/service-requests/refunds";
+  const response = await apiClient.post<{ ok: true } | ServiceRequestDetail>(path, { ...payload, check_only: true });
+  return response.data;
+}
+
+/** A new refund, or (`editing`) the changes after Internal Control sent it back. */
+export async function submitRefund(payload: RefundPayload, editing?: string) {
+  const path = editing ? `/service-requests/${editing}/resubmit` : "/service-requests/refunds";
+  const response = await apiClient.post<ServiceRequestDetail>(path, payload);
+  return response.data;
+}
+
+/** Internal Control recommends the refund to the ED, with its comment. */
+export async function recommendRefund(id: string, note: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/recommend`, { note });
+  return response.data;
+}
+
+export async function sendBackRefund(id: string, reason: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/send-back`, { reason });
+  return response.data;
+}
+
+export async function checkPayout(id: string, evidence: Evidence) {
+  const response = await apiClient.post<{ ok: true }>(`/service-requests/${id}/pay-out`, { evidence, check_only: true });
+  return response.data;
+}
+
+/** Tourism Accounts marks a refund transfer paid out, with the proof. */
+export async function payOutRefund(id: string, evidence: Evidence) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/pay-out`, { evidence });
+  return response.data;
+}
+
 /** Comments go in the request's history. At most 2,000 characters. */
 export const MAX_COMMENT = 2000;
 
@@ -447,8 +740,11 @@ export async function addComment(id: string, text: string) {
   return response.data;
 }
 
-export async function evidenceLink(id: string) {
-  const response = await apiClient.get<{ url: string }>(`/service-requests/${id}/evidence`);
+/** A short-lived link to the payment evidence (a refund's supporting document), to a later
+ *  payment's when `payment` is given, or to a refund transfer's proof when it is "payout". */
+export async function evidenceLink(id: string, payment?: string) {
+  const params = payment === "payout" ? { payout: "true" } : payment ? { payment } : undefined;
+  const response = await apiClient.get<{ url: string }>(`/service-requests/${id}/evidence`, { params });
   return response.data.url;
 }
 

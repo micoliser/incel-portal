@@ -291,6 +291,17 @@ def build_message(action, metadata, target_type='', target_id=''):
             'SERVICE_REQUEST_RESUBMITTED': 'was changed and resubmitted',
             'SERVICE_REQUEST_VOIDED': 'was voided',
             'SERVICE_REQUEST_COMMENTED': 'was commented on',
+            'SERVICE_REQUEST_EDIT_REQUESTED': 'had an edit requested',
+            'SERVICE_REQUEST_EDIT_GRANTED': 'had an edit granted',
+            'SERVICE_REQUEST_EDIT_DECLINED': 'had an edit declined',
+            'SERVICE_REQUEST_EDITED': 'was edited after review',
+            'SERVICE_REQUEST_PAYMENT_REQUESTED': 'had a later payment asked for',
+            'SERVICE_REQUEST_PAYMENT_GRANTED': 'had a later payment granted',
+            'SERVICE_REQUEST_PAYMENT_DECLINED': 'had a later payment declined',
+            'SERVICE_REQUEST_PAYMENT_ADDED': 'had a payment added',
+            'SERVICE_REQUEST_REFUND_RECOMMENDED': 'was recommended to the ED by Internal Control',
+            'SERVICE_REQUEST_REFUND_SENT_BACK': 'was sent back by Internal Control',
+            'SERVICE_REQUEST_REFUND_PAID_OUT': 'was paid out',
         }.get(action, 'changed')
         message = f'{reference} {verb}: {_clean_text(payload.get("title"), fallback="")}'.rstrip(': ') + '.'
         moved = payload.get('utilization')

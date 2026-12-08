@@ -13,7 +13,9 @@
   changes again); Tourism Accounts is told.
 - When every transaction of a past day is reviewed, Tourism Accounts (purposes
   `close_day` and `view_reviewed`) is told once, and closes the day. That is
-  the final lock: afterwards corrections are new, linked transactions.
+  the final lock, except for an edit after review the reviewer grants
+  (services.request_edit): that transaction alone can change, then is
+  reviewed again (`locked_by_close`).
 - The review mark is separate from the status. A day's transactions are its
   requests that went through and were not cancelled or rejected since; one
   waiting for approval again after a change keeps its day and holds it open.
@@ -63,8 +65,27 @@ def _locked(service_request):
     return ServiceRequest.objects.select_for_update().get(pk=service_request.pk)
 
 
-def _refuse_if_closed(service_request):
+def locked_by_close(service_request, closed=None):
+    """Whether its day's close locks it. A closed day locks its transactions,
+    except one the reviewer let the submitter edit (stage E), until it is
+    reviewed again: granted an edit, or edited and not reviewed yet (closing
+    needs everything reviewed, so nothing else in a closed day is unreviewed)."""
+    if not (is_closed(service_request.review_day) if closed is None else closed):
+        return False
+    return (
+        service_request.edit_status != ServiceRequest.EditStatus.GRANTED
+        and service_request.review_status == Review.REVIEWED
+    )
+
+
+def refuse_if_day_closed(service_request):
+    """For what an edit grant does not reopen (cancel, void): any closed day refuses."""
     if is_closed(service_request.review_day):
+        raise Conflict(f'Tourism Accounts has closed {service_request.review_day:%d %b %Y}.')
+
+
+def _refuse_if_closed(service_request):
+    if locked_by_close(service_request):
         raise Conflict(
             f'Tourism Accounts has closed {service_request.review_day:%d %b %Y}, so this transaction can no longer '
             'be changed. Corrections are made with a new, linked transaction.'
@@ -80,8 +101,11 @@ def can_review(user, service_request):
 
 
 def can_request_change(user, service_request):
+    """Not on a refund: once the ED approves it its money may have moved, so the
+    reviewer only marks it reviewed (stage G)."""
     return (
-        service_request.status in ServiceRequest.THROUGH_STATUSES
+        service_request.service != Service.REFUND
+        and service_request.status in ServiceRequest.THROUGH_STATUSES
         and service_request.review_status in (Review.AWAITING, Review.REVIEWED)
         and access.can_review(user, service_request.service)
     )
@@ -168,6 +192,8 @@ def request_change(service_request, *, user, reason, request=None):
         if not access.can_review(user, service_request.service):
             raise PermissionDenied('Only the reviewer (the head of Operations) asks for changes.')
         _refuse_if_closed(service_request)
+        if service_request.service == Service.REFUND:
+            raise Conflict('A refund the ED approved cannot be sent back for changes. Mark it reviewed.')
         if not can_request_change(user, service_request):
             raise Conflict(
                 'Changes were already asked for on this transaction.'
@@ -343,12 +369,13 @@ def tell_accounts_of_reviewed_days():
 
 
 def remind_reviewers():
-    """5pm: anything awaiting review (any day not closed) is a reminder to the reviewers."""
+    """5pm: anything awaiting review is a reminder to the reviewers (in a closed
+    day that is only a transaction edited after its close)."""
     from .services import tell
 
     waiting = ServiceRequest.objects.filter(
         review_status=Review.AWAITING, status__in=ServiceRequest.THROUGH_STATUSES,
-    ).exclude(review_day__in=ReviewDay.objects.filter(closed_at__isnull=False).values('day'))
+    )
     count = waiting.count()
     if not count:
         return 0

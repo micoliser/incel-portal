@@ -198,9 +198,10 @@ class ValidationTests(RequestTestBase):
         response = self.submit(self.ticket(selling_price='200', cost_price='200', amount_paid='200', confirm_zero_revenue=True))
         self.assertEqual(response.status_code, 201, response.data)
 
-    def test_cash_needs_full_payment_and_evidence(self):
+    def test_cash_needs_evidence_and_a_reason_when_part_paid(self):
+        # Less than the selling price is a part payment (stage F): it needs a reason.
         details = self.errors(self.ticket(amount_paid='1000', evidence=None))
-        self.assertIn('less than the selling price', str(details['amount_paid'][0]))
+        self.assertIn('less than the selling price', str(details['part_payment_reason'][0]))
         self.assertIn('evidence', details)
         self.assertEqual(self.submit(self.ticket(amount_paid='200000')).status_code, 201)
 

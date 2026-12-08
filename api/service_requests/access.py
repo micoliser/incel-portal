@@ -4,7 +4,11 @@
 - view: may see every request of that service (so does everyone in its other
   purposes; executives with global access see every service);
 - notify: told of every request;
-- first_approval / final_approval: approve over-limit credit requests;
+- first_approval / final_approval: approve over-limit credit requests, part
+  payments and refunds;
+- recommend (refunds only): Internal Control checks a refund after its first
+  approval and recommends it to the ED, or sends it back. The ED does not see
+  a refund until then (`visible_condition`);
 - review: reviews each day's transactions (the head of Operations), and sees
   every request of the service;
 - view_reviewed: sees only requests that have been reviewed (Tourism Accounts);
@@ -123,14 +127,27 @@ def can_submit(user, service=None, *, involved=None):
 
 
 def can_approve(user, stage=None, service=None, *, involved=None):
-    """At one stage or either, for one service or (no service given) any of them."""
+    """At one stage or either, for one service or (no service given) any of
+    them. A refund's recommendation is not an approval (`can_recommend`)."""
     involved = involvement(user) if involved is None else involved
+    if stage == 'recommend':
+        return False
     purposes = {
         'first': [Audience.Purpose.FIRST_APPROVAL],
         'final': [Audience.Purpose.FINAL_APPROVAL],
     }.get(stage, [Audience.Purpose.FIRST_APPROVAL, Audience.Purpose.FINAL_APPROVAL])
     services = [service] if service else Service.values
     return any(has_purpose(user, each, *purposes, involved=involved) for each in services)
+
+
+def can_recommend(user, *, involved=None):
+    """Internal Control: recommends refunds to the ED, or sends them back."""
+    return has_purpose(user, Service.REFUND, Audience.Purpose.RECOMMEND, involved=involved)
+
+
+def can_pay_out(user, *, involved=None):
+    """Tourism Accounts (those who close days): marks refund transfers paid out."""
+    return has_purpose(user, Service.REFUND, Audience.Purpose.CLOSE_DAY, involved=involved)
 
 
 # Purposes that show only reviewed requests; every other purpose shows them all.
@@ -195,10 +212,33 @@ def visible_condition(user, *, involved=None):
     involved = involvement(user) if involved is None else involved
     full = fully_viewable_services(user, involved=involved)
     reviewed_only = [service for service in viewable_services(user, involved=involved) if service not in full]
-    condition = Q(service__in=full) | Q(submitted_by=user)
+    condition = Q(pk__in=[])
+    if Service.REFUND in full and not _sees_refunds_early(user, involved):
+        # The ED (and anyone else outside the refund roles) sees a refund once
+        # Internal Control has recommended it (stage G).
+        from .models import ApprovalDecision
+
+        full = [service for service in full if service != Service.REFUND]
+        condition = Q(service=Service.REFUND, pk__in=ApprovalDecision.objects.filter(stage='recommend').values('request_id'))
+    condition |= Q(service__in=full) | Q(submitted_by=user)
     if reviewed_only:
         condition |= Q(service__in=reviewed_only, reviewed_at__isnull=False)
+    if Service.REFUND in reviewed_only and can_pay_out(user, involved=involved):
+        # Tourism Accounts pays refund transfers out as soon as the ED approves them,
+        # and keeps seeing the ones it paid out before they are reviewed.
+        condition |= Q(service=Service.REFUND, refund__payout_status__in=('awaiting', 'paid_out'))
     return condition
+
+
+def _sees_refunds_early(user, involved):
+    """Who sees refunds before Internal Control recommends them: those who
+    submit, first-approve, recommend, review or view them. Not those who only
+    give the final approval or are told of them (the ED), nor executives
+    outside these audiences."""
+    early = [purpose for purpose in FULL_VIEW if purpose not in (
+        Audience.Purpose.FINAL_APPROVAL, Audience.Purpose.NOTIFY,
+    )]
+    return has_purpose(user, Service.REFUND, *early, involved=involved)
 
 
 def can_view_requests(user, *, involved=None):

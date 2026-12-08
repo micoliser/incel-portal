@@ -4,12 +4,14 @@ for Tourism Accounts and Internal Control (audit and reconciliation).
 Agreed at the team review of 2026-12-07: reviewed transactions only (whether or
 not their day is closed, with a "Day closed" column), up to 31 days, three
 sheets (Transactions, Package components, Summary), payment evidence by file
-name only. Each export is recorded in the audit log (views_api.py).
+name only. Since added: Voided (stage D), Later payments (stage F) and Refunds
+(stage G) sheets; refunds are left out of the transaction totals. Each export is
+recorded in the audit log (views_api.py).
 """
 
 import io
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from django.db.models import Count, Prefetch, Q
@@ -18,7 +20,8 @@ from django.utils import timezone
 from common.users import display_name
 
 from . import access
-from .models import ApprovalDecision, Audience, RequestEvent, ReviewDay, Service, ServiceRequest
+from .models import ApprovalDecision, Audience, RequestEvent, RequestPayment, ReviewDay, Service, ServiceRequest
+from . import refunds as refund_rules
 from .services import component_summary
 
 MAX_DAYS = 31
@@ -71,10 +74,12 @@ def _in_range(start, end, services):
 
 
 def transactions(start, end, services):
-    """The reviewed transactions of the days, oldest day first, with everything the sheets read."""
+    """The reviewed transactions of the days, oldest day first, with everything
+    the sheets read. Refunds have their own sheet (`refunds`)."""
     return (
         _in_range(start, end, services)
         .filter(review_status=Review.REVIEWED)
+        .exclude(service=Service.REFUND)
         .select_related(
             'client', 'relationship_manager', 'referrer', 'submitted_by', 'reviewed_by',
             'ticket', 'visa', 'hotel', 'other_service', 'package',
@@ -85,7 +90,7 @@ def transactions(start, end, services):
                 queryset=ApprovalDecision.objects.filter(decision=ApprovalDecision.Decision.APPROVED)
                 .select_related('decided_by').order_by('created_at'),
             ),
-            'components',
+            'components', 'payments',
         )
         .annotate(changes_count=Count(
             'events', filter=Q(events__action__in=[
@@ -126,6 +131,90 @@ def voided(start, end, services):
         ))
         .order_by('review_day', 'created_at')
     )
+
+
+def refunds(start, end, services):
+    """The reviewed refunds of the days (stage G): their own sheet, not in the totals."""
+    return (
+        _in_range(start, end, services)
+        .filter(review_status=Review.REVIEWED, service=Service.REFUND)
+        .select_related('client', 'submitted_by', 'reviewed_by', 'refund__original', 'refund__paid_out_by')
+        .prefetch_related(
+            Prefetch(
+                'decisions',
+                queryset=ApprovalDecision.objects.filter(decision=ApprovalDecision.Decision.APPROVED)
+                .select_related('decided_by').order_by('created_at'),
+            ),
+        )
+        .order_by('review_day', 'created_at')
+    )
+
+
+def _latest(service_request, stage):
+    """The last approval at a stage (a refund sent back is approved again)."""
+    found = None
+    for decision in service_request.decisions.all():
+        if decision.stage == stage:
+            found = decision
+    return found
+
+
+def refund_columns(closed_days):
+    closed = _closed(closed_days)
+    first = lambda sr: _latest(sr, 'first')  # noqa: E731
+    control = lambda sr: _latest(sr, 'recommend')  # noqa: E731
+    final = lambda sr: _latest(sr, 'final')  # noqa: E731
+    detail = lambda sr: sr.refund  # noqa: E731
+    original = lambda sr: sr.refund.original  # noqa: E731
+    return [
+        ('Reference', lambda sr: sr.reference, 'text'),
+        ('Day', lambda sr: sr.review_day, 'date'),
+        ('Status', lambda sr: sr.get_status_display(), 'text'),
+        ('Reviewed by', lambda sr: _name(sr.reviewed_by), 'text'),
+        ('Reviewed at', lambda sr: _local(sr.reviewed_at), 'datetime'),
+        ('Day closed', lambda sr: _yes(closed(sr)), 'text'),
+        ('Refund of', lambda sr: original(sr).reference, 'text'),
+        ('Service refunded', lambda sr: original(sr).get_service_display(), 'text'),
+        ('Related PNR', lambda sr: refund_rules.related_pnr(original(sr)), 'text'),
+        ('Date of initial payment', lambda sr: timezone.localdate(original(sr).created_at), 'date'),
+        ('Payment', lambda sr: sr.get_payment_type_display(), 'text'),
+        ('Client', lambda sr: sr.client_name, 'text'),
+        ('Client TIN', lambda sr: sr.client.tin if sr.client else '', 'text'),
+        ('Payee', lambda sr: detail(sr).payee_name, 'text'),
+        ('Payment purpose', lambda sr: detail(sr).payment_purpose, 'text'),
+        ('Original value (NGN)', lambda sr: original(sr).selling_price, 'money'),
+        ('Original value (pricing currency)', lambda sr: original(sr).foreign_selling_price, 'money'),
+        ('Paid by the client', lambda sr: refund_rules.paid(original(sr))[0], 'money'),
+        ('Paid in', lambda sr: refund_rules.paid(original(sr))[1], 'text'),
+        ('Amount to refund (NGN)', lambda sr: sr.selling_price, 'money'),
+        ('Refund currency', lambda sr: sr.pricing_currency, 'text'),
+        ('Refund rate', lambda sr: sr.pricing_rate, 'rate'),
+        ('Amount to refund (refund currency)', lambda sr: sr.foreign_selling_price, 'money'),
+        ('Airline / vendor refund (refund currency)', lambda sr: detail(sr).vendor_refund, 'money'),
+        ('Cancellation charge (refund currency)', lambda sr: detail(sr).cancellation_charge, 'money'),
+        ('Service charge (refund currency)', lambda sr: detail(sr).service_charge, 'money'),
+        ('Reason', lambda sr: detail(sr).reason, 'text'),
+        ('Client approval obtained', lambda sr: _yes(detail(sr).client_approval), 'text'),
+        ('Refund by', lambda sr: detail(sr).get_method_display(), 'text'),
+        ('Bank', lambda sr: detail(sr).bank_name, 'text'),
+        ('Account number', lambda sr: detail(sr).account_number, 'text'),
+        ('Account name', lambda sr: detail(sr).account_name, 'text'),
+        ('Credit note applied', lambda sr: _yes(detail(sr).credit_restored) if sr.client_id else '', 'text'),
+        ('Payout', lambda sr: detail(sr).get_payout_status_display() if detail(sr).payout_status else '', 'text'),
+        ('Paid out by', lambda sr: _name(detail(sr).paid_out_by), 'text'),
+        ('Paid out at', lambda sr: _local(detail(sr).paid_out_at), 'datetime'),
+        ('Payout proof file', lambda sr: detail(sr).payout_name, 'text'),
+        ('Supporting document file', lambda sr: sr.evidence_name, 'text'),
+        ('First approval by', lambda sr: _name(first(sr).decided_by) if first(sr) else '', 'text'),
+        ('First approval at', lambda sr: _local(first(sr).created_at) if first(sr) else None, 'datetime'),
+        ('Recommended by (Internal Control)', lambda sr: _name(control(sr).decided_by) if control(sr) else '', 'text'),
+        ('Recommended at', lambda sr: _local(control(sr).created_at) if control(sr) else None, 'datetime'),
+        ("Internal Control's comment", lambda sr: control(sr).reason if control(sr) else '', 'text'),
+        ('Final approval by', lambda sr: _name(final(sr).decided_by) if final(sr) else '', 'text'),
+        ('Final approval at', lambda sr: _local(final(sr).created_at) if final(sr) else None, 'datetime'),
+        ('Submitted by', lambda sr: _name(sr.submitted_by), 'text'),
+        ('Submitted at', lambda sr: _local(sr.created_at), 'datetime'),
+    ]
 
 
 def voided_columns(closed_days):
@@ -207,6 +296,44 @@ def _vendor(service_request):
     return service_request.package.primary_vendor if _has(service_request, 'package') else ''
 
 
+def _later(service_request):
+    payments = list(service_request.payments.all())
+    return sum((payment.amount for payment in payments), Decimal(0)) if payments else None
+
+
+def later_payments(start, end, services):
+    """Payments added after submission (stage F) in the days (Lagos dates),
+    on reviewed transactions: a payment shows once its transaction is reviewed again."""
+    first = timezone.make_aware(datetime.combine(start, time.min))
+    last = timezone.make_aware(datetime.combine(end + timedelta(days=1), time.min))
+    return (
+        RequestPayment.objects.filter(
+            created_at__gte=first, created_at__lt=last, request__service__in=services,
+            request__review_status=Review.REVIEWED, request__status__in=ServiceRequest.THROUGH_STATUSES,
+        )
+        .select_related('request', 'recorded_by')
+        .order_by('created_at')
+    )
+
+
+def payment_columns():
+    return [
+        ('Reference', lambda payment: payment.request.reference, 'text'),
+        ('Transaction day', lambda payment: payment.request.review_day, 'date'),
+        ('Client', lambda payment: payment.request.client_name, 'text'),
+        ('Recorded at', lambda payment: _local(payment.created_at), 'datetime'),
+        ('Recorded by', lambda payment: _name(payment.recorded_by), 'text'),
+        ('Amount (NGN)', lambda payment: payment.amount, 'money'),
+        ('Currency', lambda payment: payment.currency, 'text'),
+        ('Rate', lambda payment: payment.rate, 'rate'),
+        ('Amount (currency)', lambda payment: payment.foreign_amount, 'money'),
+        ('Payment evidence file', lambda payment: payment.evidence_name, 'text'),
+        ('Payment status now', lambda payment: payment.request.get_payment_status_display(), 'text'),
+        ('Balance due now', lambda payment: max(payment.request.balance_due, Decimal(0)), 'money'),
+        ('Balance due in', lambda payment: payment.request.balance_currency, 'text'),
+    ]
+
+
 def _closed(closed_days):
     def read(service_request):
         return closed_days.get(service_request.review_day)
@@ -230,6 +357,7 @@ def transaction_columns(closed_days):
         ('Day closed', lambda sr: _yes(closed(sr)), 'text'),
         ('Day closed by', lambda sr: _name(closed(sr).closed_by) if closed(sr) else '', 'text'),
         ('Day closed at', lambda sr: _local(closed(sr).closed_at) if closed(sr) else None, 'datetime'),
+        ('Edited after close', lambda sr: _yes(sr.edited_after_close), 'text'),
         # Party.
         ('Payment', lambda sr: sr.get_payment_type_display(), 'text'),
         ('Client or affiliate', lambda sr: sr.get_party_type_display(), 'text'),
@@ -289,7 +417,15 @@ def transaction_columns(closed_days):
         ('Amount received (payment currency)', lambda sr: sr.foreign_amount_paid, 'money'),
         ('Excess received', lambda sr: sr.excess_received[0] if sr.excess_received else None, 'money'),
         ('Excess received in', lambda sr: sr.excess_received[1] if sr.excess_received else '', 'text'),
+        # Part payments (stage F).
+        ('Payment status', lambda sr: sr.get_payment_status_display() if sr.payment_status else '', 'text'),
+        ('Why it was part paid', lambda sr: sr.part_payment_reason, 'text'),
+        ('Later payments (NGN)', lambda sr: _later(sr), 'money'),
+        ('Balance due', lambda sr: sr.balance_due if sr.balance_due and sr.balance_due > 0 else None, 'money'),
+        ('Balance due in', lambda sr: sr.balance_currency if sr.balance_due and sr.balance_due > 0 else '', 'text'),
         ('Payment evidence file', lambda sr: sr.evidence_name, 'text'),
+        # Refunds of it the ED approved (stage G; the refunds are on their own sheet).
+        ('Refund status', lambda sr: sr.get_refund_status_display() if sr.refund_status else '', 'text'),
         # Credit.
         ('Credit limit when submitted', lambda sr: sr.credit_limit_at_submit, 'money'),
         ('Credit used when submitted', lambda sr: sr.utilization_at_submit, 'money'),
@@ -442,7 +578,7 @@ def _rows(sheet, row, header, lines, kinds):
     return row + 1
 
 
-def _summary(sheet, *, start, end, items, excluded, closed_days, user, exported_at, voided_count=0):
+def _summary(sheet, *, start, end, items, excluded, closed_days, user, exported_at, voided_count=0, later=(), refunded=()):
     days = [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
     row = _heading(sheet, 1, 'Reviewed service request transactions')
     for label, value, kind in (
@@ -453,6 +589,8 @@ def _summary(sheet, *, start, end, items, excluded, closed_days, user, exported_
         ('Transactions in this file', len(items), 'int'),
         ('Left out: not reviewed yet', excluded, 'int'),
         ('Voided the day they were submitted (own sheet, not in totals)', voided_count, 'int'),
+        ('Later payments received in these days (own sheet)', len(later), 'int'),
+        ('Refunds (own sheet, not in totals)', len(refunded), 'int'),
     ):
         _put(sheet, row, 1, label)
         _put(sheet, row, 2, value, kind)
@@ -508,6 +646,24 @@ def _summary(sheet, *, start, end, items, excluded, closed_days, user, exported_
         [[len(cash), sum((item.amount_paid or Decimal(0) for item in cash), Decimal(0))]],
         ['int', 'money'],
     )
+    row = _heading(sheet, row, 'Later payments received in these days')
+    row = _rows(
+        sheet, row, ['Payments', 'Amount received (NGN)'],
+        [[len(later), sum((payment.amount for payment in later), Decimal(0))]],
+        ['int', 'money'],
+    )
+
+    by_method = defaultdict(lambda: [0, Decimal(0)])
+    for item in refunded:
+        entry = by_method[item.refund.get_method_display()]
+        entry[0] += 1
+        entry[1] += item.selling_price
+    row = _heading(sheet, row, 'Refunds')
+    row = _rows(
+        sheet, row, ['Refund by', 'Refunds', 'Amount (NGN)'],
+        [[method, count, amount] for method, (count, amount) in sorted(by_method.items())],
+        ['text', 'int', 'money'],
+    )
 
     charged = defaultdict(lambda: [0, Decimal(0)])
     for item in items:
@@ -550,12 +706,16 @@ def build(start, end, *, user, services, exported_at=None):
     _table(sheet, transaction_columns(closed_days), items)
     _table(workbook.create_sheet('Package components'), component_columns(), components)
     void_items = list(voided(start, end, services))
+    later = list(later_payments(start, end, services))
+    refunded = list(refunds(start, end, services))
     _summary(
         workbook.create_sheet('Summary'), start=start, end=end, items=items,
         excluded=left_out(start, end, services), closed_days=closed_days, user=user, exported_at=exported_at,
-        voided_count=len(void_items),
+        voided_count=len(void_items), later=later, refunded=refunded,
     )
     _table(workbook.create_sheet('Voided'), voided_columns(closed_days), void_items)
+    _table(workbook.create_sheet('Later payments'), payment_columns(), later)
+    _table(workbook.create_sheet('Refunds'), refund_columns(closed_days), refunded)
     output = io.BytesIO()
     workbook.save(output)
     return output.getvalue(), len(items)

@@ -26,6 +26,7 @@ import { CreditClientPicker } from "@/components/service-requests/credit-client-
 import { SuggestInput } from "@/components/service-requests/suggest-input";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { fieldErrors, formatMoney } from "@/lib/api/clients";
 import {
   amountOrNull,
@@ -141,7 +142,7 @@ function nairaHint(amount: number | null, fx: Fx): string | undefined {
   return value === null ? `In Naira at the ${currencyOf(fx)} rate.` : `= ${naira(value)}`;
 }
 
-function newToken() {
+export function newToken() {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
   // Older browsers and plain-http hosts: a v4-shaped id from getRandomValues.
   const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -311,8 +312,9 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
     const payment = fxFields(f.paymentFx, values.payment_rate);
     const paid = {
       amount_paid: cash ? money(values.amount_paid) : null,
-      payment_currency: cash ? payment.currency : "",
-      payment_rate: cash ? payment.rate : null,
+      payment_currency: cash && !f.nothingPaid ? payment.currency : "",
+      payment_rate: cash && !f.nothingPaid ? payment.rate : null,
+      part_payment_reason: cash && f.partPaid ? values.part_payment_reason.trim() : "",
     };
     if (values.service === "travel_package") {
       return {
@@ -404,7 +406,8 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
     setSubmitting(true);
     setServerError("");
     try {
-      const cash = values.payment_type === "cash";
+      // Nothing received: no evidence is sent or uploaded.
+      const cash = values.payment_type === "cash" && !f.nothingPaid;
       const file = cash ? values.evidence_file : null;
       // 1. Check the whole request first. A file is only described, not sent,
       //    so a request with mistakes never puts anything in storage.
@@ -472,7 +475,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
     const target = samePricing ? inCurrency(f.selling, f.pricingFx) : naira(f.sellingNaira);
     const converted = f.paymentFx && f.paidNaira !== null ? `${naira(f.paidNaira)}. ` : "";
     if (f.selling === null) return converted ? `= ${converted.trim()}` : undefined;
-    return `${converted ? `= ${converted}` : ""}At least the selling price of ${target}${samePricing ? "" : " in Naira"}.`;
+    return `${converted ? `= ${converted}` : ""}The selling price is ${target}${samePricing ? "" : " in Naira"}. Less, or 0 if nothing has been paid yet, is a part payment.`;
   };
   const err = (field: string) => errors[field];
   const invalid = (field: string) => ({
@@ -1346,8 +1349,31 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                       >
                         {text("amount_paid", { inputMode: "decimal" })}
                       </Field>
+                      {f.partPaid ? (
+                        <div className="space-y-3 rounded-lg bg-amber-500/10 px-3 py-3">
+                          <p className="flex gap-2 text-sm text-amber-900 dark:text-amber-100">
+                            <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                            {f.nothingPaid ? "Nothing received yet" : "A part payment"}
+                            {f.owed !== null
+                              ? `: ${currencyOf(f.paymentFx) === currencyOf(f.pricingFx) ? inCurrency(f.owed, f.pricingFx) : naira(f.owed)} still owed`
+                              : ""}
+                            . It needs a first approval and then the ED&apos;s. Later payments are added once it is reviewed.
+                          </p>
+                          <Field id="ticket-part_payment_reason" label="Why the client paid less" required error={err("part_payment_reason")}>
+                            <Textarea
+                              id="ticket-part_payment_reason"
+                              value={values.part_payment_reason}
+                              maxLength={1000}
+                              rows={2}
+                              onChange={(event) => set("part_payment_reason", event.target.value)}
+                              {...invalid("part_payment_reason")}
+                            />
+                          </Field>
+                        </div>
+                      ) : null}
                     </div>
                   </Group>
+                  {f.nothingPaid ? null : (
                   <Group title="Payment evidence">
                     <EvidenceDrop
                       attached={attached}
@@ -1368,6 +1394,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                       </p>
                     ) : null}
                   </Group>
+                  )}
                 </div>
               ) : values.client ? (
                 <div className="space-y-5">
@@ -1422,7 +1449,10 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                           ? [
                               ...((f.paymentFx ? [["Payment currency", rateText(f.paymentFx)]] : []) as Array<[string, string]>),
                               ["Amount received", withNaira(f.paid, f.paymentFx)],
-                              ["Evidence", attached?.name ?? "—"],
+                              ["Evidence", f.nothingPaid ? "Not needed: nothing received" : attached?.name ?? "—"],
+                              ...((f.partPaid ? [["Why the client paid less", values.part_payment_reason.trim()]] : []) as Array<
+                                [string, string]
+                              >),
                             ]
                           : [
                               ["Requested", f.requested === null || !values.client ? "—" : formatMoney(f.requested, values.client.currency)],
@@ -1453,10 +1483,14 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                   </section>
                 ))}
 
-                {f.needsApproval ? (
+                {f.needsApproval || f.partPaid ? (
                   <p className="flex gap-2 rounded-lg bg-amber-500/10 px-3 py-2.5 text-sm text-amber-900 dark:text-amber-100">
                     <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                    Over the credit limit: this goes for approval when you submit.
+                    {f.needsApproval
+                      ? "Over the credit limit: this goes for approval when you submit."
+                      : editing
+                        ? "Part paid: if more is now owed than was approved, it goes for approval again."
+                        : "Part paid: this goes for approval when you submit."}
                   </p>
                 ) : null}
                 {zeroRevenue(f) ? (
@@ -1507,7 +1541,7 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
                           ? "Saving…"
                           : "Submitting…"
                         : "Checking…"
-                    : f.needsApproval
+                    : f.needsApproval || (f.partPaid && !editing)
                       ? editing
                         ? "Resubmit for approval"
                         : "Submit for approval"

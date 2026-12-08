@@ -7,8 +7,8 @@ Django admin:
     python manage.py check_service_requests_setup --people   # and their names
 
 Exits with an error when a service has nobody active who can submit, give the
-first approval, give the final approval, review the day's transactions or
-close the day: such a service cannot be used, its over-limit credit requests
+first approval, give the final approval, review the day's transactions,
+close the day, or (refunds) recommend them as Internal Control: such a service cannot be used, its over-limit credit requests
 would wait for approval forever, or its days could never be closed. Anything that
 only makes it less useful (nobody notified, an audience naming an inactive
 unit, a unit with no supervisor, nobody to export the
@@ -67,11 +67,14 @@ class Command(BaseCommand):
             label = Service(service).label
             self.stdout.write(self.style.MIGRATE_HEADING(f'\n{label}'))
             for purpose in Audience.Purpose.values:
+                if purpose == Audience.Purpose.RECOMMEND and service != Service.REFUND:
+                    continue  # only refunds are recommended by Internal Control
                 rows = [audience for audience in audiences if audience.service == service and audience.purpose == purpose]
                 people = list(users_for(service, purpose).order_by('first_name', 'last_name', 'email'))
                 purpose_label = Audience.Purpose(purpose).label
                 line = f'  {purpose_label}: {len(people)} active {"person" if len(people) == 1 else "people"}'
-                if not people and purpose in REQUIRED:
+                required = purpose in REQUIRED or (purpose == Audience.Purpose.RECOMMEND and service == Service.REFUND)
+                if not people and required:
                     self.stdout.write(self.style.ERROR(line))
                     errors.append(f'{label}: nobody active for "{purpose_label}".')
                 elif not people:

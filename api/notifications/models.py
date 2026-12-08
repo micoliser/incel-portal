@@ -35,6 +35,17 @@ class Notification(CreatedAtModel):
         SERVICE_REQUEST_REVIEW_REMINDER = 'service_request_review_reminder', 'Service Requests Awaiting Review'
         SERVICE_REQUEST_VOIDED = 'service_request_voided', 'Service Request Voided'
         SERVICE_REQUEST_COMMENTED = 'service_request_commented', 'Service Request Comment'
+        SERVICE_REQUEST_EDIT_REQUESTED = 'service_request_edit_requested', 'Service Request Edit Requested'
+        SERVICE_REQUEST_EDIT_DECIDED = 'service_request_edit_decided', 'Service Request Edit Granted or Declined'
+        SERVICE_REQUEST_EDITED = 'service_request_edited', 'Service Request Edited After Review'
+        SERVICE_REQUEST_PAYMENT_REQUESTED = 'service_request_payment_requested', 'Service Request Payment Asked For'
+        SERVICE_REQUEST_PAYMENT_DECIDED = 'service_request_payment_decided', 'Service Request Payment Granted or Declined'
+        SERVICE_REQUEST_PAYMENT_ADDED = 'service_request_payment_added', 'Service Request Payment Added'
+        SERVICE_REQUEST_UNPAID_BALANCES = 'service_request_unpaid_balances', 'Service Request Unpaid Balances'
+        SERVICE_REQUEST_REFUND_TO_CHECK = 'service_request_refund_to_check', 'Service Request Refund To Check'
+        SERVICE_REQUEST_REFUND_SENT_BACK = 'service_request_refund_sent_back', 'Service Request Refund Sent Back'
+        SERVICE_REQUEST_REFUND_TO_PAY = 'service_request_refund_to_pay', 'Service Request Refund To Pay Out'
+        SERVICE_REQUEST_REFUND_PAID_OUT = 'service_request_refund_paid_out', 'Service Request Refund Paid Out'
 
     TYPE_CHOICES = Type.choices
     # The names the rest of the code uses (plain strings).

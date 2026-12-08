@@ -19,11 +19,14 @@ from common.params import bool_param, choice_param, date_param, int_param
 from common.storage import file_suffix, presigned_download_url, s3_client
 from common.viewsets import GenericViewSet, ListModelMixin, RetrieveModelMixin
 
-from . import access, export, review, services
-from .models import HotelDetails, OtherServiceDetails, RequestEvent, Service, ServiceRequest, TicketDetails, VisaDetails
+from . import access, export, refunds, review, services
+from .models import (
+    HotelDetails, OtherServiceDetails, RequestEvent, RequestPayment, Service, ServiceRequest, TicketDetails, VisaDetails,
+)
 from .serializers import (
     CommentSerializer,
     EvidenceUploadSerializer,
+    NoteSerializer,
     ReasonSerializer,
     RequestEventSerializer,
     ReviewAllSerializer,
@@ -31,7 +34,7 @@ from .serializers import (
     ServiceRequestDetailSerializer,
     ServiceRequestListSerializer,
 )
-from .validation import EVIDENCE_MAX_BYTES, EVIDENCE_TYPES, SERIALIZERS
+from .validation import EVIDENCE_MAX_BYTES, EVIDENCE_TYPES, SERIALIZERS, PaymentSerializer
 
 
 def _token(value):
@@ -55,12 +58,15 @@ def awaiting(user):
         for stage in ('first', 'final'):
             if access.can_approve(user, stage, service, involved=involved):
                 condition |= Q(service=service, approval_stage=stage)
+    if access.can_recommend(user, involved=involved):
+        # Internal Control's check of refunds (stage G).
+        condition |= Q(service=Service.REFUND, approval_stage='recommend')
     if not condition:
         return ServiceRequest.objects.none()
     return ServiceRequest.objects.filter(condition, status=ServiceRequest.Status.PENDING_APPROVAL).exclude(submitted_by=user)
 
 
-DETAILS = ('ticket', 'visa', 'hotel', 'other_service', 'package')
+DETAILS = ('ticket', 'visa', 'hotel', 'other_service', 'package', 'refund')
 PEOPLE = ('relationship_manager', 'referrer')
 
 
@@ -79,7 +85,7 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         visible = ServiceRequest.objects.filter(access.visible_condition(self.request.user))
         if self.action != 'list':
             # Opening or acting on a request ignores the list's filters.
-            return visible.select_related('submitted_by', 'client', *PEOPLE, *DETAILS).prefetch_related(
+            return visible.select_related('submitted_by', 'client', *PEOPLE, *DETAILS, 'refund__original').prefetch_related(
                 'decisions__decided_by', 'components',
             )
         params = self.request.query_params
@@ -120,6 +126,22 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         review_status = choice_param(params, 'review_status', {value for value in ServiceRequest.ReviewStatus.values if value})
         if review_status:
             queryset = queryset.filter(review_status=review_status)
+        edit_status = choice_param(params, 'edit_status', {value for value in ServiceRequest.EditStatus.values if value})
+        if edit_status:
+            queryset = queryset.filter(edit_status=edit_status)
+        # Cash payment status (stage F); "unpaid" is not paid or partially paid.
+        payment_status = choice_param(
+            params, 'payment_status', {*(value for value in ServiceRequest.PaymentStatus.values if value), 'unpaid'},
+        )
+        if payment_status == 'unpaid':
+            queryset = queryset.filter(payment_status__in=['not_paid', 'partially_paid'])
+        elif payment_status:
+            queryset = queryset.filter(payment_status=payment_status)
+        refund_status = choice_param(
+            params, 'refund_status', {value for value in ServiceRequest.RefundStatus.values if value},
+        )
+        if refund_status:
+            queryset = queryset.filter(refund_status=refund_status)
         for person in ('relationship_manager', 'referrer'):
             person_id = int_param(params, f'{person}_id')
             if person_id:
@@ -130,8 +152,10 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         return ServiceRequestDetailSerializer if self.action != 'list' else ServiceRequestListSerializer
 
     def _detail(self, obj):
-        obj = ServiceRequest.objects.select_related('submitted_by', 'client', *PEOPLE, *DETAILS).prefetch_related(
-            'decisions__decided_by', 'components',
+        obj = ServiceRequest.objects.select_related(
+            'submitted_by', 'client', *PEOPLE, *DETAILS, 'refund__original', 'refund__paid_out_by',
+        ).prefetch_related(
+            'decisions__decided_by', 'components', 'payments__recorded_by', 'refunds__request',
         ).get(pk=obj.pk)
         return Response(ServiceRequestDetailSerializer(obj, context={'request': self.request}).data)
 
@@ -178,6 +202,74 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
     def travel_packages(self, request):
         return self._submit(request, Service.PACKAGE)
 
+    @action(detail=False, methods=['post'])
+    def refunds(self, request):
+        """A refund of a transaction that went through (stage G); `check_only`
+        checks it before the supporting document is uploaded."""
+        if not access.can_submit(request.user, Service.REFUND):
+            raise PermissionDenied('Only Tourism / Operations can make refund requests.')
+        earlier = services.submitted_with_token(request.user, _token(request.data.get('client_token')))
+        if earlier:
+            if earlier.service != Service.REFUND:
+                raise ValidationError({'client_token': ['This token belongs to another request.']})
+            return self._detail(earlier)
+        serializer = refunds.RefundSerializer(data=request.data, context={'user': request.user})
+        serializer.is_valid(raise_exception=True)
+        if serializer.validated_data.get('check_only'):
+            return Response({'ok': True})
+        created = refunds.create(serializer.validated_data, user=request.user, request=request)
+        response = self._detail(created)
+        response.status_code = 201
+        return response
+
+    @action(detail=True, methods=['get'], url_path='refund-info', url_name='refund-info')
+    def refund_info(self, request, pk=None):
+        """What a refund of this transaction starts from: what was paid, what is
+        already refunded, what is left, and why it cannot be refunded if so."""
+        if not access.can_submit(request.user, Service.REFUND):
+            raise PermissionDenied('Only Tourism / Operations can make refund requests.')
+        original = self.get_object()
+        # ?editing=<refund id>: the submitter's own refund, sent back for changes.
+        editing_id = _token(request.query_params.get('editing'))
+        editing = (
+            ServiceRequest.objects.filter(pk=editing_id, refund__original=original, submitted_by=request.user).first()
+            if editing_id else None
+        )
+        return Response(refunds.info(original, exclude=editing))
+
+    @action(detail=True, methods=['post'])
+    def recommend(self, request, pk=None):
+        """Internal Control recommends the refund to the ED, with its comment."""
+        body = CommentSerializer(data={'text': request.data.get('note', '')})
+        body.is_valid(raise_exception=True)
+        return self._detail(refunds.recommend(
+            self.get_object(), user=request.user, note=body.validated_data['text'], request=request,
+        ))
+
+    @action(detail=True, methods=['post'], url_path='send-back', url_name='send-back')
+    def send_back(self, request, pk=None):
+        """Internal Control sends the refund back to its submitter for changes."""
+        body = ReasonSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        return self._detail(refunds.send_back(
+            self.get_object(), user=request.user, reason=body.validated_data['reason'], request=request,
+        ))
+
+    @action(detail=True, methods=['post'], url_path='pay-out', url_name='pay-out')
+    def pay_out(self, request, pk=None):
+        """Tourism Accounts marks a refund transfer paid out, with the proof
+        (`check_only` checks before the proof is uploaded)."""
+        obj = self.get_object()
+        if not access.can_pay_out(request.user):
+            raise PermissionDenied('Only Tourism Accounts marks refunds paid out.')
+        if not refunds.can_pay_out(request.user, obj):
+            raise Conflict('This refund is not waiting to be paid out.')
+        body = refunds.PayoutSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        if body.validated_data.get('check_only'):
+            return Response({'ok': True})
+        return self._detail(refunds.pay_out(obj, dict(body.validated_data['evidence']), user=request.user, request=request))
+
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
         return self._detail(services.approve(self.get_object(), user=request.user, request=request))
@@ -197,8 +289,19 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         obj = self.get_object()
         if obj.submitted_by_id != request.user.pk:
             raise PermissionDenied('Only the person who submitted this request can change it.')
+        if obj.service == Service.REFUND:
+            if not refunds.can_change(request.user, obj):
+                raise Conflict('A refund can be changed only after Internal Control sends it back.')
+            serializer = refunds.RefundSerializer(data=request.data, context={'user': request.user, 'editing': obj})
+            serializer.is_valid(raise_exception=True)
+            if serializer.validated_data.get('check_only'):
+                return Response({'ok': True})
+            return self._detail(refunds.resubmit(obj, serializer.validated_data, user=request.user, request=request))
         if not services.can_resubmit(request.user, obj):
-            raise Conflict('This request can be changed only after the reviewer asks for changes.')
+            raise Conflict(
+                'This request can be changed only after the reviewer asks for changes, '
+                'or once the reviewer grants an edit you asked for.'
+            )
         serializer = SERIALIZERS[obj.service](data=request.data, context={'editing': obj})
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -238,6 +341,51 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
             services.void(self.get_object(), user=request.user, reason=body.validated_data['reason'], request=request)
         )
 
+    @action(detail=True, methods=['post'], url_path='request-edit', url_name='request-edit')
+    def request_edit(self, request, pk=None):
+        """The submitter asks to edit a reviewed transaction (its day closed or not)."""
+        body = ReasonSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        return self._detail(services.request_edit(
+            self.get_object(), user=request.user, reason=body.validated_data['reason'], request=request,
+        ))
+
+    @action(detail=True, methods=['post'], url_path='request-payment', url_name='request-payment')
+    def request_payment(self, request, pk=None):
+        """The submitter asks to add a later payment (an optional `note`)."""
+        body = NoteSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        return self._detail(services.request_payment(
+            self.get_object(), user=request.user, note=body.validated_data.get('note', ''), request=request,
+        ))
+
+    @action(detail=True, methods=['post'])
+    def payments(self, request, pk=None):
+        """Add the later payment the head of Operations granted (`check_only`
+        checks it before the proof is uploaded)."""
+        obj = self.get_object()
+        if obj.submitted_by_id != request.user.pk:
+            raise PermissionDenied('Only the person who submitted this transaction can add a payment.')
+        if not services.can_add_payment(request.user, obj):
+            raise Conflict('A payment can be added once the head of Operations grants it.')
+        serializer = PaymentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if serializer.validated_data.get('check_only'):
+            return Response({'ok': True})
+        return self._detail(services.add_payment(obj, serializer.validated_data, user=request.user, request=request))
+
+    @action(detail=True, methods=['post'], url_path='grant-edit', url_name='grant-edit')
+    def grant_edit(self, request, pk=None):
+        return self._detail(services.grant_edit(self.get_object(), user=request.user, request=request))
+
+    @action(detail=True, methods=['post'], url_path='decline-edit', url_name='decline-edit')
+    def decline_edit(self, request, pk=None):
+        body = ReasonSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        return self._detail(services.decline_edit(
+            self.get_object(), user=request.user, reason=body.validated_data['reason'], request=request,
+        ))
+
     @action(detail=True, methods=['post'])
     def comments(self, request, pk=None):
         """Anyone who can see the request may comment on it, closed days included."""
@@ -255,6 +403,22 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
     @action(detail=True, methods=['get'])
     def evidence(self, request, pk=None):
         obj = self.get_object()
+        payment_id = request.query_params.get('payment')
+        if bool_param(request.query_params, 'payout'):
+            # A refund transfer's proof (stage G).
+            details = getattr(obj, 'refund', None) if obj.service == Service.REFUND else None
+            if details is None or not details.payout_key:
+                raise ValidationError({'payout': 'This refund has no payout proof.'})
+            url = presigned_download_url(details.payout_key, file_name=details.payout_name, content_type=details.payout_type)
+            if not url:
+                raise ServiceUnavailable('The file cannot be opened right now. Please try again.')
+            return Response({'url': url})
+        if payment_id:
+            # A later payment's proof.
+            try:
+                obj = obj.payments.get(pk=UUID(payment_id))
+            except (ValueError, RequestPayment.DoesNotExist):
+                raise ValidationError({'payment': 'This payment is not on this request.'})
         if not obj.evidence_key:
             raise ValidationError({'evidence': 'This request has no payment evidence.'})
         url = presigned_download_url(obj.evidence_key, file_name=obj.evidence_name, content_type=obj.evidence_type)
@@ -357,7 +521,7 @@ class EvidenceUploadUrlView(APIView):
     throttle_scope = 'service_request_upload'
 
     def post(self, request):
-        if not access.can_submit(request.user):
+        if not access.can_submit(request.user) and not access.can_pay_out(request.user):
             raise PermissionDenied('Only Tourism / Operations can submit service requests.')
         body = EvidenceUploadSerializer(data=request.data)
         body.is_valid(raise_exception=True)

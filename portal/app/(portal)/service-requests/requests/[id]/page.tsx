@@ -29,13 +29,22 @@ import {
   X,
   Undo2,
   Eraser,
+  FilePen,
+  FileCheck,
+  FileX,
+  Banknote,
+  HandCoins,
   XCircle,
+  Undo,
+  Stamp,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { personName } from "@/components/clients/staff-picker";
+import { AddPaymentDialog } from "@/components/service-requests/add-payment-dialog";
+import { PayoutDialog } from "@/components/service-requests/payout-dialog";
 import { CreditMeter } from "@/components/service-requests/wizard/credit-meter";
-import { RequestStatusBadge, ReviewBadge } from "@/components/service-requests/status-badge";
+import { EditBadge, RefundBadge, RequestStatusBadge, ReviewBadge } from "@/components/service-requests/status-badge";
 import { PageErrorCard } from "@/components/page-error-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -55,14 +64,22 @@ import {
   addComment,
   approveRequest,
   cancelRequest,
+  declineEdit,
   evidenceLink,
   fetchRequest,
   fetchRequestHistory,
+  grantEdit,
   rejectRequest,
   requestChange,
+  requestEdit,
   MAX_COMMENT,
+  PAYMENT_STATUS_LABELS,
+  recommendRefund,
+  REFUND_METHOD_LABELS,
+  requestPayment,
   reviewRequest,
   SERVICES,
+  sendBackRefund,
   voidRequest,
   type PackageComponent,
   type RequestEvent,
@@ -86,6 +103,19 @@ const EVENT_TEXT: Record<RequestEvent["action"], string> = {
   resubmitted: "changed it and resubmitted it",
   voided: "voided it",
   commented: "commented",
+  edit_requested: "asked to edit it",
+  edit_granted: "granted the edit",
+  edit_declined: "declined the edit",
+  edited: "edited it after its review",
+  payment_requested: "asked to add a payment",
+  payment_granted: "granted adding a payment",
+  payment_declined: "declined adding a payment",
+  payment_added: "added a payment",
+  recommended: "recommended it to the ED",
+  sent_back: "sent it back for changes",
+  paid_out: "marked it paid out",
+  refund_requested: "asked for a refund of it",
+  refund_approved: "Refund approved",
 };
 const EVENT_ICON: Record<RequestEvent["action"], typeof Send> = {
   submitted: Send,
@@ -101,6 +131,19 @@ const EVENT_ICON: Record<RequestEvent["action"], typeof Send> = {
   resubmitted: Pencil,
   voided: Eraser,
   commented: MessageSquare,
+  edit_requested: FilePen,
+  edit_granted: FileCheck,
+  edit_declined: FileX,
+  edited: Pencil,
+  payment_requested: HandCoins,
+  payment_granted: FileCheck,
+  payment_declined: FileX,
+  payment_added: Banknote,
+  recommended: Stamp,
+  sent_back: Undo2,
+  paid_out: Banknote,
+  refund_requested: Undo,
+  refund_approved: Undo,
 };
 
 function when(iso: string) {
@@ -146,22 +189,46 @@ type Stage = { label: string; state: "done" | "current" | "todo" | "stopped"; wh
 /** Where the request is: submitted, the approvals it needed, then the daily review and the day's close (or where it stopped). */
 function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[] {
   const find = (action: RequestEvent["action"]) => history.find((event) => event.action === action);
-  const decided = (stage: "first" | "final") => request.decisions.find((d) => d.stage === stage);
+  // A refund Internal Control sent back starts again: only the decisions since count.
+  const lastSentBack = request.decisions.map((d) => d.decision).lastIndexOf("sent_back");
+  const round = request.decisions.slice(lastSentBack + 1);
+  const decided = (stage: "first" | "recommend" | "final") => round.find((d) => d.stage === stage);
+  const isRefund = request.service === "refund";
   const submitted = find("submitted") ?? find("sent_for_approval");
   const list: Stage[] = [
     { label: "Submitted", state: "done", who: request.submitted_by.full_name, at: submitted?.created_at ?? request.created_at },
   ];
-  const wentForApproval = Boolean(find("sent_for_approval")) || request.decisions.length > 0 || request.status === "pending_approval";
+  const wentForApproval =
+    isRefund || Boolean(find("sent_for_approval")) || request.decisions.length > 0 || request.status === "pending_approval";
   const stopped = request.status === "rejected" || request.status === "cancelled" || request.status === "voided";
 
+  if (request.status === "sent_back") {
+    const back = request.decisions[lastSentBack];
+    list.push({ label: "First approval", state: "done" });
+    list.push({ label: "Sent back", state: "stopped", who: back?.decided_by.full_name, at: back?.created_at });
+    list.push({ label: "Changes", state: "current" });
+    return list;
+  }
   if (wentForApproval) {
-    for (const [stage, label] of [
-      ["first", "First approval"],
-      ["final", "ED's approval"],
-    ] as const) {
+    const steps = isRefund
+      ? ([
+          ["first", "First approval"],
+          ["recommend", "Internal Control"],
+          ["final", "ED's approval"],
+        ] as const)
+      : ([
+          ["first", "First approval"],
+          ["final", "ED's approval"],
+        ] as const);
+    for (const [stage, label] of steps) {
       const decision = decided(stage);
       if (decision?.decision === "approved") {
-        list.push({ label, state: "done", who: decision.decided_by.full_name, at: decision.created_at });
+        list.push({
+          label: stage === "recommend" ? "Recommended" : label,
+          state: "done",
+          who: decision.decided_by.full_name,
+          at: decision.created_at,
+        });
       } else if (decision?.decision === "rejected") {
         list.push({ label: "Rejected", state: "stopped", who: decision.decided_by.full_name, at: decision.created_at });
         return list;
@@ -179,6 +246,15 @@ function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[]
     const event = find("voided");
     list.push({ label: "Voided", state: "stopped", who: event?.actor?.full_name, at: event?.created_at });
   } else if (request.status !== "rejected") {
+    if (isRefund && request.refund?.method === "transfer") {
+      const paid = request.refund.payout_status === "paid_out";
+      list.push({
+        label: paid ? "Paid out" : "Payout",
+        state: paid ? "done" : request.refund.payout_status === "awaiting" ? "current" : "todo",
+        who: request.refund.paid_out_by?.full_name,
+        at: request.refund.paid_out_at ?? undefined,
+      });
+    }
     if (request.review_status === "reviewed") {
       list.push({ label: "Reviewed", state: "done", who: request.reviewed_by?.full_name, at: request.reviewed_at ?? undefined });
     } else if (request.review_status === "changes_requested") {
@@ -482,7 +558,128 @@ function ServiceDetails({ request }: { request: ServiceRequestDetail }) {
   return null;
 }
 
-type ReasonAction = "reject" | "cancel" | "change" | "void";
+/** A refund's own figures and details, beside the transaction it refunds. */
+function RefundPanel({ request }: { request: ServiceRequestDetail }) {
+  const refund = request.refund!;
+  const original = refund.original;
+  const currency = request.pricing_currency;
+  const typed = (value: string | null) => (value === null ? "—" : currency ? formatMoney(value, currency) : naira(value));
+  return (
+    <>
+      <Panel title="Refund">
+        <p className="text-xs text-muted-foreground">Amount to refund</p>
+        <p className="mt-1 text-3xl font-semibold tracking-tight tabular-nums text-foreground">
+          {typed(request.foreign_selling_price ?? request.selling_price)}
+        </p>
+        {currency ? (
+          <p className="mt-0.5 text-xs tabular-nums text-muted-foreground">
+            {naira(request.selling_price)} at {rateText(request.pricing_rate, currency)}
+          </p>
+        ) : null}
+        <dl className="mt-6 grid gap-x-6 gap-y-5 border-t border-border pt-5 sm:grid-cols-3">
+          <Detail label="Airline / vendor refund">{typed(refund.vendor_refund)}</Detail>
+          <Detail label="Cancellation charge">{typed(refund.cancellation_charge)}</Detail>
+          <Detail label="Service charge">{typed(refund.service_charge)}</Detail>
+        </dl>
+        <dl className="mt-5 grid gap-x-6 gap-y-5 border-t border-border pt-5 sm:grid-cols-2">
+          <Detail label="Payee">{refund.payee_name}</Detail>
+          <Detail label="Payment purpose">{refund.payment_purpose}</Detail>
+          <Detail label="Client approval obtained">{refund.client_approval ? "Yes" : "No"}</Detail>
+          <Detail label="Refund by">{REFUND_METHOD_LABELS[refund.method]}</Detail>
+          {refund.method === "transfer" ? (
+            <>
+              <Detail label="Recipient bank">{refund.bank_name}</Detail>
+              <Detail label="Account">
+                <span className="font-mono tracking-wide">{refund.account_number}</span> · {refund.account_name}
+              </Detail>
+            </>
+          ) : null}
+        </dl>
+        <div className="mt-5 border-t border-border pt-5">
+          <p className="text-xs text-muted-foreground">Reason</p>
+          <p className="mt-1 text-sm text-foreground whitespace-pre-wrap break-words">{refund.reason}</p>
+        </div>
+      </Panel>
+
+      <Panel
+        title="Transaction refunded"
+        action={
+          <Link
+            href={`/service-requests/requests/${original.id}`}
+            className="text-xs text-[#0d47a1] hover:underline dark:text-[#38bdf8]"
+          >
+            Open {original.reference}
+          </Link>
+        }
+      >
+        <p className="text-sm font-medium text-foreground break-words">{original.title}</p>
+        <dl className="mt-4 grid gap-x-6 gap-y-5 sm:grid-cols-2 xl:grid-cols-4">
+          <Detail label="Reference">
+            <span className="font-mono">{original.reference}</span>
+          </Detail>
+          <Detail label="Service">{SERVICES[original.service].label}</Detail>
+          <Detail label="Date of initial payment">{original.first_paid_on ? when(original.first_paid_on) : "—"}</Detail>
+          {original.pnr ? (
+            <Detail label="PNR">
+              <span className="font-mono tracking-wide">{original.pnr}</span>
+            </Detail>
+          ) : null}
+          <Detail label="Original value">
+            {original.pricing_currency && original.foreign_selling_price !== null
+              ? `${formatMoney(original.foreign_selling_price, original.pricing_currency)} · ${naira(original.selling_price)}`
+              : naira(original.selling_price)}
+          </Detail>
+          <Detail label={original.payment_type === "credit" ? "Charged to credit" : "Paid by the client"}>
+            {formatMoney(original.paid.amount, original.paid.currency)}
+          </Detail>
+        </dl>
+      </Panel>
+    </>
+  );
+}
+
+/** A transaction's refunds, on its own page. */
+function RefundsPanel({ request }: { request: ServiceRequestDetail }) {
+  if (!request.refunds.length) return null;
+  return (
+    <Panel title={`Refunds (${request.refunds.length})`}>
+      <ul className="space-y-2">
+        {request.refunds.map((refund) => (
+          <li key={refund.id}>
+            <Link
+              href={`/service-requests/requests/${refund.id}`}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2.5 transition-colors hover:bg-muted/40"
+            >
+              <span className="min-w-0">
+                <span className="block font-mono text-sm text-foreground">{refund.reference}</span>
+                <span className="block text-xs text-muted-foreground">{when(refund.created_at)}</span>
+              </span>
+              <span className="flex items-center gap-2">
+                <span className="text-sm font-medium tabular-nums text-foreground">
+                  {refund.pricing_currency && refund.foreign_selling_price !== null
+                    ? formatMoney(refund.foreign_selling_price, refund.pricing_currency)
+                    : naira(refund.selling_price)}
+                </span>
+                <RequestStatusBadge status={refund.status} stage={refund.approval_stage} />
+              </span>
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </Panel>
+  );
+}
+
+type ReasonAction =
+  | "reject"
+  | "cancel"
+  | "change"
+  | "void"
+  | "edit"
+  | "decline_edit"
+  | "payment"
+  | "recommend"
+  | "send_back";
 
 export default function RequestDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -499,6 +696,8 @@ export default function RequestDetailPage() {
   const [historyLoading, setHistoryLoading] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
   const [comment, setComment] = useState("");
+  const [addingPayment, setAddingPayment] = useState(false);
+  const [payingOut, setPayingOut] = useState(false);
   const [commentError, setCommentError] = useState("");
 
   useEffect(() => {
@@ -550,8 +749,9 @@ export default function RequestDetailPage() {
 
   async function submitReason() {
     if (!request || !reasonFor) return;
-    if (!reason.trim()) {
-      setReasonError("Give a reason.");
+    // Asking to add a payment: the note is optional.
+    if (!reason.trim() && reasonFor !== "payment") {
+      setReasonError(reasonFor === "recommend" ? "Add a comment for the ED." : "Give a reason.");
       return;
     }
     const ok =
@@ -561,6 +761,16 @@ export default function RequestDetailPage() {
           ? await act("change", () => requestChange(request.id, reason.trim()), "Sent back to the submitter for changes.")
           : reasonFor === "void"
             ? await act("void", () => voidRequest(request.id, reason.trim()), "Transaction voided.")
+            : reasonFor === "edit"
+              ? await act("edit", () => requestEdit(request.id, reason.trim()), "Asked the head of Operations.")
+              : reasonFor === "payment"
+                ? await act("payment", () => requestPayment(request.id, reason.trim()), "Asked the head of Operations.")
+              : reasonFor === "decline_edit"
+                ? await act("decline_edit", () => declineEdit(request.id, reason.trim()), "Edit declined.")
+              : reasonFor === "recommend"
+                ? await act("recommend", () => recommendRefund(request.id, reason.trim()), "Recommended to the ED.")
+              : reasonFor === "send_back"
+                ? await act("send_back", () => sendBackRefund(request.id, reason.trim()), "Sent back to the submitter.")
             : await act("cancel", () => cancelRequest(request.id, reason.trim()), "Request cancelled.");
     if (ok) {
       setReasonFor(null);
@@ -589,11 +799,11 @@ export default function RequestDetailPage() {
     }
   }
 
-  async function openEvidence() {
+  async function openEvidence(payment?: string) {
     if (!request) return;
-    setBusy("evidence");
+    setBusy(payment ? `evidence-${payment}` : "evidence");
     try {
-      window.open(await evidenceLink(request.id), "_blank", "noopener");
+      window.open(await evidenceLink(request.id, payment), "_blank", "noopener");
     } catch (err) {
       toast.error(extractApiErrorMessage(err, "The file could not be opened."));
     } finally {
@@ -626,8 +836,16 @@ export default function RequestDetailPage() {
   const pending = request.status === "pending_approval";
   const closed = request.status === "cancelled" || request.status === "rejected" || request.status === "voided";
   const excess = request.excess_received;
+  const owed = request.balance_due && Number(request.balance_due.amount) > 0 ? request.balance_due : null;
+  const asking = request.edit_kind === "payment" ? "payment" : "edit";
   const EvidenceIcon = request.evidence?.content_type === "application/pdf" ? FileText : ImageIcon;
   const reopening = request.review_status === "reviewed";
+  const refund = request.refund;
+  const refundAmount = refund
+    ? request.pricing_currency && request.foreign_selling_price !== null
+      ? formatMoney(request.foreign_selling_price, request.pricing_currency)
+      : naira(request.selling_price)
+    : "";
 
   return (
     <div className="space-y-6 max-w-full">
@@ -646,18 +864,41 @@ export default function RequestDetailPage() {
             <span className="font-mono text-sm text-muted-foreground">{request.reference}</span>
             <RequestStatusBadge status={request.status} stage={request.approval_stage} />
             <ReviewBadge status={request.review_status} />
+            <EditBadge status={request.edit_status} edited={request.edited_after_close} />
+            <RefundBadge status={request.refund_status} />
+            {refund?.payout_status === "awaiting" ? <Badge variant="warning">Awaiting payout</Badge> : null}
+            {refund?.payout_status === "paid_out" ? <Badge variant="success">Paid out</Badge> : null}
             <Badge variant="secondary">{request.payment_type === "cash" ? "Cash" : "Credit"}</Badge>
             {request.party_type === "affiliate" ? <Badge variant="secondary">Affiliate</Badge> : null}
             {excess ? <Badge variant="warning">Overpaid</Badge> : null}
+            {request.payment_status === "not_paid" || request.payment_status === "partially_paid" ? (
+              <Badge variant="warning">{PAYMENT_STATUS_LABELS[request.payment_status]}</Badge>
+            ) : null}
           </div>
           <h1 className="mt-2 text-xl font-bold tracking-tight text-foreground text-balance break-words sm:text-2xl">
             {request.title}
           </h1>
         </div>
         <div className="flex flex-wrap gap-2 shrink-0">
+          {allowed.pay_out ? (
+            <Button onClick={() => setPayingOut(true)} disabled={busy !== null} className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
+              <Banknote className="mr-1.5 size-4" />
+              Mark paid out
+            </Button>
+          ) : null}
+          {allowed.refund ? (
+            <Button asChild variant="outline">
+              <Link href={`/service-requests/refunds/new?from=${request.id}`}>
+                <Undo className="mr-1.5 size-4" />
+                Request a refund
+              </Link>
+            </Button>
+          ) : null}
           {allowed.resubmit ? (
             <Button asChild className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
-              <Link href={`/service-requests/requests/${request.id}/edit`}>
+              <Link
+                href={refund ? `/service-requests/refunds/new?edit=${request.id}` : `/service-requests/requests/${request.id}/edit`}
+              >
                 <Pencil className="mr-1.5 size-4" />
                 Make the changes
               </Link>
@@ -685,6 +926,24 @@ export default function RequestDetailPage() {
               Cancel request
             </Button>
           ) : null}
+          {allowed.add_payment ? (
+            <Button onClick={() => setAddingPayment(true)} disabled={busy !== null} className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
+              <Banknote className="mr-1.5 size-4" />
+              Add payment
+            </Button>
+          ) : null}
+          {allowed.request_payment ? (
+            <Button variant="outline" onClick={() => setReasonFor("payment")} disabled={busy !== null}>
+              <HandCoins className="mr-1.5 size-4" />
+              Ask to add a payment
+            </Button>
+          ) : null}
+          {allowed.request_edit ? (
+            <Button variant="outline" onClick={() => setReasonFor("edit")} disabled={busy !== null}>
+              <FilePen className="mr-1.5 size-4" />
+              Ask to edit
+            </Button>
+          ) : null}
           {allowed.void ? (
             <Button variant="outline" onClick={() => setReasonFor("void")} disabled={busy !== null}>
               <Eraser className="mr-1.5 size-4" />
@@ -706,16 +965,92 @@ export default function RequestDetailPage() {
         <ProgressTrack items={stages(request, history)} />
       </div>
 
-      {pending ? (
+      {pending && refund ? (
+        <div className="flex flex-col gap-4 rounded-xl border border-amber-500/40 bg-amber-500/[0.07] p-5 md:flex-row md:items-center md:justify-between">
+          <div>
+            <p className="font-semibold text-foreground">
+              {request.approval_stage === "first"
+                ? "Waiting for the first approval"
+                : request.approval_stage === "recommend"
+                  ? "Waiting for Internal Control"
+                  : "Waiting for the ED's final approval"}
+            </p>
+            <p className="mt-1 text-sm text-foreground/80">
+              {request.approval_stage === "first"
+                ? "The Sales supervisor, the Operations supervisor or the Tourism manager approves first. Internal Control then checks it before the ED sees it."
+                : request.approval_stage === "recommend"
+                  ? "Internal Control checks the figures, then recommends the refund to the ED or sends it back for changes."
+                  : `Internal Control recommended it. The ED approves last; ${
+                      refund.method === "credit_note"
+                        ? "the amount then comes off what the client owes."
+                        : "Tourism Accounts then pays it out."
+                    }`}
+            </p>
+          </div>
+          {allowed.recommend ? (
+            <div className="flex gap-2 shrink-0">
+              <Button variant="outline" onClick={() => setReasonFor("send_back")} disabled={busy !== null}>
+                <Undo2 className="mr-1.5 size-4" />
+                Send back
+              </Button>
+              <Button onClick={() => setReasonFor("recommend")} disabled={busy !== null} className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
+                <Stamp className="mr-1.5 size-4" />
+                Recommend to the ED
+              </Button>
+            </div>
+          ) : allowed.approve ? (
+            <div className="flex gap-2 shrink-0">
+              <Button variant="outline" onClick={() => setReasonFor("reject")} disabled={busy !== null}>
+                <ShieldX className="mr-1.5 size-4" />
+                Reject
+              </Button>
+              <Button onClick={() => setConfirmApprove(true)} disabled={busy !== null} className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
+                <ShieldCheck className="mr-1.5 size-4" />
+                {request.approval_stage === "first" ? "Give first approval" : "Give final approval"}
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {request.status === "sent_back" ? (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/[0.07] p-5">
+          <p className="font-semibold text-foreground">Internal Control sent it back</p>
+          <p className="mt-1 text-sm text-foreground whitespace-pre-wrap break-words">{request.closed_reason}</p>
+          <p className="mt-2 text-sm text-foreground/80">
+            {allowed.resubmit
+              ? "Make the changes and send it again. It starts again at the first approval."
+              : "The submitter makes the changes; it then starts again at the first approval."}
+          </p>
+        </div>
+      ) : null}
+
+      {refund?.payout_status === "awaiting" ? (
+        <div className="rounded-xl border border-[#0d47a1]/25 bg-[#0d47a1]/[0.05] p-5 dark:border-[#38bdf8]/30 dark:bg-[#38bdf8]/[0.06]">
+          <p className="font-semibold text-foreground">Approved: waiting to be paid out</p>
+          <p className="mt-1 text-sm text-foreground/80">
+            Tourism Accounts transfers {refundAmount} to {refund.account_name} ({refund.bank_name}, {refund.account_number}),
+            then marks it paid out with the proof.
+          </p>
+        </div>
+      ) : null}
+
+      {pending && !refund ? (
         <div className="flex flex-col gap-4 rounded-xl border border-amber-500/40 bg-amber-500/[0.07] p-5 md:flex-row md:items-center md:justify-between">
           <div>
             <p className="font-semibold text-foreground">
               {request.approval_stage === "first" ? "Waiting for the first approval" : "Waiting for the ED's final approval"}
             </p>
             <p className="mt-1 text-sm text-foreground/80">
-              {request.approval_stage === "first"
-                ? "The Sales supervisor, the Operations supervisor or the Tourism manager approves first, then the ED."
-                : "The first approval is given. The ED approves last; the client's balance changes then."}
+              {request.payment_type === "cash"
+                ? `Part paid${owed ? `: ${formatMoney(owed.amount, owed.currency)} still owed` : ""}. ${
+                    request.approval_stage === "first"
+                      ? "The Sales supervisor, the Operations supervisor or the Tourism manager approves first, then the ED."
+                      : "The first approval is given. The ED approves last."
+                  }`
+                : request.approval_stage === "first"
+                  ? "The Sales supervisor, the Operations supervisor or the Tourism manager approves first, then the ED."
+                  : "The first approval is given. The ED approves last; the client's balance changes then."}
               {allowed.approve ? "" : ` The ${SERVICES[request.service].noun} is not started until then.`}
             </p>
           </div>
@@ -750,12 +1085,76 @@ export default function RequestDetailPage() {
         </div>
       ) : null}
 
+      {request.edit_status === "requested" ? (
+        <div className="flex flex-col gap-4 rounded-xl border border-amber-500/40 bg-amber-500/[0.07] p-5 md:flex-row md:items-center md:justify-between">
+          <div className="min-w-0">
+            <p className="font-semibold text-foreground">
+              {request.submitted_by.full_name} asked to {asking === "payment" ? "add a payment to" : "edit"} this transaction
+            </p>
+            {request.edit_reason ? (
+              <p className="mt-1 text-sm text-foreground whitespace-pre-wrap break-words">{request.edit_reason}</p>
+            ) : null}
+            <p className="mt-2 text-sm text-foreground/80">
+              {!allowed.decide_edit
+                ? "The head of Operations grants or declines it."
+                : asking === "payment"
+                  ? `${owed ? `${formatMoney(owed.amount, owed.currency)} is still owed. ` : ""}Granting lets them add one payment with its proof. It then comes back to you for review.`
+                  : "Granting allows one round of changes, checked like a new request. It then comes back to you for review."}
+            </p>
+          </div>
+          {allowed.decide_edit ? (
+            <div className="flex gap-2 shrink-0">
+              <Button variant="outline" onClick={() => setReasonFor("decline_edit")} disabled={busy !== null}>
+                <FileX className="mr-1.5 size-4" />
+                Decline
+              </Button>
+              <Button
+                onClick={() =>
+                  act(
+                    "grant_edit",
+                    () => grantEdit(request.id),
+                    asking === "payment" ? "Payment granted. The submitter is told." : "Edit granted. The submitter is told.",
+                  )
+                }
+                disabled={busy !== null}
+                className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
+              >
+                {busy === "grant_edit" ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : <FileCheck className="mr-1.5 size-4" />}
+                {asking === "payment" ? "Grant payment" : "Grant edit"}
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {request.edit_status === "granted" && asking === "payment" ? (
+        <div className="rounded-xl border border-[#0d47a1]/25 bg-[#0d47a1]/[0.05] p-5 dark:border-[#38bdf8]/30 dark:bg-[#38bdf8]/[0.06]">
+          <p className="font-semibold text-foreground">Adding a payment is granted</p>
+          <p className="mt-1 text-sm text-foreground/80">
+            {allowed.add_payment
+              ? "Add the payment with its proof. It then goes back to the head of Operations for review, and Tourism Accounts is told."
+              : "The submitter adds the payment with its proof. It then comes back for review."}
+          </p>
+        </div>
+      ) : request.edit_status === "granted" ? (
+        <div className="rounded-xl border border-[#0d47a1]/25 bg-[#0d47a1]/[0.05] p-5 dark:border-[#38bdf8]/30 dark:bg-[#38bdf8]/[0.06]">
+          <p className="font-semibold text-foreground">Edit granted</p>
+          <p className="mt-1 text-sm text-foreground whitespace-pre-wrap break-words">{request.edit_reason}</p>
+          <p className="mt-2 text-sm text-foreground/80">
+            {allowed.resubmit
+              ? "Make the changes: one round, checked like a new request. It then goes back to the head of Operations for review."
+              : "The submitter makes the changes. It then comes back for review."}
+            {request.day_closed ? " Its day is closed, so Tourism Accounts and everyone told about it are told of the change." : ""}
+          </p>
+        </div>
+      ) : null}
+
       {request.day_closed ? (
         <div className="flex items-start gap-3 rounded-xl border border-border bg-muted/40 p-4 text-sm text-foreground">
           <Lock className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           <p>
-            Tourism Accounts has closed this day, so the transaction can no longer change. A correction is made with a new,
-            linked transaction.
+            Tourism Accounts has closed this day, so the transaction can no longer change unless the head of Operations
+            grants an edit its submitter asks for.
           </p>
         </div>
       ) : null}
@@ -770,7 +1169,9 @@ export default function RequestDetailPage() {
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem] lg:items-start">
         {/* Main column: the service and its money */}
         <div className="min-w-0 space-y-6">
-          <ServiceDetails request={request} />
+          {refund ? <RefundPanel request={request} /> : <ServiceDetails request={request} />}
+
+          <RefundsPanel request={request} />
 
           <Panel title="Relationship">
             <dl className="grid gap-x-6 gap-y-5 sm:grid-cols-2">
@@ -784,6 +1185,7 @@ export default function RequestDetailPage() {
             ) : null}
           </Panel>
 
+          {refund ? null : (
           <Panel title="Pricing">
             <dl className="grid gap-4 sm:grid-cols-3">
               <div className="rounded-lg bg-muted/50 px-4 py-3">
@@ -841,11 +1243,57 @@ export default function RequestDetailPage() {
               </dl>
             ) : null}
           </Panel>
+          )}
         </div>
 
         {/* Rail: how it is paid, then what happened */}
         <div className="min-w-0 space-y-6 lg:sticky lg:top-4">
-          {request.payment_type === "cash" ? (
+          {refund ? (
+            <Panel title="Documents">
+              {request.evidence ? (
+                <button
+                  type="button"
+                  onClick={() => openEvidence()}
+                  disabled={busy === "evidence"}
+                  className="flex w-full items-center gap-3 rounded-lg border border-border px-3 py-2.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <span className="flex size-9 shrink-0 items-center justify-center rounded-md bg-[#0d47a1]/10 text-[#0d47a1] dark:text-[#38bdf8]">
+                    {busy === "evidence" ? <Loader2 className="size-4 animate-spin" /> : <EvidenceIcon className="size-4" aria-hidden="true" />}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs text-muted-foreground">Supporting document</span>
+                    <span className="block truncate text-sm font-medium text-foreground">{request.evidence.file_name}</span>
+                  </span>
+                  <ExternalLink className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                </button>
+              ) : null}
+              {refund.payout_status === "paid_out" ? (
+                <button
+                  type="button"
+                  onClick={() => openEvidence("payout")}
+                  disabled={busy === "evidence-payout"}
+                  className="mt-3 flex w-full items-center gap-3 rounded-lg border border-border px-3 py-2.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <span className="flex size-9 shrink-0 items-center justify-center rounded-md bg-[#16a34a]/10 text-success-text">
+                    {busy === "evidence-payout" ? <Loader2 className="size-4 animate-spin" /> : <Banknote className="size-4" aria-hidden="true" />}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs text-muted-foreground">
+                      Proof of payout · {refund.paid_out_by?.full_name}
+                      {refund.paid_out_at ? `, ${when(refund.paid_out_at)}` : ""}
+                    </span>
+                    <span className="block truncate text-sm font-medium text-foreground">{refund.payout_name}</span>
+                  </span>
+                  <ExternalLink className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                </button>
+              ) : null}
+              {refund.credit_restored ? (
+                <p className="mt-3 rounded-md bg-[#16a34a]/[0.08] px-2.5 py-1.5 text-xs text-foreground">
+                  Credit note applied: {refundAmount} came off what {request.client_name} owes.
+                </p>
+              ) : null}
+            </Panel>
+          ) : request.payment_type === "cash" ? (
             <Panel title="Payment">
               <p className="text-xs text-muted-foreground">Amount received</p>
               <p className="mt-1 text-2xl font-semibold tabular-nums text-foreground">
@@ -858,7 +1306,46 @@ export default function RequestDetailPage() {
                   {naira(request.amount_paid)} at {rateText(request.payment_rate, request.payment_currency)}
                 </p>
               ) : null}
-              {excess ? (
+              {request.payments.length ? <p className="mt-0.5 text-xs text-muted-foreground">At submission</p> : null}
+              {request.part_payment_reason ? (
+                <div className="mt-3">
+                  <p className="text-xs text-muted-foreground">Why it was part paid</p>
+                  <p className="mt-0.5 text-sm text-foreground whitespace-pre-wrap break-words">{request.part_payment_reason}</p>
+                </div>
+              ) : null}
+              {request.payments.length ? (
+                <ol className="mt-4 space-y-2 border-t border-border pt-4">
+                  {request.payments.map((payment) => (
+                    <li key={payment.id} className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium tabular-nums text-foreground">
+                          {payment.currency && payment.foreign_amount !== null
+                            ? `${formatMoney(payment.foreign_amount, payment.currency)} · ${naira(payment.amount)}`
+                            : naira(payment.amount)}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          {payment.recorded_by.full_name} · {when(payment.created_at)}
+                        </p>
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => openEvidence(payment.id)}
+                        disabled={busy === `evidence-${payment.id}`}
+                        aria-label={`Open the proof of the payment of ${naira(payment.amount)}`}
+                      >
+                        {busy === `evidence-${payment.id}` ? <Loader2 className="size-4 animate-spin" /> : <ExternalLink className="size-4" />}
+                      </Button>
+                    </li>
+                  ))}
+                </ol>
+              ) : null}
+              {owed ? (
+                <p className="mt-3 rounded-md bg-amber-500/[0.1] px-2.5 py-1.5 text-xs text-foreground">
+                  <span className="font-semibold">{request.payment_status === "not_paid" ? "Not paid" : "Still owed"}:</span>{" "}
+                  {formatMoney(owed.amount, owed.currency)}
+                </p>
+              ) : excess ? (
                 <p className="mt-2 rounded-md bg-amber-500/[0.1] px-2.5 py-1.5 text-xs text-foreground">
                   <span className="font-semibold">Overpaid:</span> {formatMoney(excess.amount, excess.currency)} more than the selling
                   price.
@@ -869,7 +1356,7 @@ export default function RequestDetailPage() {
               {request.evidence ? (
                 <button
                   type="button"
-                  onClick={openEvidence}
+                  onClick={() => openEvidence()}
                   disabled={busy === "evidence"}
                   className="mt-4 flex w-full items-center gap-3 rounded-lg border border-border px-3 py-2.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
@@ -1018,7 +1505,19 @@ export default function RequestDetailPage() {
                     : "Ask for changes"
                   : reasonFor === "void"
                     ? "Void this transaction"
-                    : "Cancel this request"}
+                    : reasonFor === "edit"
+                      ? "Ask to edit"
+                      : reasonFor === "decline_edit"
+                        ? asking === "payment"
+                          ? "Decline the payment"
+                          : "Decline the edit"
+                        : reasonFor === "payment"
+                          ? "Ask to add a payment"
+                          : reasonFor === "recommend"
+                            ? "Recommend this refund to the ED"
+                            : reasonFor === "send_back"
+                              ? "Send this refund back"
+                              : "Cancel this request"}
             </DialogTitle>
             <DialogDescription>
               {reasonFor === "reject"
@@ -1027,15 +1526,29 @@ export default function RequestDetailPage() {
                   ? reopening
                     ? "It was reviewed: the submitter is told what to change, and Tourism Accounts is told it is reopened. The day cannot be closed until it is reviewed again."
                     : "The submitter is told what to change. Once they resubmit it, it comes back for review."
+                  : reasonFor === "edit"
+                    ? `Say what needs to change and why. The head of Operations grants or declines it. A grant allows one round of changes, then it is reviewed again.${request.day_closed ? " Its day is closed: if you edit it, Tourism Accounts and everyone told about it are told." : ""}`
+                  : reasonFor === "decline_edit"
+                    ? "The submitter is told why. They can ask again."
+                  : reasonFor === "payment"
+                    ? `${owed ? `${formatMoney(owed.amount, owed.currency)} is still owed. ` : ""}The head of Operations grants it, then you add the payment with its proof. A note is optional.`
+                  : reasonFor === "recommend"
+                    ? `Say what you checked. The ED sees the refund of ${refundAmount} only now, with your comment, and approves or rejects it.`
+                  : reasonFor === "send_back"
+                    ? "The submitter is told what to change. Once they send it again, it starts again at the first approval."
                   : reasonFor === "void"
                     ? `Use this when the ${SERVICES[request.service].noun} was undone today, the day it was submitted, at no charge. It leaves the day's review and the totals.${request.payment_type === "credit" ? " The amount goes back to the client's balance." : ""} Everyone involved is told why. After today, a refund is the way back.`
+                  : refund
+                  ? "The submitter and everyone it reached are told why. Its share of what can be refunded is freed."
                   : request.payment_type === "credit" && request.status !== "pending_approval"
                   ? "Everyone involved is told why, and the amount goes back to the client's balance. You can start a new request from this one."
                   : "Everyone involved is told why. You can start a new request from this one."}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-1.5">
-            <Label htmlFor="reason">Reason</Label>
+            <Label htmlFor="reason">
+              {reasonFor === "payment" ? "Note (optional)" : reasonFor === "recommend" ? "Comment" : "Reason"}
+            </Label>
             <Textarea
               id="reason"
               value={reason}
@@ -1055,20 +1568,75 @@ export default function RequestDetailPage() {
             </Button>
             <Button onClick={submitReason} disabled={busy !== null} className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
               {busy ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : null}
-              {reasonFor === "reject" ? "Reject request" : reasonFor === "change" ? "Send back" : reasonFor === "void" ? "Void" : "Cancel request"}
+              {reasonFor === "reject"
+                ? "Reject request"
+                : reasonFor === "change"
+                  ? "Send back"
+                  : reasonFor === "void"
+                    ? "Void"
+                    : reasonFor === "edit"
+                      ? "Ask"
+                      : reasonFor === "decline_edit"
+                        ? "Decline"
+                        : reasonFor === "payment"
+                          ? "Ask"
+                          : reasonFor === "recommend"
+                            ? "Recommend"
+                            : reasonFor === "send_back"
+                              ? "Send back"
+                              : "Cancel request"}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {allowed.pay_out && refund ? (
+        <PayoutDialog
+          request={request}
+          amount={refundAmount}
+          open={payingOut}
+          onOpenChange={setPayingOut}
+          onPaid={(updated) => {
+            setRequest(updated);
+            setPayingOut(false);
+            setHistoryPage(1);
+            setReloadKey((key) => key + 1);
+            toast.success("Marked paid out. The submitter is told.");
+          }}
+        />
+      ) : null}
+
+      {allowed.add_payment ? (
+        <AddPaymentDialog
+          request={request}
+          open={addingPayment}
+          onOpenChange={setAddingPayment}
+          onAdded={(updated) => {
+            setRequest(updated);
+            setAddingPayment(false);
+            setHistoryPage(1);
+            setReloadKey((key) => key + 1);
+            toast.success("Payment added. It goes back for review.");
+          }}
+        />
+      ) : null}
 
       <Dialog open={confirmApprove} onOpenChange={(open) => !busy && setConfirmApprove(open)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{request.approval_stage === "first" ? "Give the first approval?" : "Give the final approval?"}</DialogTitle>
             <DialogDescription>
-              {request.approval_stage === "first"
+              {refund
+                ? request.approval_stage === "first"
+                  ? "Internal Control then checks it and recommends it to the ED, or sends it back."
+                  : refund.method === "credit_note"
+                    ? `${refundAmount} then comes off what ${request.client_name} owes, now. Everyone involved is told.`
+                    : `Tourism Accounts is then asked to transfer ${refundAmount} to ${refund.account_name}. Everyone involved is told.`
+                : request.approval_stage === "first"
                 ? "The request then goes to the ED for the final approval. Everyone involved is told."
-                : `The ${SERVICES[request.service].noun} can then go ahead, and the amount is added to the client's credit utilization now. Everyone involved is told.`}
+                : request.payment_type === "cash"
+                  ? `The ${SERVICES[request.service].noun} can then go ahead, part paid. Later payments are added as they come in. Everyone involved is told.`
+                  : `The ${SERVICES[request.service].noun} can then go ahead, and the amount is added to the client's credit utilization now. Everyone involved is told.`}
             </DialogDescription>
           </DialogHeader>
           <dl className="space-y-2 rounded-lg bg-muted/50 px-4 py-3 text-sm">
@@ -1080,7 +1648,12 @@ export default function RequestDetailPage() {
               <dt className="text-muted-foreground">{request.party_type === "affiliate" ? "Affiliate" : "Client"}</dt>
               <dd className="min-w-0 truncate text-right">{request.client_name}</dd>
             </div>
-            {credit ? (
+            {refund ? (
+              <div className="flex justify-between gap-3 font-semibold">
+                <dt>Amount to refund</dt>
+                <dd className="tabular-nums">{refundAmount}</dd>
+              </div>
+            ) : credit ? (
               <>
                 <div className="flex justify-between gap-3">
                   <dt className="text-muted-foreground">Amount</dt>

@@ -603,7 +603,9 @@ class Seeder:
         submits; Sam, Mary and the ED are told; Sam or Mary gives the first
         approval and the ED the final one. Sam reviews each day's transactions
         (as the head of Operations); Warehouse (Wale) stands in for Tourism
-        Accounts: it sees reviewed transactions only, closes days and exports them."""
+        Accounts: it sees reviewed transactions only, closes days and exports them.
+        Refunds involve the same people; Hana (the HR line manager) stands in for
+        Internal Control, who recommends them to the ED."""
         from service_requests.models import Audience
 
         rows = [
@@ -620,9 +622,10 @@ class Seeder:
             ('final_approval', 'role', {'role': self.role_ed}),
         ]
         # Visas, hotels and other services involve the same people as tickets.
-        for service in ('ticket', 'visa', 'hotel', 'other_service', 'travel_package'):
+        for service in ('ticket', 'visa', 'hotel', 'other_service', 'travel_package', 'refund'):
             for purpose, kind, target in rows:
                 Audience.objects.create(service=service, purpose=purpose, kind=kind, **target)
+        Audience.objects.create(service='refund', purpose='recommend', kind='department_manager', department=self.dept_hr)
         self.seed_review_day()
 
     def seed_review_day(self):

@@ -27,7 +27,10 @@ export default function EditRequestPage() {
       try {
         const request = await fetchRequest(id);
         if (!request.allowed.resubmit) {
-          if (!cancelled) setError("This request can be changed only by its submitter, after the reviewer asks for changes.");
+          if (!cancelled)
+            setError(
+              "This request can be changed only by its submitter, after the reviewer asks for changes or grants an edit the submitter asked for.",
+            );
           return;
         }
         let client = request.payment_type === "credit" && request.client_id ? await fetchClient(request.client_id) : null;
@@ -67,9 +70,16 @@ export default function EditRequestPage() {
         </h1>
         {loaded ? (
           <div className="mt-1 space-y-1 text-sm text-muted-foreground">
-            <p>
-              The reviewer asked: <span className="text-foreground">{loaded.request.review_note}</span>
-            </p>
+            {loaded.request.edit_status === "granted" ? (
+              <p>
+                Edit granted. You asked: <span className="text-foreground">{loaded.request.edit_reason}</span>
+                {loaded.request.day_closed ? " Its day is closed: Tourism Accounts and everyone told about it hear of the change." : ""}
+              </p>
+            ) : (
+              <p>
+                The reviewer asked: <span className="text-foreground">{loaded.request.review_note}</span>
+              </p>
+            )}
             <p>
               The service ({SERVICES[loaded.request.service].label.toLowerCase()}), cash or credit
               {loaded.request.payment_type === "credit" ? " and the credit client" : ""} stay as they are. Everything else can be

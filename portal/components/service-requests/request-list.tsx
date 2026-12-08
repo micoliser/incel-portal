@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ClipboardList, RotateCcw, Search, X } from "lucide-react";
 
-import { RequestStatusBadge, ReviewBadge } from "@/components/service-requests/status-badge";
+import { EditBadge, RefundBadge, RequestStatusBadge, ReviewBadge } from "@/components/service-requests/status-badge";
 import { InfiniteScrollLoader } from "@/components/infinite-scroll-loader";
 import { PageErrorCard } from "@/components/page-error-card";
 import { Badge } from "@/components/ui/badge";
@@ -18,6 +18,9 @@ import { UserCombobox, type UserOption } from "@/components/ui/user-combobox";
 import { PEOPLE_ENDPOINT, PERSON_LABELS, formatMoney, type PersonKind } from "@/lib/api/clients";
 import {
   REVIEW_LABELS,
+  EDIT_LABELS,
+  PAYMENT_STATUS_LABELS,
+  type EditStatus,
   SERVICES,
   STATUS_LABELS,
   fetchRequests,
@@ -44,6 +47,15 @@ type Props = {
   empty: { title: string; message: string };
 };
 
+/** The cash payment filter ("unpaid": not paid or partially paid). */
+const PAYMENT_FILTERS: Record<string, string> = {
+  all: "Any amount paid",
+  unpaid: "Still owing",
+  not_paid: "Not paid",
+  partially_paid: "Partially paid",
+  paid: "Paid",
+};
+
 export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
   const router = useRouter();
   const me = useMe();
@@ -62,6 +74,12 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
   const [status, setStatus] = useState("all");
   const [reviewStatus, setReviewStatus] = useState("all");
   const [paymentType, setPaymentType] = useState("all");
+  // Cash payment status (part payments); the Monday reminder links here with ?payment_status=unpaid.
+  const [paymentStatus, setPaymentStatus] = useState("all");
+  useEffect(() => {
+    const fromLink = new URLSearchParams(window.location.search).get("payment_status");
+    if (fromLink && fromLink in PAYMENT_FILTERS) setPaymentStatus(fromLink);
+  }, []);
   const [service, setService] = useState("all");
   const [mine, setMine] = useState(false);
   const [people, setPeople] = useState<Record<PersonKind, UserOption | null>>({
@@ -85,9 +103,12 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
       const params: Record<string, string | number | boolean> = { page };
       if (search) params.search = search;
       if (status !== "all") params.status = status;
-      if (reviewStatus !== "all") params.review_status = reviewStatus;
+      // The review filter also finds edits after review ("edit:requested", "edit:granted").
+      if (reviewStatus.startsWith("edit:")) params.edit_status = reviewStatus.slice(5);
+      else if (reviewStatus !== "all") params.review_status = reviewStatus;
       if (reviewDay) params.review_day = reviewDay;
       if (paymentType !== "all") params.payment_type = paymentType;
+      if (paymentStatus !== "all") params.payment_status = paymentStatus;
       if (service !== "all") params.service = service;
       if (mine) params.mine = true;
       if (people.relationship_manager) params.relationship_manager_id = people.relationship_manager.id;
@@ -111,7 +132,7 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [page, search, status, reviewStatus, paymentType, service, mine, people, awaitingMe, reviewDay, reloadKey]);
+  }, [page, search, status, reviewStatus, paymentType, paymentStatus, service, mine, people, awaitingMe, reviewDay, reloadKey]);
 
   useEffect(() => {
     const node = sentinel.current;
@@ -128,6 +149,7 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
     status !== "all" ||
     reviewStatus !== "all" ||
     paymentType !== "all" ||
+    paymentStatus !== "all" ||
     service !== "all" ||
     mine ||
     Boolean(people.relationship_manager || people.referrer);
@@ -136,6 +158,7 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
     setStatus("all");
     setReviewStatus("all");
     setPaymentType("all");
+    setPaymentStatus("all");
     setService("all");
     setMine(false);
     setPeople({ relationship_manager: null, referrer: null });
@@ -225,6 +248,11 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
                       {REVIEW_LABELS[key]}
                     </SelectItem>
                   ))}
+                  {(Object.keys(EDIT_LABELS) as Exclude<EditStatus, "">[]).map((key) => (
+                    <SelectItem key={key} value={`edit:${key}`}>
+                      {EDIT_LABELS[key]}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             ) : null}
@@ -244,6 +272,26 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
                 <SelectItem value="credit">Credit</SelectItem>
               </SelectContent>
             </Select>
+            {!awaitingMe ? (
+              <Select
+                value={paymentStatus}
+                onValueChange={(value) => {
+                  setPaymentStatus(value);
+                  setPage(1);
+                }}
+              >
+                <SelectTrigger aria-label="Filter by amount paid" className="h-10 w-full sm:w-44 rounded-lg text-xs sm:text-sm">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {Object.entries(PAYMENT_FILTERS).map(([value, label]) => (
+                    <SelectItem key={value} value={value}>
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : null}
             {!awaitingMe ? (
               <label className="flex h-10 shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-input px-3 text-xs sm:text-sm">
                 <input
@@ -365,6 +413,9 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
                       <td className="px-4 py-3.5 whitespace-nowrap">
                         <span className="block text-sm">{SERVICES[request.service].label}</span>
                         {request.pnr ? <span className="font-mono text-xs text-muted-foreground">{request.pnr}</span> : null}
+                        {request.refund_of ? (
+                          <span className="font-mono text-xs text-muted-foreground">of {request.refund_of.reference}</span>
+                        ) : null}
                       </td>
                       <td className="px-4 py-3.5 text-right tabular-nums whitespace-nowrap">
                         {formatMoney(request.selling_price, "NGN")}
@@ -381,6 +432,20 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
                         <div className="flex flex-col items-start gap-1">
                           <RequestStatusBadge status={request.status} stage={request.approval_stage} />
                           <ReviewBadge status={request.review_status} />
+                          <EditBadge status={request.edit_status} edited={request.edited_after_close} />
+                          <RefundBadge status={request.refund_status} />
+                          {request.payment_status === "not_paid" || request.payment_status === "partially_paid" ? (
+                            <Badge
+                              variant="warning"
+                              title={
+                                request.balance_due
+                                  ? `${formatMoney(request.balance_due.amount, request.balance_due.currency)} still owed`
+                                  : undefined
+                              }
+                            >
+                              {PAYMENT_STATUS_LABELS[request.payment_status]}
+                            </Badge>
+                          ) : null}
                           {request.excess_received ? (
                             <Badge variant="warning" title={`${formatMoney(request.excess_received.amount, request.excess_received.currency)} more than the selling price`}>
                               Overpaid

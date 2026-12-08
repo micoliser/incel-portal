@@ -11,11 +11,12 @@ import { TicketWizard } from "@/components/service-requests/wizard/ticket-wizard
 import { PageErrorCard } from "@/components/page-error-card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { fetchClient } from "@/lib/api/clients";
-import { SERVICES, fetchRequest, type ServiceKind } from "@/lib/api/service-requests";
+import { SERVICES, fetchRequest, type WizardService } from "@/lib/api/service-requests";
 import { extractApiErrorMessage } from "@/lib/api-errors";
 import { useMe } from "@/lib/use-me";
 
-const isService = (value: string | null): value is ServiceKind => value !== null && value in SERVICES;
+const isService = (value: string | null): value is WizardService =>
+  value !== null && value !== "refund" && value in SERVICES;
 
 function NewRequest() {
   const router = useRouter();
