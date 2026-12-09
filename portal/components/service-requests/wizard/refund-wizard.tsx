@@ -17,8 +17,8 @@ import {
   REFUND_METHOD_LABELS,
   SERVICES,
   submitRefund,
-  uploadEvidence,
-  type Evidence,
+  describeProofs,
+  uploadProofs,
   type RefundInfo,
   type ServiceRequestDetail,
   type ServiceRequestSummary,
@@ -27,7 +27,7 @@ import {
 import { extractApiErrorMessage } from "@/lib/api-errors";
 import { cn } from "@/lib/utils";
 
-import { EvidenceDrop, type AttachedEvidence } from "./evidence-drop";
+import { EvidenceDrop } from "./evidence-drop";
 import { Field, Group, Segmented } from "./parts";
 import {
   REFUND_FIELD_STEP,
@@ -161,28 +161,25 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
     setServerError("");
     const token = editing ? undefined : clientToken.current;
     try {
-      // 1. Check the whole refund first; a new file is only described, not sent.
-      const file = values.evidence_file;
-      const described: Evidence = file
-        ? { object_key: "", file_name: file.name, content_type: file.type, size: file.size }
-        : values.evidence!;
-      const checked = await checkRefund(refundPayload(values, described, token), editing ?? undefined);
+      // 1. Check the whole refund first; new files are only described, not sent.
+      const checked = await checkRefund(refundPayload(values, describeProofs(values.proofs), token), editing ?? undefined);
       if ("id" in checked) {
         // Already submitted by an earlier attempt whose response never arrived.
         submitted.current = true;
         onSubmitted(checked);
         return;
       }
-      // 2. Only now upload the chosen file, kept so a retry does not upload it again.
-      let evidence = values.evidence!;
-      if (file) {
-        setSubmitStage("uploading");
-        evidence = await uploadEvidence(file);
-        setValues((current) => ({ ...current, evidence, evidence_file: null }));
-      }
+      // 2. Only now upload the chosen files, each kept so a retry does not upload it again.
+      if (values.proofs.some((item) => !item.kept)) setSubmitStage("uploading");
+      const uploaded = await uploadProofs(values.proofs, (id, evidence) =>
+        setValues((current) => ({
+          ...current,
+          proofs: current.proofs.map((item) => (item.id === id ? { ...item, file: null, kept: evidence } : item)),
+        })),
+      );
       // 3. Save.
       setSubmitStage("saving");
-      const saved = await submitRefund(refundPayload(values, evidence, token), editing ?? undefined);
+      const saved = await submitRefund(refundPayload(values, uploaded, token), editing ?? undefined);
       submitted.current = true;
       onSubmitted(saved);
     } catch (error) {
@@ -220,11 +217,6 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
     return info?.currency ? formatMoney(amount, info.currency) : naira(amount);
   };
   const inNaira = nairaOf(values);
-  const attached: AttachedEvidence = values.evidence_file
-    ? { name: values.evidence_file.name, type: values.evidence_file.type, size: values.evidence_file.size, kept: false }
-    : values.evidence
-      ? { name: values.evidence.file_name, type: values.evidence.content_type, size: values.evidence.size, kept: true }
-      : null;
   const invalid = (field: string) => ({
     "aria-invalid": Boolean(errors[field]),
     "aria-describedby": errors[field] ? `refund-${field}-error` : undefined,
@@ -449,12 +441,10 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
             {step === "document" ? (
               <div>
                 <EvidenceDrop
-                  attached={attached}
-                  onChoose={(file) => set("evidence_file", file)}
-                  onRemove={() => {
-                    set("evidence_file", null);
-                    set("evidence", null);
-                  }}
+                  files={values.proofs}
+                  onChange={(proofs) => set("proofs", proofs)}
+                  label="Supporting documents"
+                  prompt="Drop the supporting documents here"
                   error={errors.evidence}
                   onError={(message) => setErrors((current) => ({ ...current, evidence: message }))}
                 />
@@ -516,7 +506,7 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
                           : []),
                       ],
                     },
-                    { title: "Supporting document", step: "document", rows: [["File", attached?.name ?? ""]] },
+                    { title: "Supporting document", step: "document", rows: [[values.proofs.length > 1 ? "Files" : "File", values.proofs.map((item) => item.name).join(", ")]] },
                   ] as Array<{ title: string; step: StepId; rows: Array<[string, string]> }>
                 ).map((section) => (
                   <section key={section.step} className="border-t border-border pt-5 first:border-t-0 first:pt-0">

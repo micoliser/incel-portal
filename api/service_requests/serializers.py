@@ -2,9 +2,11 @@ from rest_framework import serializers
 
 from common.serializers import UserSummarySerializer
 
-from . import access, refunds, review, services
+from . import access, export, refunds, review, services
 from .models import (
     ApprovalDecision,
+    EvidenceFile,
+    ExportPreset,
     RefundDetails,
     HotelDetails,
     OtherServiceDetails,
@@ -92,7 +94,7 @@ class HotelDetailsSerializer(serializers.ModelSerializer):
 class OtherServiceDetailsSerializer(serializers.ModelSerializer):
     class Meta:
         model = OtherServiceDetails
-        fields = ['service_type', 'provider', 'service_date', 'duration', 'vendor']
+        fields = ['beneficiaries', 'service_type', 'provider', 'service_date', 'duration', 'vendor']
 
 
 class PackageComponentSerializer(serializers.ModelSerializer):
@@ -103,7 +105,10 @@ class PackageComponentSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = PackageComponent
-        fields = ['id', 'position', 'kind', 'details', 'selling_price', 'cost_price', 'foreign_selling_price', 'foreign_cost_price']
+        fields = [
+            'id', 'position', 'kind', 'details', 'selling_price', 'cost_price', 'foreign_selling_price', 'foreign_cost_price',
+            'participant_prices',
+        ]
 
     def get_selling_price(self, obj):
         return _money(obj.selling_price)
@@ -205,11 +210,22 @@ class RequestPaymentSerializer(serializers.ModelSerializer):
     rate = RateField()
     foreign_amount = MoneyField()
     recorded_by = UserSummarySerializer(read_only=True)
+    evidence_files = serializers.SerializerMethodField()
 
     class Meta:
         model = RequestPayment
-        fields = ['id', 'amount', 'currency', 'rate', 'foreign_amount', 'evidence_name', 'evidence_type', 'recorded_by', 'created_at']
+        fields = [
+            'id', 'amount', 'currency', 'rate', 'foreign_amount', 'evidence_name', 'evidence_type', 'evidence_files',
+            'recorded_by', 'created_at',
+        ]
         read_only_fields = fields
+
+    def get_evidence_files(self, obj):
+        """Every proof file, in order; open one with the request's evidence link, `payment` and `file` (1 to 5)."""
+        extras = [item for item in obj.extra_files.all() if item.kind == EvidenceFile.Kind.PAYMENT]
+        return [{'file_name': obj.evidence_name, 'content_type': obj.evidence_type}] + [
+            {'file_name': item.file_name, 'content_type': item.content_type} for item in extras
+        ]
 
 
 class RefundDetailsSerializer(serializers.ModelSerializer):
@@ -221,15 +237,25 @@ class RefundDetailsSerializer(serializers.ModelSerializer):
     service_charge = MoneyField()
     paid_out_by = UserSummarySerializer(read_only=True)
     original = serializers.SerializerMethodField()
+    payout_files = serializers.SerializerMethodField()
 
     class Meta:
         model = RefundDetails
         fields = [
             'original', 'payee_name', 'payment_purpose', 'vendor_refund', 'cancellation_charge', 'service_charge',
             'reason', 'client_approval', 'method', 'bank_name', 'account_number', 'account_name', 'credit_restored',
-            'payout_status', 'paid_out_at', 'paid_out_by', 'payout_name',
+            'payout_status', 'paid_out_at', 'paid_out_by', 'payout_name', 'payout_files',
         ]
         read_only_fields = fields
+
+    def get_payout_files(self, obj):
+        """Every payout proof file, in order; open one with the evidence link, `payout` and `file` (1 to 5)."""
+        if not obj.payout_key:
+            return []
+        extras = [item for item in obj.request.extra_files.all() if item.kind == EvidenceFile.Kind.PAYOUT]
+        return [{'file_name': obj.payout_name, 'content_type': obj.payout_type}] + [
+            {'file_name': item.file_name, 'content_type': item.content_type} for item in extras
+        ]
 
     def get_original(self, obj):
         original = obj.original
@@ -266,6 +292,8 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
     package = serializers.SerializerMethodField()
     components = serializers.SerializerMethodField()
     client_id = serializers.UUIDField(read_only=True)
+    # The cash client picked on a cash request (2026-12-09), or null.
+    cash_client = serializers.SerializerMethodField()
     cost_price = serializers.SerializerMethodField()
     revenue = serializers.SerializerMethodField()
     pricing_rate = RateField()
@@ -276,6 +304,7 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
     payment_rate = RateField()
     foreign_amount_paid = MoneyField()
     evidence = serializers.SerializerMethodField()
+    evidence_files = serializers.SerializerMethodField()
     credit = serializers.SerializerMethodField()
     decisions = ApprovalDecisionSerializer(many=True, read_only=True)
     allowed = serializers.SerializerMethodField()
@@ -287,13 +316,19 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
 
     class Meta(ServiceRequestListSerializer.Meta):
         fields = ServiceRequestListSerializer.Meta.fields + [
-            'ticket', 'visa', 'hotel', 'other_service', 'package', 'components', 'client_id', 'cost_price', 'revenue',
+            'ticket', 'visa', 'hotel', 'other_service', 'package', 'components', 'client_id', 'cash_client',
+            'cost_price', 'revenue',
             'pricing_currency', 'pricing_rate', 'foreign_selling_price', 'foreign_cost_price', 'foreign_revenue',
-            'amount_paid', 'payment_currency', 'payment_rate', 'foreign_amount_paid', 'evidence', 'credit', 'decisions', 'closed_reason', 'completed_at', 'created_from',
+            'participant_prices',
+            'amount_paid', 'payment_currency', 'payment_rate', 'foreign_amount_paid', 'evidence', 'evidence_files', 'credit', 'decisions', 'closed_reason', 'completed_at', 'created_from',
             'allowed', 'relationship_manager', 'referrer', 'review_note', 'reviewed_at', 'reviewed_by',
             'edit_reason', 'edit_kind', 'part_payment_reason', 'payments', 'refund', 'refunds',
         ]
         read_only_fields = fields
+
+    def get_cash_client(self, obj):
+        client = obj.cash_client
+        return {'id': str(client.id), 'name': client.name, 'status': client.status} if client else None
 
     def get_refund(self, obj):
         details = _details(obj, 'refund') if obj.service == 'refund' else None
@@ -347,6 +382,18 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
             'object_key': obj.evidence_key, 'file_name': obj.evidence_name,
             'content_type': obj.evidence_type, 'size': obj.evidence_size,
         }
+
+    def get_evidence_files(self, obj):
+        """Every payment evidence file (a refund: supporting document), in order;
+        the first is `evidence`. Open one with the evidence link and `file` (1 to 5)."""
+        first = self.get_evidence(obj)
+        if first is None:
+            return []
+        extras = [item for item in obj.extra_files.all() if item.kind == EvidenceFile.Kind.EVIDENCE]
+        return [first] + [
+            {'object_key': item.object_key, 'file_name': item.file_name, 'content_type': item.content_type, 'size': item.size}
+            for item in extras
+        ]
 
     def get_credit(self, obj):
         if obj.requested_amount is None:
@@ -427,3 +474,59 @@ class EvidenceUploadSerializer(serializers.Serializer):
     file_name = serializers.CharField(max_length=255)
     content_type = serializers.CharField(max_length=100)
     size = serializers.IntegerField(min_value=1)
+
+
+class ExportChoiceSerializer(serializers.Serializer):
+    """Chosen sheets and fields (keys from `export/choices`). The view passes the
+    exporter's services as `services` in the context."""
+
+    sheets = serializers.ListField(child=serializers.CharField(max_length=40), max_length=50)
+    fields = serializers.ListField(child=serializers.CharField(max_length=80), max_length=500, allow_empty=True)
+
+    def validate(self, attrs):
+        problems = export.check_choice(self.context['services'], attrs['sheets'], attrs['fields'])
+        if problems:
+            raise serializers.ValidationError(problems)
+        # Each key once, in the order given.
+        attrs['sheets'] = list(dict.fromkeys(attrs['sheets']))
+        attrs['fields'] = list(dict.fromkeys(attrs['fields']))
+        return attrs
+
+
+class CustomExportSerializer(ExportChoiceSerializer):
+    start = serializers.DateField()
+    end = serializers.DateField(required=False, allow_null=True)
+
+
+class ExportPresetSerializer(ExportChoiceSerializer, serializers.ModelSerializer):
+    """A named choice of sheets and fields, shared by everyone who exports."""
+
+    created_by = UserSummarySerializer(read_only=True)
+    can_change = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ExportPreset
+        fields = ['id', 'name', 'sheets', 'fields', 'created_by', 'can_change', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'created_by', 'can_change', 'created_at', 'updated_at']
+
+    def get_can_change(self, obj):
+        request = self.context.get('request')
+        return bool(request) and obj.created_by_id == request.user.id
+
+    def validate_name(self, value):
+        name = ' '.join(value.split())
+        if not name:
+            raise serializers.ValidationError('Give the preset a name.')
+        taken = ExportPreset.objects.filter(name__iexact=name)
+        if self.instance is not None:
+            taken = taken.exclude(pk=self.instance.pk)
+        if taken.exists():
+            raise serializers.ValidationError('A preset with this name already exists.')
+        return name
+
+    def validate(self, attrs):
+        if self.partial:
+            # A rename alone keeps the saved choice as it is.
+            attrs.setdefault('sheets', self.instance.sheets)
+            attrs.setdefault('fields', self.instance.fields)
+        return super().validate(attrs)

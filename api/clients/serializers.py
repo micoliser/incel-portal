@@ -4,8 +4,8 @@ from rest_framework import serializers
 from common.serializers import UserSummarySerializer
 
 from . import people
-from .models import CreditClient, CreditClientChange, CreditClientImport
-from .validation import CLEANERS, FieldError
+from .models import CashClient, CashClientChange, CashClientImport, CreditClient, CreditClientChange, CreditClientImport
+from .validation import CASH_CLEANERS, CLEANERS, FieldError
 
 MONEY_FIELDS = ('credit_limit', 'credit_utilization')
 
@@ -34,8 +34,8 @@ class CreditClientSerializer(serializers.ModelSerializer):
 class _CleanedField(serializers.Field):
     """Runs the shared rule for one field (clients.validation), the same one the import uses."""
 
-    def __init__(self, field, **kwargs):
-        self.rule = CLEANERS[field]
+    def __init__(self, field, cleaners=CLEANERS, **kwargs):
+        self.rule = cleaners[field]
         self.money = field in MONEY_FIELDS
         super().__init__(**kwargs)
 
@@ -128,3 +128,72 @@ class CreditClientImportSerializer(serializers.ModelSerializer):
             'id', 'file_name', 'uploaded_by', 'rows', 'created_count', 'updated_count', 'rejected_count', 'created_at',
         ]
         read_only_fields = fields
+
+
+# Cash clients (2026-12-09) ---------------------------------------------------
+
+class CashClientSerializer(serializers.ModelSerializer):
+    created_by = UserSummarySerializer(read_only=True)
+    updated_by = UserSummarySerializer(read_only=True)
+    relationship_manager = UserSummarySerializer(read_only=True)
+    referrer = UserSummarySerializer(read_only=True)
+
+    class Meta:
+        model = CashClient
+        fields = [
+            'id', 'name', 'tin', 'contact_person', 'phone', 'email', 'address', 'status', 'notes',
+            'relationship_manager', 'referrer', 'created_by', 'updated_by', 'created_at', 'updated_at',
+        ]
+        read_only_fields = fields
+
+
+def _cash(field, **kwargs):
+    return _CleanedField(field, cleaners=CASH_CLEANERS, **kwargs)
+
+
+class CashClientWriteSerializer(serializers.ModelSerializer):
+    """Create (only the name required) and partial update."""
+
+    name = _cash('name')
+    tin = _cash('tin', required=False)
+    contact_person = _cash('contact_person', required=False)
+    phone = _cash('phone', required=False)
+    email = _cash('email', required=False)
+    address = _cash('address', required=False)
+    status = _cash('status', required=False)
+    notes = _cash('notes', required=False)
+    relationship_manager_id = PersonField(people.RELATIONSHIP_MANAGER, source='relationship_manager')
+    referrer_id = PersonField(people.REFERRER, source='referrer')
+
+    class Meta:
+        model = CashClient
+        fields = [
+            'name', 'tin', 'contact_person', 'phone', 'email', 'address', 'status', 'notes',
+            'relationship_manager_id', 'referrer_id',
+        ]
+
+    def _others(self):
+        queryset = CashClient.objects.all()
+        if self.instance is not None:
+            queryset = queryset.exclude(pk=self.instance.pk)
+        return queryset
+
+    def validate_name(self, value):
+        if self._others().annotate(name_key=Lower('name')).filter(name_key=value.lower()).exists():
+            raise serializers.ValidationError('A cash client with this name already exists.')
+        return value
+
+    def validate_tin(self, value):
+        if value and self._others().filter(tin=value).exists():
+            raise serializers.ValidationError('A cash client with this TIN already exists.')
+        return value
+
+
+class CashClientChangeSerializer(CreditClientChangeSerializer):
+    class Meta(CreditClientChangeSerializer.Meta):
+        model = CashClientChange
+
+
+class CashClientImportSerializer(CreditClientImportSerializer):
+    class Meta(CreditClientImportSerializer.Meta):
+        model = CashClientImport

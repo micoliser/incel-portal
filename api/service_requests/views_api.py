@@ -6,7 +6,7 @@ from django.db.models import Count, Q, TextField
 from django.db.models.functions import Cast
 from django.http import HttpResponse
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -21,11 +21,13 @@ from common.viewsets import GenericViewSet, ListModelMixin, RetrieveModelMixin
 
 from . import access, export, refunds, review, services
 from .models import (
-    HotelDetails, OtherServiceDetails, RequestEvent, RequestPayment, Service, ServiceRequest, TicketDetails, VisaDetails,
+    EvidenceFile, ExportPreset, HotelDetails, OtherServiceDetails, RequestEvent, RequestPayment, Service, ServiceRequest, TicketDetails, VisaDetails,
 )
 from .serializers import (
     CommentSerializer,
+    CustomExportSerializer,
     EvidenceUploadSerializer,
+    ExportPresetSerializer,
     NoteSerializer,
     ReasonSerializer,
     RequestEventSerializer,
@@ -93,18 +95,19 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         queryset = queryset.select_related('submitted_by', *DETAILS)
         search = (params.get('search') or '').strip()
         if search:
-            # Every passenger, applicant and guest, not only the first one in the
-            # title: each list is searched as text (["OKAFOR/NGOZI MRS", ...]).
+            # Every passenger, applicant, guest and beneficiary, not only the first
+            # one in the title: each list is searched as text (["OKAFOR/NGOZI MRS", ...]).
             queryset = queryset.annotate(
                 passenger_text=Cast('ticket__passengers', TextField()),
                 applicant_text=Cast('visa__applicants', TextField()),
                 guest_text=Cast('hotel__guests', TextField()),
                 traveller_text=Cast('package__travellers', TextField()),
+                beneficiary_text=Cast('other_service__beneficiaries', TextField()),
             ).filter(
                 Q(reference__icontains=search) | Q(client_name__icontains=search) | Q(title__icontains=search)
                 | Q(ticket__pnr__icontains=search.replace(' ', '')) | Q(passenger_text__icontains=search)
                 | Q(applicant_text__icontains=search) | Q(guest_text__icontains=search)
-                | Q(traveller_text__icontains=search) | Q(pnr_claims__pnr__icontains=search.replace(' ', ''))
+                | Q(traveller_text__icontains=search) | Q(beneficiary_text__icontains=search) | Q(pnr_claims__pnr__icontains=search.replace(' ', ''))
             ).distinct()
         service = choice_param(params, 'service', set(Service.values))
         if service:
@@ -153,7 +156,7 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
 
     def _detail(self, obj):
         obj = ServiceRequest.objects.select_related(
-            'submitted_by', 'client', *PEOPLE, *DETAILS, 'refund__original', 'refund__paid_out_by',
+            'submitted_by', 'client', 'cash_client', *PEOPLE, *DETAILS, 'refund__original', 'refund__paid_out_by',
         ).prefetch_related(
             'decisions__decided_by', 'components', 'payments__recorded_by', 'refunds__request',
         ).get(pk=obj.pk)
@@ -268,7 +271,10 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         body.is_valid(raise_exception=True)
         if body.validated_data.get('check_only'):
             return Response({'ok': True})
-        return self._detail(refunds.pay_out(obj, dict(body.validated_data['evidence']), user=request.user, request=request))
+        return self._detail(refunds.pay_out(
+            obj, dict(body.validated_data['evidence']), user=request.user, request=request,
+            extras=body.validated_data.get('extra_evidence'),
+        ))
 
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
@@ -402,26 +408,43 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
 
     @action(detail=True, methods=['get'])
     def evidence(self, request, pk=None):
+        """A link to open a proof file: the request's evidence, a later payment's
+        (`payment`) or a refund's payout proof (`payout`). `file` (1 to 5, by
+        default 1) picks one of several (2026-12-09)."""
         obj = self.get_object()
         payment_id = request.query_params.get('payment')
+        try:
+            number = int(request.query_params.get('file') or 1)
+        except ValueError:
+            raise ValidationError({'file': 'Give the file number, 1 to 5.'})
         if bool_param(request.query_params, 'payout'):
             # A refund transfer's proof (stage G).
             details = getattr(obj, 'refund', None) if obj.service == Service.REFUND else None
             if details is None or not details.payout_key:
                 raise ValidationError({'payout': 'This refund has no payout proof.'})
-            url = presigned_download_url(details.payout_key, file_name=details.payout_name, content_type=details.payout_type)
-            if not url:
-                raise ServiceUnavailable('The file cannot be opened right now. Please try again.')
-            return Response({'url': url})
-        if payment_id:
+            first = (details.payout_key, details.payout_name, details.payout_type)
+            extras = obj.extra_files.filter(kind=EvidenceFile.Kind.PAYOUT)
+        elif payment_id:
             # A later payment's proof.
             try:
-                obj = obj.payments.get(pk=UUID(payment_id))
+                payment = obj.payments.get(pk=UUID(payment_id))
             except (ValueError, RequestPayment.DoesNotExist):
                 raise ValidationError({'payment': 'This payment is not on this request.'})
-        if not obj.evidence_key:
-            raise ValidationError({'evidence': 'This request has no payment evidence.'})
-        url = presigned_download_url(obj.evidence_key, file_name=obj.evidence_name, content_type=obj.evidence_type)
+            first = (payment.evidence_key, payment.evidence_name, payment.evidence_type)
+            extras = payment.extra_files.filter(kind=EvidenceFile.Kind.PAYMENT)
+        else:
+            if not obj.evidence_key:
+                raise ValidationError({'evidence': 'This request has no payment evidence.'})
+            first = (obj.evidence_key, obj.evidence_name, obj.evidence_type)
+            extras = obj.extra_files.filter(kind=EvidenceFile.Kind.EVIDENCE)
+        if number == 1:
+            key, name, content_type = first
+        else:
+            extra = extras.filter(position=number).first()
+            if extra is None:
+                raise ValidationError({'file': 'There is no such file.'})
+            key, name, content_type = extra.object_key, extra.file_name, extra.content_type
+        url = presigned_download_url(key, file_name=name, content_type=content_type)
         if not url:
             raise ServiceUnavailable('The file cannot be opened right now. Please try again.')
         return Response({'url': url})
@@ -491,17 +514,100 @@ class ExportView(APIView):
         problems = export.check_range(start, end)
         if problems:
             raise ValidationError(problems)
-        exported = export.exportable_services(request.user)
-        content, count = export.build(start, end, user=request.user, services=exported)
-        log_audit(
-            action=AuditAction.SERVICE_REQUESTS_EXPORTED, request=request, actor_user=request.user,
-            target_type='service_request_export', target_id=f'{start.isoformat()}..{end.isoformat()}',
-            metadata={'start': start.isoformat(), 'end': end.isoformat(), 'count': count, 'services': exported},
+        return _workbook(request, start, end)
+
+
+def _workbook(request, start, end, sheets=None, fields=None):
+    """The export as a download, recorded in the audit log."""
+    exported = export.exportable_services(request.user)
+    content, count = export.build(start, end, user=request.user, services=exported, sheets=sheets, fields=fields)
+    metadata = {'start': start.isoformat(), 'end': end.isoformat(), 'count': count, 'services': exported}
+    if sheets is not None:
+        metadata.update(sheets=sheets, fields=fields)
+    log_audit(
+        action=AuditAction.SERVICE_REQUESTS_EXPORTED, request=request, actor_user=request.user,
+        target_type='service_request_export', target_id=f'{start.isoformat()}..{end.isoformat()}',
+        metadata=metadata,
+    )
+    response = HttpResponse(content, content_type=export.CONTENT_TYPE)
+    response['Content-Disposition'] = f'attachment; filename="{export.file_name(start, end)}"'
+    response['Cache-Control'] = 'no-store'
+    return response
+
+
+class ExportChoicesView(APIView):
+    """The sheets and fields this exporter can choose from (2026-12-09)."""
+
+    permission_classes = [IsAuthenticated, CanExport]
+
+    def get(self, request):
+        return Response(export.choices(export.exportable_services(request.user)))
+
+
+class CustomExportView(APIView):
+    """The export with only the chosen sheets and fields. A POST, as a long
+    list of fields does not fit in a link. Reference is always kept."""
+
+    permission_classes = [IsAuthenticated, CanExport]
+
+    def post(self, request):
+        body = CustomExportSerializer(
+            data=request.data, context={'services': export.exportable_services(request.user)},
         )
-        response = HttpResponse(content, content_type=export.CONTENT_TYPE)
-        response['Content-Disposition'] = f'attachment; filename="{export.file_name(start, end)}"'
-        response['Cache-Control'] = 'no-store'
-        return response
+        body.is_valid(raise_exception=True)
+        start = body.validated_data['start']
+        end = body.validated_data.get('end') or start
+        problems = export.check_range(start, end)
+        if problems:
+            raise ValidationError(problems)
+        return _workbook(request, start, end, body.validated_data['sheets'], body.validated_data['fields'])
+
+
+class ExportPresetsView(APIView):
+    """Named choices of sheets and fields, shared by everyone who exports."""
+
+    permission_classes = [IsAuthenticated, CanExport]
+
+    def context(self, request):
+        return {'request': request, 'services': export.exportable_services(request.user)}
+
+    def get(self, request):
+        presets = ExportPreset.objects.select_related('created_by')
+        return paginate(presets, request, ExportPresetSerializer, view=self, context=self.context(request))
+
+    def post(self, request):
+        body = ExportPresetSerializer(data=request.data, context=self.context(request))
+        body.is_valid(raise_exception=True)
+        preset = body.save(created_by=request.user)
+        return Response(ExportPresetSerializer(preset, context=self.context(request)).data, status=201)
+
+
+class ExportPresetView(APIView):
+    """Rename, change or delete a preset: only whoever saved it."""
+
+    permission_classes = [IsAuthenticated, CanExport]
+    http_method_names = ['patch', 'delete', 'options']
+
+    def context(self, request):
+        return {'request': request, 'services': export.exportable_services(request.user)}
+
+    def preset(self, request, pk):
+        preset = ExportPreset.objects.select_related('created_by').filter(pk=pk).first()
+        if preset is None:
+            raise NotFound('No such preset.')
+        if preset.created_by_id != request.user.id:
+            raise PermissionDenied('Only whoever saved this preset can change it.')
+        return preset
+
+    def patch(self, request, pk):
+        preset = self.preset(request, pk)
+        body = ExportPresetSerializer(preset, data=request.data, partial=True, context=self.context(request))
+        body.is_valid(raise_exception=True)
+        return Response(ExportPresetSerializer(body.save(), context=self.context(request)).data)
+
+    def delete(self, request, pk):
+        self.preset(request, pk).delete()
+        return Response(status=204)
 
 
 class EvidenceUploadUrlView(APIView):

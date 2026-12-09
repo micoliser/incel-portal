@@ -79,6 +79,12 @@ class Unit(TimeStampedModel):
     credit_client_access = models.CharField(
         max_length=20, choices=CreditClientAccess.choices, default=CreditClientAccess.NONE, blank=True,
     )
+    # The same for cash clients (2026-12-09), with the same choices. Whoever can
+    # see or manage credit clients can also see or manage cash clients.
+    cash_client_access = models.CharField(
+        max_length=20, choices=CreditClientAccess.choices, default=CreditClientAccess.NONE,
+        db_default=CreditClientAccess.NONE, blank=True,
+    )
     # Whether this unit's members (and supervisor) can be a credit client's or a
     # service request's relationship manager (clients.people).
     provides_relationship_managers = models.BooleanField(default=False, db_default=False)

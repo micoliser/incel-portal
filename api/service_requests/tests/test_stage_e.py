@@ -166,6 +166,7 @@ class ExportTests(ExportTestBase):
         )
         self.assertEqual(response.status_code, 200, response.data)
         self.post(f'{edited["id"]}/review', user=self.ops_head)
-        rows = {row['Reference']: row for row in self.records(self.workbook(self.export(start=str(PAST)))['Transactions'])}
+        rows = {row['Reference']: row for row in self.records(self.workbook(self.export(start=str(PAST)))['Tickets'])}
+        self.assertEqual(rows[edited['reference']]['Selling price (NGN)'], 150000)
         self.assertEqual(rows[kept['reference']]['Edited after review'], 'No')
         self.assertEqual(rows[edited['reference']]['Edited after review'], 'Yes')

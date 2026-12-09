@@ -374,14 +374,23 @@ the request stays beside every step.
    Sales) and the referrer (any member of staff). Choose Client or Affiliate;
    affiliates need the full discount section.
 4. **Details:** passengers and flight, applicants and visa, guests and hotel,
-   or the service, depending on the service.
-5. **Pricing:** the discount (when the airline gives a commission), then the
-   selling and cost prices. Revenue is worked out. With the discount, the cost
-   price is the published fare minus the net commission, and the balance
-   commission is the net commission minus the commission given to the
-   customer.
-6. **Payment:** for cash, the amount received and the payment evidence (an
-   image or a PDF); for credit, a bar shows what the request takes from the
+   or the people using the service and the service, depending on the service.
+5. **Pricing:** each passenger, applicant, guest or person is priced on their
+   own: their name, then their prices under it (the selling and cost prices,
+   and for a ticket with a discount, their published fare and commissions).
+   The same rules apply to each person. Revenue is worked out for each, and
+   the request's prices are the totals, shown under the people and in the
+   summary ("View breakdown" lists each person). "Use these prices for every
+   passenger" copies the first person's prices to the others. With the
+   discount, the cost price is the published fare minus the net commission,
+   and the balance commission is the net commission minus the commission
+   given to the customer. If anyone has no profit, you are asked once to
+   confirm, naming them. Requests made before 9 December 2026 were priced as
+   a whole; editing one with several people means entering each person's
+   prices.
+6. **Payment:** for cash, the amount received and the payment evidence (up
+   to 5 images or PDFs, 5 MB each, for example when the client paid in
+   several transfers or from several accounts); for credit, a bar shows what the request takes from the
    client's credit.
 
 **Other currencies (USD, AED, GBP, EUR):** the discount, the prices and the
@@ -406,8 +415,9 @@ under each. A few things to know:
 **Travel packages:** step 4 is the package itself (travellers, travel dates,
 package name, the primary vendor, and the pricing currency for the whole
 package: every component is priced in it). Step 5 is where you add its flights, hotels, visas and other
-services, each with its prices. Travellers, dates and the primary vendor are
-filled in for each one; you can change them. The totals are worked out.
+services, each with its people and each person's prices. Travellers, dates
+and the primary vendor are filled in for each one; you can change them. The
+totals are worked out; the revenue rules apply to the package's total.
 
 Each step is checked before you continue. If the server still refuses
 something (for example a PNR already used), you are taken back to that step.
@@ -439,9 +449,9 @@ something (for example a PNR already used), you are taken back to that step.
   submitter clicks "Make the changes" and changes it once, in the same form,
   checked like a new request; a credit amount is charged again and may need
   both approvals again. It then goes back to the head of Operations for
-  review. Tourism Accounts and everyone told about the transaction are told,
-  and the export marks it "Edited after review". Every step and every change is in the
-  request's history.
+  review. Tourism Accounts and everyone told about the transaction are told.
+  The export marks it "Edited after review" and shows the figures as they
+  are now. Every step and every change is in the request's history.
 - **Part payments (cash):** if the client paid less than the selling price,
   or nothing yet (enter 0; no evidence is needed then), say why in the
   Payment step. The request then needs a first approval and the ED's, like
@@ -452,7 +462,7 @@ something (for example a PNR already used), you are taken back to that step.
   clicks "Ask to add a payment" (a note is optional). The head of Operations
   clicks "Grant payment" or "Decline". Once granted, the submitter clicks
   "Add payment", enters the amount (in Naira, or another currency with that
-  day's rate) and attaches the proof, which is uploaded only when you click
+  day's rate) and attaches the proof (up to 5 files), which is uploaded only when you click
   "Add payment". It then goes back to the head of Operations for review, and
   Tourism Accounts is told. Repeat for each payment until it is paid; more
   than the selling price is labelled "Overpaid".
@@ -486,7 +496,8 @@ something (for example a PNR already used), you are taken back to that step.
     transaction. A credit note comes off what the client owes at once. A
     transfer shows "Awaiting payout": once the head of Operations reviews it,
     Tourism Accounts is told, pays it, clicks "Mark paid out" and attaches
-    the proof.
+    the proof (up to 5 files). A refund's supporting documents can also be
+    up to 5 files.
   - The transaction shows "Partly refunded" or "Refunded" and lists its
     refunds. A transaction with a refund cannot be voided, and an approved
     refund cannot be cancelled.
@@ -527,36 +538,64 @@ transaction is locked, and changes only through an edit the head of
 Operations grants. You are told when one is edited, and told again once its
 day is fully reviewed.
 
-**Exporting transactions (Tourism Accounts and Internal Control):**
+**Exporting transactions (Tourism Accounts, Internal Control and Operations):**
 
 On the Daily review tab, click "Export", choose the first and last day (one
 day, or up to 31), then "Download". The Excel file holds the reviewed
 transactions only:
 
-- **Transactions:** one row per transaction, with the client, relationship
-  manager and referrer, the service's details, every price, the discount
-  figures, each section's currency, rate and amounts as typed, the amount
-  received and the evidence file
-  name, any amount received above the selling price, the credit charged,
-  the approvals, whether it was edited after its review, and for cash
-  the payment status, why it was part paid, later payments and the balance due.
+- **Tickets, Visas, Hotels, Other services, Travel packages:** one sheet per
+  service, each with only its own columns. One row per transaction, with
+  the client, relationship manager and referrer, the service's details,
+  every price, the discount figures (tickets), each section's currency, rate
+  and amounts as typed, the amount received and the evidence file names, any
+  amount received above the selling price, the credit charged, the
+  approvals, who submitted it and when, how many times it was sent back,
+  and for cash the payment status, why it was part paid, later payments and the balance due.
+  Each flight, hotel, visa or other service of a travel package is also a
+  row on its service's sheet, under the package's reference (PKG-…), with
+  its own details and prices (filter the Reference column to "begins with
+  PKG" to see or leave out package parts); the package's payment, credit and approvals are on its row on
+  the Travel packages sheet. When adding up, count a package or its
+  components, not both: the Summary counts each package once.
 - **Later payments:** payments added in those days, with the proof's file
   name and the transaction's balance now.
 - **Refunds:** the refunds reviewed in those days, with the transaction
   refunded, the amount and charges, credit note or transfer, the bank
   details and the payout. They are not in the transaction totals (the
-  Summary has its own Refunds section). The Transactions sheet has a
+  Summary has its own Refunds section). Each service's sheet has a
   "Refund status" column.
 - **Voided:** transactions voided on the day they were submitted, with who
   voided them, when and why. They are not in the totals.
-- **Package components:** each flight, hotel, visa or other service of a
-  travel package, with its own prices.
 - **Summary:** the days, totals by service and by cash or credit, cash
   received, credit charged per client, and how many transactions were left out
   because they are not reviewed yet.
 
+Each sheet's headings are coloured by group (the request, the client, the
+service, prices, payment, credit, approvals), the headings and the first
+column stay in view as you scroll, and every column has a filter. Amounts
+show thousands separators and negative amounts in red; dates read like
+"09 Dec 2026". Each sheet prints landscape, one page wide.
+
 Evidence files are opened from the request in the portal. Every export is
 recorded with your name.
+
+**Choosing sheets and fields.** In the export dialog, pick "Choose sheets
+and fields" instead of "Every sheet and field":
+
+1. Tick the sheets you want. Only the fields of those sheets are listed.
+2. Tick the fields you want. Each group has its own tick to take or leave
+   the whole group, "Find a field" searches by name, and "Select all" or
+   "Clear" act on the fields listed. A field is kept or left out on every
+   sheet that has it (for example "Client"). Reference is always in the
+   file.
+3. Click Download.
+
+To use the same choice again, click "Save as new preset" and give it a name
+(for example "Accounts reconciliation"). Presets are shared with everyone who
+exports: pick one from the Preset list to tick its sheets and fields, then
+change anything for this download. Only whoever saved a preset can save
+changes to it or delete it.
 
 ### CREDIT CLIENTS
 
@@ -603,6 +642,38 @@ Tourism manager, the ED and the MD can view them.
 The optional Relationship Manager and Referrer columns take the person's
 email address.
 6. Click "Confirm import". Everything is imported at once, or nothing is.
+
+### CASH CLIENTS
+
+Clients who pay cash. They have the same details as credit clients, without
+the credit limit, credit days, utilization and currency.
+
+Who can do what: everyone in Tourism Accounts and Tourism Operations, and
+whoever manages credit clients, can add, edit and import cash clients. Anyone
+who can view credit clients can view cash clients.
+
+**Viewing, adding and editing:**
+
+- Open Service Requests, then the Clients tab. If you see both lists, switch
+  between "Credit clients" and "Cash clients" at the top.
+- Click "Add cash client". Only the name is required. Contact person, phone,
+  email, TIN, address, relationship manager, referrer and notes are optional.
+- No two cash clients can have the same name or TIN. The same company can
+  still be a credit client too.
+- Clients are never deleted. Set a client to Inactive instead; inactive
+  clients are not offered on new requests.
+- Open a client to see its details and its history.
+
+**Importing:** works as for credit clients. Download the cash client template
+from "Import spreadsheet". Only the Name column is required.
+
+**On a cash request:** as you type the client's name, matching active cash
+clients are listed. Pick one to link the request to that client: its
+relationship manager and referrer are filled in, and you can still change
+them for this request. A name that is not on the list can still be typed and
+is saved as it is. Typing after picking removes the link. An affiliate's name
+is always typed. The export shows "Cash client on file" (Yes or No) for each
+cash request.
 
 ### GOALS & TARGETS
 

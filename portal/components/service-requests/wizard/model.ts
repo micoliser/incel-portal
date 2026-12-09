@@ -8,10 +8,12 @@ import { formatMoney, type CreditClient } from "@/lib/api/clients";
 import type { UserSummary } from "@/lib/api/types";
 import {
   parseAmount,
-  type Evidence,
+  proofsOf,
   type PartyType,
   type ComponentKind,
   type PaymentType,
+  type PersonPrices,
+  type ProofFile,
   type WizardService,
   type ServiceRequestDetail,
 } from "@/lib/api/service-requests";
@@ -58,15 +60,85 @@ export const SERVICE_CHOICES: Array<{ service: WizardService; text: string }> = 
   { service: "travel_package", text: "Flights, hotels, visas and other services together, as one package." },
 ];
 
+export type PeopleField = "passengers" | "applicants" | "guests" | "beneficiaries";
+
 /** The list of people each service names, one per line. */
-export const PEOPLE: Partial<
-  Record<WizardService, { field: "passengers" | "applicants" | "guests" | "travellers"; one: string; many: string }>
-> = {
+export const PEOPLE: Record<WizardService, { field: PeopleField | "travellers"; one: string; many: string }> = {
   ticket: { field: "passengers", one: "Passenger", many: "Passengers" },
   visa: { field: "applicants", one: "Applicant", many: "Applicants" },
   hotel: { field: "guests", one: "Guest", many: "Guests" },
+  other_service: { field: "beneficiaries", one: "Person", many: "People" },
   travel_package: { field: "travellers", one: "Traveller", many: "Travellers" },
 };
+
+/** The people a package component names: each is priced on their own. */
+export const COMPONENT_PEOPLE: Record<ComponentKind, { field: PeopleField; one: string; many: string }> = {
+  ticket: { field: "passengers", one: "Passenger", many: "Passengers" },
+  visa: { field: "applicants", one: "Applicant", many: "Applicants" },
+  hotel: { field: "guests", one: "Guest", many: "Guests" },
+  other_service: { field: "beneficiaries", one: "Person", many: "People" },
+};
+
+/**
+ * One person's prices (2026-12-09): the price fields a whole booking had, typed
+ * in the pricing currency (a ticket's discount in the discount currency).
+ */
+export type PersonPrice = {
+  selling_price: string;
+  cost_price: string;
+  published_fare: string;
+  net_commission: string;
+  commission_given: string;
+};
+
+export const EMPTY_PRICE: PersonPrice = {
+  selling_price: "",
+  cost_price: "",
+  published_fare: "",
+  net_commission: "",
+  commission_given: "",
+};
+
+/** The people of a list who have a name, each with the row of their prices. */
+export function pricedPeople(names: string[], prices: PersonPrice[]): Array<{ index: number; name: string; price: PersonPrice }> {
+  return names
+    .map((name, index) => ({ index, name: name.trim(), price: prices[index] ?? EMPTY_PRICE }))
+    .filter((person) => person.name);
+}
+
+/**
+ * Prices that follow their people when the list changes: a person keeps their
+ * row, found by place, then by name (a removed or moved person), and a
+ * renamed person (typing) keeps the row in their place.
+ */
+export function realign(before: string[], after: string[], prices: PersonPrice[]): PersonPrice[] {
+  const used = new Set<number>();
+  const result: Array<PersonPrice | null> = after.map((name, index) => {
+    if (before[index] !== undefined && before[index].trim() === name.trim() && prices[index]) {
+      used.add(index);
+      return prices[index];
+    }
+    return null;
+  });
+  after.forEach((name, index) => {
+    if (result[index] || !name.trim()) return;
+    const from = before.findIndex((old, j) => !used.has(j) && old.trim() === name.trim() && prices[j]);
+    if (from >= 0) {
+      used.add(from);
+      result[index] = prices[from];
+    }
+  });
+  // Typed over (one list the same length): the row in their place.
+  if (before.length === after.length) {
+    after.forEach((_name, index) => {
+      if (!result[index] && !used.has(index) && prices[index]) {
+        used.add(index);
+        result[index] = prices[index];
+      }
+    });
+  }
+  return result.map((price) => price ?? { ...EMPTY_PRICE });
+}
 
 export type TicketValues = {
   service: WizardService;
@@ -74,6 +146,8 @@ export type TicketValues = {
   client: CreditClient | null;
   party_type: PartyType;
   client_name: string;
+  /** Cash, for a client: the cash client picked for the name, or null for a typed name. */
+  cash_client: { id: string; name: string } | null;
   /** Cash only (optional); a credit request takes its client's. */
   relationship_manager: UserSummary | null;
   referrer: UserSummary | null;
@@ -96,6 +170,8 @@ export type TicketValues = {
   location: string;
   room_type: string;
   // Other service
+  /** The people using the service. */
+  beneficiaries: string[];
   service_type: string;
   provider: string;
   service_date: string;
@@ -112,26 +188,25 @@ export type TicketValues = {
   discount_fx: boolean;
   discount_currency: string;
   discount_rate: string;
-  published_fare: string;
-  net_commission: string;
-  commission_given: string;
   /** Prices in another currency (always a credit client's own; packages: every component). */
   pricing_fx: boolean;
   pricing_currency: string;
   pricing_rate: string;
   /** The pricing currency was set by hand, so it no longer follows the discount's. */
   pricing_edited: boolean;
-  selling_price: string;
-  cost_price: string;
+  /** Each person's prices, in the rows of the service's people list (PEOPLE). */
+  prices: PersonPrice[];
   /** Cash paid in another currency. */
   payment_fx: boolean;
   payment_currency: string;
   payment_rate: string;
   amount_paid: string;
-  /** Evidence already in storage (kept from an earlier request, or uploaded by a submit that then failed). */
-  evidence: Evidence | null;
-  /** A file chosen now. It stays in the browser and is uploaded only when the request is submitted. */
-  evidence_file: File | null;
+  /**
+   * The payment evidence, up to five files: chosen now (kept in the browser and
+   * uploaded only when the request is submitted) or already in storage (kept
+   * from an earlier request, or uploaded by a submit that then failed).
+   */
+  proofs: ProofFile[];
   /** Cash received below the selling price (nothing included): why. It then needs the approvals. */
   part_payment_reason: string;
   confirm_zero_revenue: boolean;
@@ -143,6 +218,7 @@ export const EMPTY_VALUES: TicketValues = {
   client: null,
   party_type: "client",
   client_name: "",
+  cash_client: null,
   relationship_manager: null,
   referrer: null,
   passengers: [""],
@@ -161,6 +237,7 @@ export const EMPTY_VALUES: TicketValues = {
   hotel_name: "",
   location: "",
   room_type: "",
+  beneficiaries: [""],
   service_type: "",
   provider: "",
   service_date: "",
@@ -175,21 +252,16 @@ export const EMPTY_VALUES: TicketValues = {
   discount_fx: false,
   discount_currency: "",
   discount_rate: "",
-  published_fare: "",
-  net_commission: "",
-  commission_given: "",
   pricing_fx: false,
   pricing_currency: "",
   pricing_rate: "",
   pricing_edited: false,
-  selling_price: "",
-  cost_price: "",
+  prices: [{ ...EMPTY_PRICE }],
   payment_fx: false,
   payment_currency: "",
   payment_rate: "",
   amount_paid: "",
-  evidence: null,
-  evidence_file: null,
+  proofs: [],
   part_payment_reason: "",
   confirm_zero_revenue: false,
 };
@@ -212,14 +284,40 @@ export function valuesFrom(request: ServiceRequestDetail, client: CreditClient |
   const paymentFx = Boolean(request.payment_currency);
   // Amounts as they were typed: in their section's currency when it had one.
   const typed = (fx: boolean, foreign: string | null | undefined, local: string | null | undefined) => text(fx ? foreign : local);
+  const service: WizardService = request.service === "refund" ? "ticket" : request.service;
+  const names = people(
+    service === "ticket"
+      ? ticket?.passengers
+      : service === "visa"
+        ? visa?.applicants
+        : service === "hotel"
+          ? hotel?.guests
+          : service === "other_service"
+            ? (other?.beneficiaries ?? undefined)
+            : undefined,
+  );
+  // Priced as a whole before 2026-12-09: one person takes the whole price; several start empty.
+  const whole: PersonPrice = {
+    selling_price: typed(pricingFx, request.foreign_selling_price, request.selling_price),
+    cost_price: discount ? "" : typed(pricingFx, request.foreign_cost_price, request.cost_price),
+    published_fare: typed(discountFx, ticket?.foreign_published_fare, ticket?.published_fare),
+    net_commission: typed(discountFx, ticket?.foreign_net_commission, ticket?.net_commission),
+    commission_given: typed(discountFx, ticket?.foreign_commission_given, ticket?.commission_given),
+  };
+  const prices = request.participant_prices
+    ? pricesFrom(request.participant_prices, pricingFx, discount, discountFx)
+    : names.length === 1
+      ? [whole]
+      : names.map(() => ({ ...EMPTY_PRICE }));
   return {
     ...EMPTY_VALUES,
     // Refunds have their own form and never reach the wizard.
-    service: request.service === "refund" ? "ticket" : request.service,
+    service,
     payment_type: request.payment_type,
     client,
     party_type: request.party_type,
     client_name: request.payment_type === "cash" ? request.client_name : "",
+    cash_client: request.payment_type === "cash" && request.cash_client ? request.cash_client : null,
     relationship_manager: request.payment_type === "cash" ? request.relationship_manager : null,
     referrer: request.payment_type === "cash" ? request.referrer : null,
     passengers: people(ticket?.passengers),
@@ -238,6 +336,7 @@ export function valuesFrom(request: ServiceRequestDetail, client: CreditClient |
     hotel_name: text(hotel?.hotel_name),
     location: text(hotel?.location),
     room_type: text(hotel?.room_type),
+    beneficiaries: people(other?.beneficiaries ?? undefined),
     service_type: text(other?.service_type),
     provider: text(other?.provider),
     service_date: text(other?.service_date),
@@ -253,22 +352,30 @@ export function valuesFrom(request: ServiceRequestDetail, client: CreditClient |
     discount_fx: discountFx,
     discount_currency: text(ticket?.discount_currency),
     discount_rate: text(ticket?.discount_rate),
-    published_fare: typed(discountFx, ticket?.foreign_published_fare, ticket?.published_fare),
-    net_commission: typed(discountFx, ticket?.foreign_net_commission, ticket?.net_commission),
-    commission_given: typed(discountFx, ticket?.foreign_commission_given, ticket?.commission_given),
     pricing_fx: pricingFx,
     pricing_currency: request.pricing_currency,
     pricing_rate: text(request.pricing_rate),
     pricing_edited: true,
-    selling_price: typed(pricingFx, request.foreign_selling_price, request.selling_price),
-    cost_price: discount ? "" : typed(pricingFx, request.foreign_cost_price, request.cost_price),
+    prices,
     payment_fx: paymentFx,
     payment_currency: request.payment_currency,
     payment_rate: text(request.payment_rate),
     amount_paid: typed(paymentFx, request.foreign_amount_paid, request.amount_paid),
-    evidence: request.evidence,
+    proofs: proofsOf(request.evidence, request.evidence_files),
     part_payment_reason: request.part_payment_reason,
   };
+}
+
+/** Saved per-person prices, as typed: in their section's currency when it had one. */
+function pricesFrom(people: PersonPrices[], pricingFx: boolean, discount: boolean, discountFx: boolean): PersonPrice[] {
+  const pick = (fx: boolean, foreign: string | null | undefined, local: string | null | undefined) => (fx ? foreign : local) ?? "";
+  return people.map((person) => ({
+    selling_price: pick(pricingFx, person.foreign_selling_price, person.selling_price),
+    cost_price: discount ? "" : pick(pricingFx, person.foreign_cost_price, person.cost_price),
+    published_fare: discount ? pick(discountFx, person.foreign_published_fare, person.published_fare) : "",
+    net_commission: discount ? pick(discountFx, person.foreign_net_commission, person.net_commission) : "",
+    commission_given: discount ? pick(discountFx, person.foreign_commission_given, person.commission_given) : "",
+  }));
 }
 
 // Travel package components ---------------------------------------------------
@@ -301,6 +408,7 @@ export type ComponentValues = {
   hotel_name: string;
   location: string;
   room_type: string;
+  beneficiaries: string[];
   service_type: string;
   provider: string;
   service_date: string;
@@ -311,12 +419,8 @@ export type ComponentValues = {
   discount_fx: boolean;
   discount_currency: string;
   discount_rate: string;
-  published_fare: string;
-  net_commission: string;
-  commission_given: string;
-  /** In the package's pricing currency. */
-  selling_price: string;
-  cost_price: string;
+  /** Each person's prices (in the package's pricing currency), in the rows of its people (COMPONENT_PEOPLE). */
+  prices: PersonPrice[];
 };
 
 type PackageSource = "travellers" | "travel_start" | "travel_end" | "primary_vendor";
@@ -326,7 +430,7 @@ export const PREFILLS: Record<ComponentKind, Partial<Record<keyof ComponentValue
   ticket: { passengers: "travellers", departure_date: "travel_start", return_date: "travel_end", vendor: "primary_vendor" },
   hotel: { guests: "travellers", check_in: "travel_start", check_out: "travel_end", vendor: "primary_vendor" },
   visa: { applicants: "travellers", vendor: "primary_vendor" },
-  other_service: { vendor: "primary_vendor" },
+  other_service: { beneficiaries: "travellers", vendor: "primary_vendor" },
 };
 
 const BLANK_COMPONENT: Omit<ComponentValues, "key" | "kind"> = {
@@ -346,6 +450,7 @@ const BLANK_COMPONENT: Omit<ComponentValues, "key" | "kind"> = {
   hotel_name: "",
   location: "",
   room_type: "",
+  beneficiaries: [""],
   service_type: "",
   provider: "",
   service_date: "",
@@ -355,11 +460,7 @@ const BLANK_COMPONENT: Omit<ComponentValues, "key" | "kind"> = {
   discount_fx: false,
   discount_currency: "",
   discount_rate: "",
-  published_fare: "",
-  net_commission: "",
-  commission_given: "",
-  selling_price: "",
-  cost_price: "",
+  prices: [{ ...EMPTY_PRICE }],
 };
 
 let componentKey = 0;
@@ -376,7 +477,20 @@ export function withPrefills(component: ComponentValues, values: TicketValues): 
   for (const [field, source] of Object.entries(PREFILLS[component.kind])) {
     if (source && !component.edited.includes(field)) next[field] = fromPackage(values, source);
   }
-  return next as ComponentValues;
+  return withComponentPeople(component, next as ComponentValues);
+}
+
+/** A component whose people changed: their prices follow them. */
+export function withComponentPeople(before: ComponentValues, after: ComponentValues): ComponentValues {
+  const field = COMPONENT_PEOPLE[after.kind].field;
+  if (before[field] === after[field]) return after;
+  return { ...after, prices: realign(before[field], after[field], before.prices) };
+}
+
+/** The request's people list, for the service it is now. */
+export function peopleOf(values: TicketValues): string[] {
+  const field = PEOPLE[values.service].field;
+  return field === "travellers" ? [] : values[field];
 }
 
 export function newComponent(kind: ComponentKind, values: TicketValues): ComponentValues {
@@ -398,6 +512,19 @@ function componentFrom(component: ServiceRequestDetail["components"][number], pr
   const discountFx = discount && Boolean(textOf("discount_currency"));
   const discountAmount = (name: string) => textOf(discountFx ? `foreign_${name}` : name);
   const price = (foreign: string | null, local: string) => (pricingFx ? (foreign ?? "") : local);
+  const names = listOf(COMPONENT_PEOPLE[component.kind].field);
+  const whole: PersonPrice = {
+    selling_price: price(component.foreign_selling_price, component.selling_price),
+    cost_price: discount ? "" : price(component.foreign_cost_price, component.cost_price),
+    published_fare: discountAmount("published_fare"),
+    net_commission: discountAmount("net_commission"),
+    commission_given: discountAmount("commission_given"),
+  };
+  const prices = component.participant_prices
+    ? pricesFrom(component.participant_prices, pricingFx, discount, discountFx)
+    : names.length === 1
+      ? [whole]
+      : names.map(() => ({ ...EMPTY_PRICE }));
   return {
     ...BLANK_COMPONENT,
     key: nextKey(),
@@ -419,6 +546,7 @@ function componentFrom(component: ServiceRequestDetail["components"][number], pr
     hotel_name: textOf("hotel_name"),
     location: textOf("location"),
     room_type: textOf("room_type"),
+    beneficiaries: listOf("beneficiaries"),
     service_type: textOf("service_type"),
     provider: textOf("provider"),
     service_date: textOf("service_date"),
@@ -428,11 +556,7 @@ function componentFrom(component: ServiceRequestDetail["components"][number], pr
     discount_fx: discountFx,
     discount_currency: discountFx ? textOf("discount_currency") : "",
     discount_rate: discountFx ? textOf("discount_rate") : "",
-    published_fare: discountAmount("published_fare"),
-    net_commission: discountAmount("net_commission"),
-    commission_given: discountAmount("commission_given"),
-    selling_price: price(component.foreign_selling_price, component.selling_price),
-    cost_price: discount ? "" : price(component.foreign_cost_price, component.cost_price),
+    prices,
   };
 }
 
@@ -523,12 +647,65 @@ export function inCurrency(amount: number | null, fx: Fx | string): string {
 
 // Figures -----------------------------------------------------------------------
 
+/** One person's numbers: as a whole booking's, worked out the way the API does. */
+export type PersonFigures = {
+  /** Their row in the people list. */
+  index: number;
+  name: string;
+  /** In the discount's currency. */
+  balanceCommission: number | null;
+  /** In the pricing currency. */
+  costFromDiscount: number | null;
+  selling: number | null;
+  cost: number | null;
+  revenue: number | null;
+  sellingNaira: number | null;
+  costNaira: number | null;
+  revenueNaira: number | null;
+};
+
+export function personFigures(
+  person: { index: number; name: string; price: PersonPrice },
+  discount: boolean,
+  discountFx: Fx,
+  pricingFx: Fx,
+): PersonFigures {
+  const fare = parseAmount(person.price.published_fare);
+  const net = parseAmount(person.price.net_commission);
+  const given = parseAmount(person.price.commission_given);
+  const complete = discount && fare !== null && net !== null && given !== null;
+  // The formula Tourism uses (service_requests/validation.py: ticket_costs):
+  // cost = published fare − net commission, then into the pricing currency.
+  const costFromDiscount = complete ? between(moneyMinus(fare, net), discountFx, pricingFx) : null;
+  const selling = parseAmount(person.price.selling_price);
+  const cost = discount ? costFromDiscount : parseAmount(person.price.cost_price);
+  const sellingNaira = toNaira(selling, pricingFx);
+  const costNaira = toNaira(cost, pricingFx);
+  return {
+    index: person.index,
+    name: person.name,
+    balanceCommission: complete ? moneyMinus(net, given) : null,
+    costFromDiscount,
+    selling,
+    cost,
+    revenue: selling !== null && cost !== null ? moneyMinus(selling, cost) : null,
+    sellingNaira,
+    costNaira,
+    revenueNaira: sellingNaira !== null && costNaira !== null ? moneyMinus(sellingNaira, costNaira) : null,
+  };
+}
+
+/** The exact sum, or null while any is unknown (or there is nothing to add). */
+const total = (list: Array<number | null>) => (list.length && list.every((n) => n !== null) ? moneySum(list as number[]) : null);
+
 export type ComponentFigures = {
   /** The flight discount's currency. */
   discountFx: Fx;
+  /** Each named person's numbers. */
+  people: PersonFigures[];
   /** In the discount's currency. */
   balanceCommission: number | null;
-  /** In the package's pricing currency. */
+  /** In the package's pricing currency: the people's totals. */
   selling: number | null;
   cost: number | null;
   costFromDiscount: number | null;
@@ -536,25 +713,22 @@ export type ComponentFigures = {
   costNaira: number | null;
 };
 
-/** A component's numbers: its prices in the package's pricing currency, a flight's discount in its own. */
+/** A component's numbers: each person's prices in the package's pricing currency, a flight's discount in its own. */
 export function componentFigures(component: ComponentValues, pricingFx: Fx, earlier: Fx[]): ComponentFigures {
   const discount = component.kind === "ticket" && component.discount;
   const discountFx = discount ? sectionFx(component.discount_fx, component.discount_currency, component.discount_rate, earlier) : null;
-  const fare = parseAmount(component.published_fare);
-  const net = parseAmount(component.net_commission);
-  const given = parseAmount(component.commission_given);
-  const complete = discount && fare !== null && net !== null && given !== null;
-  const costFromDiscount = complete ? between(moneyMinus(fare, net), discountFx, pricingFx) : null;
-  const selling = parseAmount(component.selling_price);
-  const cost = discount ? costFromDiscount : parseAmount(component.cost_price);
+  const people = pricedPeople(component[COMPONENT_PEOPLE[component.kind].field], component.prices).map((person) =>
+    personFigures(person, discount, discountFx, pricingFx),
+  );
   return {
     discountFx,
-    balanceCommission: complete ? moneyMinus(net, given) : null,
-    selling,
-    cost,
-    costFromDiscount,
-    sellingNaira: toNaira(selling, pricingFx),
-    costNaira: toNaira(cost, pricingFx),
+    people,
+    balanceCommission: total(people.map((p) => p.balanceCommission)),
+    selling: total(people.map((p) => p.selling)),
+    cost: total(people.map((p) => p.cost)),
+    costFromDiscount: total(people.map((p) => p.costFromDiscount)),
+    sellingNaira: total(people.map((p) => p.sellingNaira)),
+    costNaira: total(people.map((p) => p.costNaira)),
   };
 }
 
@@ -569,6 +743,9 @@ export function packageParts(values: TicketValues, pricingFx: Fx): ComponentFigu
 }
 
 export type Figures = {
+  isPackage: boolean;
+  /** Each named person's numbers (not a package's: its components have them). */
+  people: PersonFigures[];
   credit: boolean;
   /** A credit client billed in another currency: the pricing currency is its, fixed. */
   foreignClient: boolean;
@@ -625,21 +802,20 @@ export function figures(values: TicketValues): Figures {
   const discountFx = discountUsed ? sectionFx(values.discount_fx, values.discount_currency, values.discount_rate, []) : null;
   // A package's pricing is set before its components (and their discounts).
   const pricingFx = pricingFxOf(values, isPackage ? [] : [discountFx]);
-  const fare = parseAmount(values.published_fare);
-  const net = parseAmount(values.net_commission);
-  const given = parseAmount(values.commission_given);
-  const complete = discountUsed && fare !== null && net !== null && given !== null;
-  // The formula Tourism uses (service_requests/validation.py: ticket_costs):
-  // cost = published fare − net commission, then into the pricing currency.
-  const costFromDiscount = complete ? between(moneyMinus(fare, net), discountFx, pricingFx) : null;
-  const balanceCommission = complete ? moneyMinus(net, given) : null;
+  // Each person priced on their own; the request's prices are their totals.
+  const people = isPackage
+    ? []
+    : pricedPeople(peopleOf(values), values.prices).map((person) => personFigures(person, discountUsed, discountFx, pricingFx));
+  const costFromDiscount = total(people.map((p) => p.costFromDiscount));
+  const balanceCommission = total(people.map((p) => p.balanceCommission));
   const parts = isPackage ? packageParts(values, pricingFx) : [];
-  const sum = (list: Array<number | null>) => (list.length && list.every((n) => n !== null) ? moneySum(list as number[]) : null);
-  const selling = isPackage ? sum(parts.map((p) => p.selling)) : parseAmount(values.selling_price);
-  const cost = isPackage ? sum(parts.map((p) => p.cost)) : discountUsed ? costFromDiscount : parseAmount(values.cost_price);
+  const priced: Array<{ selling: number | null; cost: number | null; sellingNaira: number | null; costNaira: number | null }> =
+    isPackage ? parts : people;
+  const selling = total(priced.map((p) => p.selling));
+  const cost = total(priced.map((p) => p.cost));
   const revenue = selling !== null && cost !== null ? moneyMinus(selling, cost) : null;
-  const sellingNaira = isPackage ? sum(parts.map((p) => p.sellingNaira)) : toNaira(selling, pricingFx);
-  const costNaira = isPackage ? sum(parts.map((p) => p.costNaira)) : toNaira(cost, pricingFx);
+  const sellingNaira = total(priced.map((p) => p.sellingNaira));
+  const costNaira = total(priced.map((p) => p.costNaira));
   const revenueNaira = sellingNaira !== null && costNaira !== null ? moneyMinus(sellingNaira, costNaira) : null;
 
   const earlierForPayment: Fx[] = [discountFx, pricingFx, ...parts.map((p) => p.discountFx)];
@@ -657,6 +833,8 @@ export function figures(values: TicketValues): Figures {
   const available = credit ? Number(client.available_balance) : null;
   const balanceAfter = requested !== null && available !== null ? moneyMinus(available, requested) : null;
   return {
+    isPackage,
+    people,
     credit,
     foreignClient,
     discountUsed,
@@ -690,10 +868,18 @@ export function figures(values: TicketValues): Figures {
   };
 }
 
-/** Revenue in either currency is zero: it must be confirmed. */
-export const zeroRevenue = (f: Figures) => f.revenue === 0 || f.revenueNaira === 0;
-/** Revenue in either currency is negative. */
-export const negativeRevenue = (f: Figures) => (f.revenue !== null && f.revenue < 0) || (f.revenueNaira !== null && f.revenueNaira < 0);
+const isZero = (p: { revenue: number | null; revenueNaira: number | null }) => p.revenue === 0 || p.revenueNaira === 0;
+const isNegative = (p: { revenue: number | null; revenueNaira: number | null }) =>
+  (p.revenue !== null && p.revenue < 0) || (p.revenueNaira !== null && p.revenueNaira < 0);
+
+/** The people with no profit (in either currency): confirmed once, by name. */
+export const zeroPeople = (f: Figures) => f.people.filter((p) => isZero(p) && !isNegative(p)).map((p) => p.name);
+/** No profit somewhere (a package: on its total): it must be confirmed. */
+export const zeroRevenue = (f: Figures) => (f.isPackage ? isZero(f) : zeroPeople(f).length > 0);
+/** Revenue below zero for someone (a package: on its total). */
+export const negativeRevenue = (f: Figures) => (f.isPackage ? isNegative(f) : f.people.some(isNegative));
+/** One person's revenue, in either currency. */
+export const personTone = (p: PersonFigures): "bad" | "warn" | undefined => (isNegative(p) ? "bad" : isZero(p) ? "warn" : undefined);
 
 /**
  * The pricing currency follows the discount's until it is set by hand (team
@@ -777,22 +963,16 @@ export function checkStep(step: StepId, values: TicketValues): Errors {
   }
 
   if (step === "pricing" && values.service !== "travel_package") {
-    if (f.discountUsed) {
-      const fare = amount("published_fare", "Published fare");
-      const net = amount("net_commission", "Net commission");
-      const given = amount("commission_given", "Commission given to the customer");
-      if (fare !== null && net !== null && net > fare) errors.net_commission = "Net commission cannot be more than the published fare.";
-      if (net !== null && given !== null && given > net) {
-        errors.commission_given = "Commission given to the customer cannot be more than the net commission.";
-      }
-      checkFx(f.discountFx, values.discount_rate, "discount", put);
-    } else {
-      amount("cost_price", "Cost price");
-    }
+    if (f.discountUsed) checkFx(f.discountFx, values.discount_rate, "discount", put);
     checkFx(f.pricingFx, values.pricing_rate, "pricing", put);
-    const selling = amount("selling_price", "Selling price");
-    if (selling !== null && selling <= 0) errors.selling_price = "Selling price must be more than 0.";
-    if (!errors.selling_price && negativeRevenue(f)) errors.selling_price = "Selling price is below the cost price.";
+    const people = pricedPeople(peopleOf(values), values.prices);
+    if (!people.length) errors.prices = `Add the ${PEOPLE[values.service].many.toLowerCase()} on the previous step first.`;
+    people.forEach((person, n) => {
+      const putOn = (field: string, message: string) => {
+        errors[`prices.${person.index}.${field}`] = message;
+      };
+      checkPersonPrice(person.price, f.discountUsed, putOn, f.people[n], true);
+    });
   }
 
   if (step === "settlement" && values.payment_type === "cash") {
@@ -802,13 +982,15 @@ export function checkStep(step: StepId, values: TicketValues): Errors {
     else if (paid !== null && f.partPaid && !values.part_payment_reason.trim()) {
       errors.part_payment_reason = "Say why the client paid less than the selling price.";
     }
-    if (paid !== 0 && !values.evidence && !values.evidence_file) {
+    if (paid !== 0 && !values.proofs.length) {
       errors.evidence = "Attach the payment evidence (an image or a PDF).";
     }
   }
 
   if (step === "review" && zeroRevenue(f) && !values.confirm_zero_revenue) {
-    errors.confirm_zero_revenue = "Confirm that there is no profit on this transaction.";
+    errors.confirm_zero_revenue = f.isPackage
+      ? "Confirm that there is no profit on this transaction."
+      : `Confirm that there is no profit on ${zeroPeople(f).join(", ")}.`;
   }
   return errors;
 }
@@ -828,11 +1010,45 @@ function checkFx(fx: Fx, rate: string, section: "discount" | "pricing" | "paymen
 }
 
 type Put = (field: string, message: string) => void;
+
+/**
+ * One person's prices, by the rules a whole booking has. `eachRevenue`: refuse
+ * a revenue below zero (a package's people are checked on its total only).
+ */
+function checkPersonPrice(price: PersonPrice, discount: boolean, put: Put, figures: PersonFigures | undefined, eachRevenue: boolean) {
+  const value = (field: keyof PersonPrice, label: string) => {
+    const raw = price[field].trim();
+    if (!raw) {
+      put(field, `${label} is required.`);
+      return null;
+    }
+    const number = parseAmount(raw);
+    if (number === null || number < 0) {
+      put(field, `${label} must be an amount, e.g. 150000.`);
+      return null;
+    }
+    return number;
+  };
+  if (discount) {
+    const fare = value("published_fare", "Published fare");
+    const net = value("net_commission", "Net commission");
+    const given = value("commission_given", "Commission given to the customer");
+    if (fare !== null && net !== null && net > fare) put("net_commission", "Net commission cannot be more than the published fare.");
+    if (net !== null && given !== null && given > net) {
+      put("commission_given", "Commission given to the customer cannot be more than the net commission.");
+    }
+  } else {
+    value("cost_price", "Cost price");
+  }
+  const selling = value("selling_price", "Selling price");
+  if (selling !== null && selling <= 0) put("selling_price", "Selling price must be more than 0.");
+  else if (selling !== null && eachRevenue && figures && isNegative(figures)) put("selling_price", "Selling price is below the cost price.");
+}
 type DetailSource = Pick<
   ComponentValues,
   | "passengers" | "airline" | "pnr" | "departure_date" | "return_date" | "route" | "applicants" | "country"
   | "visa_type" | "guests" | "check_in" | "check_out" | "hotel_name" | "location" | "service_type" | "provider"
-  | "service_date" | "duration" | "vendor"
+  | "service_date" | "duration" | "vendor" | "beneficiaries"
 >;
 
 /** A service's own fields, for a standalone request or a package component (the same rules). */
@@ -855,6 +1071,7 @@ export function checkDetails(kind: ComponentKind, src: DetailSource, put: Put) {
     required("location", "Location");
     required("vendor", "Vendor");
   } else if (kind === "other_service") {
+    if (!people(src.beneficiaries)) put("beneficiaries", "Add at least one person.");
     required("service_type", "Service type");
     required("provider", "Service provider");
     required("service_date", "Service date");
@@ -884,33 +1101,11 @@ function checkComponentPricing(
   put: Put,
   pnrs: Map<string, number>,
 ) {
-  const value = (field: keyof ComponentValues, label: string) => {
-    const raw = String(component[field] ?? "").trim();
-    if (!raw) {
-      put(field, `${label} is required.`);
-      return null;
-    }
-    const number = parseAmount(raw);
-    if (number === null || number < 0) {
-      put(field, `${label} must be an amount, e.g. 150000.`);
-      return null;
-    }
-    return number;
-  };
-  if (component.kind === "ticket" && component.discount) {
-    const fare = value("published_fare", "Published fare");
-    const net = value("net_commission", "Net commission");
-    const given = value("commission_given", "Commission given to the customer");
-    if (fare !== null && net !== null && net > fare) put("net_commission", "Net commission cannot be more than the published fare.");
-    if (net !== null && given !== null && given > net) {
-      put("commission_given", "Commission given to the customer cannot be more than the net commission.");
-    }
-    checkFx(part.discountFx, component.discount_rate, "discount", put);
-  } else {
-    value("cost_price", "Cost price");
-  }
-  const selling = value("selling_price", "Selling price");
-  if (selling !== null && selling <= 0) put("selling_price", "Selling price must be more than 0.");
+  const discount = component.kind === "ticket" && component.discount;
+  if (discount) checkFx(part.discountFx, component.discount_rate, "discount", put);
+  pricedPeople(component[COMPONENT_PEOPLE[component.kind].field], component.prices).forEach((person, n) => {
+    checkPersonPrice(person.price, discount, (field, message) => put(`prices.${person.index}.${field}`, message), part.people[n], false);
+  });
   if (component.kind === "ticket") {
     const pnr = component.pnr.replace(/\s/g, "").toUpperCase();
     if (pnr && pnrs.has(pnr)) put("pnr", `Flight ${(pnrs.get(pnr) ?? 0) + 1} in this package already uses this PNR.`);
@@ -923,6 +1118,7 @@ export const FIELD_STEP: Record<string, StepId> = {
   payment_type: "payment",
   client_id: "client",
   client_name: "client",
+  cash_client_id: "client",
   relationship_manager_id: "client",
   referrer_id: "client",
   party_type: "client",
@@ -941,6 +1137,7 @@ export const FIELD_STEP: Record<string, StepId> = {
   check_out: "details",
   hotel_name: "details",
   location: "details",
+  beneficiaries: "details",
   service_type: "details",
   provider: "details",
   service_date: "details",
@@ -952,6 +1149,8 @@ export const FIELD_STEP: Record<string, StepId> = {
   package_name: "details",
   primary_vendor: "details",
   components: "pricing",
+  prices: "pricing",
+  participant_prices: "pricing",
   published_fare: "pricing",
   net_commission: "pricing",
   commission_given: "pricing",

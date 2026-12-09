@@ -144,6 +144,8 @@ export type RefundDetails = {
   paid_out_at: string | null;
   paid_out_by: UserSummary | null;
   payout_name: string;
+  /** Every payout proof file, in order (the first is payout_name). */
+  payout_files: ProofName[];
 };
 
 /** One refund of a transaction, on the transaction's page. */
@@ -203,10 +205,15 @@ export type RefundPayload = {
   bank_name: string;
   account_number: string;
   account_name: string;
-  evidence: Evidence;
+  /** The first supporting document; `evidence_files` has every one (up to 5). */
+  evidence: Evidence | null;
+  evidence_files?: Evidence[];
   check_only?: boolean;
   client_token?: string;
 };
+
+/** A proof file's name and type (to open it by its number, from 1). */
+export type ProofName = { file_name: string; content_type: string };
 
 export type PaymentStatus = "" | "not_paid" | "partially_paid" | "paid";
 
@@ -227,6 +234,8 @@ export type RequestPayment = {
   foreign_amount: string | null;
   evidence_name: string;
   evidence_type: string;
+  /** Every proof file, in order (the first is evidence_name). */
+  evidence_files: ProofName[];
   recorded_by: UserSummary;
   created_at: string;
 };
@@ -271,6 +280,8 @@ export type HotelDetails = {
   vendor: string;
 };
 export type OtherServiceDetails = {
+  /** The people using the service (null on requests made before 2026-12-09). */
+  beneficiaries: string[] | null;
   service_type: string;
   provider: string;
   service_date: string;
@@ -298,6 +309,37 @@ export type PackageComponent = {
   /** As typed, when the package is priced in another currency. */
   foreign_selling_price: string | null;
   foreign_cost_price: string | null;
+  /** Each person's prices; the prices above are their totals. Null: priced as a whole. */
+  participant_prices: PersonPrices[] | null;
+};
+
+/** One person's own prices (2026-12-09). Amounts are text; Naira unless named foreign_ (as typed). */
+export type PersonPrices = {
+  name: string;
+  selling_price: string | null;
+  cost_price: string | null;
+  revenue: string | null;
+  foreign_selling_price: string | null;
+  foreign_cost_price: string | null;
+  foreign_revenue: string | null;
+  /** A ticket's discount, when it has one. */
+  published_fare?: string | null;
+  net_commission?: string | null;
+  commission_given?: string | null;
+  balance_commission?: string | null;
+  foreign_published_fare?: string | null;
+  foreign_net_commission?: string | null;
+  foreign_commission_given?: string | null;
+  foreign_balance_commission?: string | null;
+};
+
+/** What a form sends for one person, in the order of the names. */
+export type PersonPricesPayload = {
+  selling_price: string | null;
+  cost_price?: string | null;
+  published_fare?: string | null;
+  net_commission?: string | null;
+  commission_given?: string | null;
 };
 
 export type ServiceRequestDetail = ServiceRequestSummary & {
@@ -308,6 +350,8 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
   package: PackageDetails | null;
   components: PackageComponent[];
   client_id: string | null;
+  /** A cash request's client picked from the cash client list, or null for a typed name. */
+  cash_client?: { id: string; name: string; status: "active" | "inactive" } | null;
   cost_price: string;
   revenue: string;
   /** "" for Naira; otherwise the currency the prices were typed in, its rate and the prices as typed. */
@@ -316,6 +360,8 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
   foreign_selling_price: string | null;
   foreign_cost_price: string | null;
   foreign_revenue: string | null;
+  /** Each person's prices; the prices above are their totals. Null: priced as a whole (before 2026-12-09). */
+  participant_prices: PersonPrices[] | null;
   /** Cash: in Naira. */
   amount_paid: string | null;
   /** "" for Naira; otherwise the currency the client paid in, its rate and the amount as typed. */
@@ -323,6 +369,8 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
   payment_rate: string | null;
   foreign_amount_paid: string | null;
   evidence: Evidence | null;
+  /** Every payment evidence file (a refund: supporting document), in order; the first is `evidence`. */
+  evidence_files: Evidence[];
   credit: {
     currency: string;
     credit_limit: string;
@@ -436,6 +484,8 @@ export type RequestPayload = {
   party_type?: PartyType;
   client_id?: string | null;
   client_name?: string;
+  /** Cash, for a client (not an affiliate): the cash client picked from the list. */
+  cash_client_id?: string | null;
   /** Cash only: a credit request takes its client's. */
   relationship_manager_id?: number | null;
   referrer_id?: number | null;
@@ -458,6 +508,7 @@ export type RequestPayload = {
   location?: string;
   room_type?: string;
   // Other service
+  beneficiaries?: string[];
   service_type?: string;
   provider?: string;
   service_date?: string;
@@ -475,6 +526,8 @@ export type RequestPayload = {
   commission_given?: string | null;
   selling_price?: string;
   cost_price?: string | null;
+  /** Each person's prices, one per name: the request's prices are then their totals. */
+  participant_prices?: PersonPricesPayload[];
   confirm_zero_revenue?: boolean;
   // Each section's amounts are typed in its currency ("" for Naira) at its rate.
   discount_currency?: string;
@@ -487,6 +540,8 @@ export type RequestPayload = {
   payment_currency?: string;
   payment_rate?: string | null;
   evidence?: Evidence | null;
+  /** Every payment evidence file (up to 5); the first is also `evidence`. */
+  evidence_files?: Evidence[];
   created_from?: string | null;
   /** Check the form without saving it (done before the evidence is uploaded). */
   check_only?: boolean;
@@ -615,15 +670,128 @@ export async function exportTransactions(start: string, end: string) {
     });
     return { blob: response.data, name: exportFileName(start, end) };
   } catch (error) {
-    const response = (error as { response?: { data?: unknown } }).response;
-    if (response?.data instanceof Blob) {
-      try {
-        response.data = JSON.parse(await response.data.text());
-      } catch {
-        // Not JSON: leave it for the generic message.
-      }
+    throw await readBlobError(error);
+  }
+}
+
+/** An error whose body came back as a Blob, with the body read as JSON when it is. */
+async function readBlobError(error: unknown) {
+  const response = (error as { response?: { data?: unknown } }).response;
+  if (response?.data instanceof Blob) {
+    try {
+      response.data = JSON.parse(await response.data.text());
+    } catch {
+      // Not JSON: leave it for the generic message.
     }
-    throw error;
+  }
+  return error;
+}
+
+// Choosing the export's sheets and fields, and named presets (2026-12-09).
+
+export type ExportSheet = { key: string; label: string };
+
+/** A column of the export; one field covers that column on every sheet that has it. */
+export type ExportField = {
+  key: string;
+  label: string;
+  /** Reference: always in the file. */
+  always: boolean;
+  /** The keys of the sheets that have this column. */
+  sheets: string[];
+};
+
+export type ExportChoices = {
+  sheets: ExportSheet[];
+  groups: { label: string; fields: ExportField[] }[];
+};
+
+export type ExportPreset = {
+  id: number;
+  name: string;
+  sheets: string[];
+  fields: string[];
+  created_by: UserSummary | null;
+  /** Only whoever saved a preset renames, changes or deletes it. */
+  can_change: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ExportChoice = { sheets: string[]; fields: string[] };
+
+export async function fetchExportChoices() {
+  const response = await apiClient.get<ExportChoices>("/service-requests/export/choices");
+  return response.data;
+}
+
+export async function fetchExportPresets() {
+  const response = await apiClient.get<Paginated<ExportPreset>>("/service-requests/export/presets", {
+    params: { page_size: 100 },
+  });
+  return response.data.results;
+}
+
+export async function createExportPreset(name: string, choice: ExportChoice) {
+  const response = await apiClient.post<ExportPreset>("/service-requests/export/presets", { name, ...choice });
+  return response.data;
+}
+
+export async function updateExportPreset(id: number, changes: Partial<ExportChoice & { name: string }>) {
+  const response = await apiClient.patch<ExportPreset>(`/service-requests/export/presets/${id}`, changes);
+  return response.data;
+}
+
+export async function deleteExportPreset(id: number) {
+  await apiClient.delete(`/service-requests/export/presets/${id}`);
+}
+
+/** Every sheet and every field: what "All sheets and fields" exports. */
+export function fullChoice(choices: ExportChoices): ExportChoice {
+  return {
+    sheets: choices.sheets.map((sheet) => sheet.key),
+    fields: choices.groups.flatMap((group) => group.fields.map((field) => field.key)),
+  };
+}
+
+/**
+ * A saved preset as a choice this exporter can make: sheets or fields it no
+ * longer has (or that were renamed since) are dropped.
+ */
+export function presetChoice(preset: ExportPreset, choices: ExportChoices): ExportChoice {
+  const sheets = new Set(choices.sheets.map((sheet) => sheet.key));
+  const fields = new Set(choices.groups.flatMap((group) => group.fields.map((field) => field.key)));
+  return {
+    sheets: preset.sheets.filter((key) => sheets.has(key)),
+    fields: preset.fields.filter((key) => fields.has(key)),
+  };
+}
+
+/** The groups of fields on at least one of the chosen sheets (Summary has none). */
+export function fieldsOnSheets(choices: ExportChoices, sheets: string[]) {
+  const chosen = new Set(sheets);
+  return choices.groups
+    .map((group) => ({ ...group, fields: group.fields.filter((field) => field.sheets.some((key) => chosen.has(key))) }))
+    .filter((group) => group.fields.length > 0);
+}
+
+/** Whether two choices pick the same sheets and fields, whatever the order. */
+export function sameChoice(a: ExportChoice, b: ExportChoice) {
+  const same = (x: string[], y: string[]) => x.length === y.length && new Set([...x, ...y]).size === x.length;
+  return same(a.sheets, b.sheets) && same(a.fields, b.fields);
+}
+
+/** The export with only the chosen sheets and fields (Reference is always kept). */
+export async function exportChosen(start: string, end: string, choice: ExportChoice) {
+  try {
+    const response = await apiClient.post<Blob>(
+      "/service-requests/export/custom",
+      { start, end: end || start, sheets: choice.sheets, fields: choice.fields },
+      { responseType: "blob" },
+    );
+    return { blob: response.data, name: exportFileName(start, end) };
+  } catch (error) {
+    throw await readBlobError(error);
   }
 }
 
@@ -664,7 +832,8 @@ export type PaymentPayload = {
   amount: string;
   currency: string;
   rate: string | null;
-  evidence: Evidence;
+  evidence: Evidence | null;
+  evidence_files?: Evidence[];
   check_only?: boolean;
 };
 
@@ -711,14 +880,14 @@ export async function sendBackRefund(id: string, reason: string) {
   return response.data;
 }
 
-export async function checkPayout(id: string, evidence: Evidence) {
-  const response = await apiClient.post<{ ok: true }>(`/service-requests/${id}/pay-out`, { evidence, check_only: true });
+export async function checkPayout(id: string, files: Evidence[]) {
+  const response = await apiClient.post<{ ok: true }>(`/service-requests/${id}/pay-out`, { ...proofFields(files), check_only: true });
   return response.data;
 }
 
-/** Tourism Accounts marks a refund transfer paid out, with the proof. */
-export async function payOutRefund(id: string, evidence: Evidence) {
-  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/pay-out`, { evidence });
+/** Tourism Accounts marks a refund transfer paid out, with the proof (up to 5 files). */
+export async function payOutRefund(id: string, files: Evidence[]) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/pay-out`, proofFields(files));
   return response.data;
 }
 
@@ -731,9 +900,13 @@ export async function addComment(id: string, text: string) {
 }
 
 /** A short-lived link to the payment evidence (a refund's supporting document), to a later
- *  payment's when `payment` is given, or to a refund transfer's proof when it is "payout". */
-export async function evidenceLink(id: string, payment?: string) {
-  const params = payment === "payout" ? { payout: "true" } : payment ? { payment } : undefined;
+ *  payment's when `payment` is given, or to a refund transfer's proof when it is "payout".
+ *  `file` picks one of several, from 1. */
+export async function evidenceLink(id: string, payment?: string, file = 1) {
+  const params = {
+    ...(payment === "payout" ? { payout: "true" } : payment ? { payment } : {}),
+    ...(file > 1 ? { file } : {}),
+  };
   const response = await apiClient.get<{ url: string }>(`/service-requests/${id}/evidence`, { params });
   return response.data.url;
 }
@@ -769,6 +942,62 @@ export async function uploadEvidence(file: File): Promise<Evidence> {
   });
   if (!uploaded.ok) throw new Error(`The upload failed (status ${uploaded.status}). Try again.`);
   return { object_key: data.object_key, file_name: file.name, content_type: data.content_type, size: file.size };
+}
+
+/** At most this many proof files per upload (2026-12-09), each up to EVIDENCE_MAX_BYTES. */
+export const MAX_EVIDENCE_FILES = 5;
+
+/**
+ * A proof file on a form: one chosen now (`file`, uploaded only when the form
+ * is sent) or one already kept (`kept`: from the request being changed, or the
+ * one a copy starts from).
+ */
+export type ProofFile = { id: string; name: string; type: string; size: number; file: File | null; kept: Evidence | null };
+
+let proofCount = 0;
+const proofId = () => `proof-${(proofCount += 1)}`;
+
+export function proofFromFile(file: File): ProofFile {
+  return { id: proofId(), name: file.name, type: file.type, size: file.size, file, kept: null };
+}
+
+export function proofFromEvidence(evidence: Evidence): ProofFile {
+  return {
+    id: proofId(), name: evidence.file_name, type: evidence.content_type, size: evidence.size, file: null, kept: evidence,
+  };
+}
+
+/** A request's kept files: every one, or its single `evidence` from before 2026-12-09. */
+export function proofsOf(evidence: Evidence | null, files: Evidence[] | undefined): ProofFile[] {
+  return (files?.length ? files : evidence ? [evidence] : []).map(proofFromEvidence);
+}
+
+/** The files as the check before uploading sees them: a new one is described, with no key. */
+export function describeProofs(files: ProofFile[]): Evidence[] {
+  return files.map(
+    (item) => item.kept ?? { object_key: "", file_name: item.name, content_type: item.type || "application/octet-stream", size: item.size },
+  );
+}
+
+/** Uploads the new files (one after another) and returns every file as the form sends it. */
+export async function uploadProofs(files: ProofFile[], onUploaded?: (id: string, evidence: Evidence) => void): Promise<Evidence[]> {
+  const result: Evidence[] = [];
+  for (const item of files) {
+    if (item.kept) {
+      result.push(item.kept);
+      continue;
+    }
+    const evidence = await uploadEvidence(item.file!);
+    // Kept, so a retry does not upload it again.
+    onUploaded?.(item.id, evidence);
+    result.push(evidence);
+  }
+  return result;
+}
+
+/** The proof fields of a form: the first file as `evidence`, all of them as `evidence_files`. */
+export function proofFields(files: Evidence[]): { evidence: Evidence | null; evidence_files?: Evidence[] } {
+  return files.length ? { evidence: files[0], evidence_files: files } : { evidence: null };
 }
 
 /** Amounts as the API wants them: commas removed, empty as null. */

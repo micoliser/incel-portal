@@ -194,6 +194,8 @@ class MeSerializer(UserWithProfileSerializer):
 
     can_view_clients = serializers.SerializerMethodField()
     can_manage_clients = serializers.SerializerMethodField()
+    can_view_cash_clients = serializers.SerializerMethodField()
+    can_manage_cash_clients = serializers.SerializerMethodField()
     can_view_requests = serializers.SerializerMethodField()
     can_submit_requests = serializers.SerializerMethodField()
     can_approve_requests = serializers.SerializerMethodField()
@@ -207,7 +209,7 @@ class MeSerializer(UserWithProfileSerializer):
         fields = UserWithProfileSerializer.Meta.fields + [
             'can_view_clients', 'can_manage_clients', 'can_view_requests', 'can_submit_requests',
             'can_approve_requests', 'request_services', 'submit_services', 'can_see_review',
-            'can_review_requests', 'can_export_requests',
+            'can_review_requests', 'can_export_requests', 'can_view_cash_clients', 'can_manage_cash_clients',
         ]
 
     def _involved(self, obj):
@@ -261,15 +263,26 @@ class MeSerializer(UserWithProfileSerializer):
         involved = self._involved(obj)
         return can_approve(obj, involved=involved) or can_recommend(obj, involved=involved)
 
-    def get_can_view_clients(self, obj):
-        from clients.permissions import can_view_clients
+    def _client_rights(self, obj):
+        """The four client rights, worked out once per user."""
+        from clients.permissions import client_rights
 
-        return can_view_clients(obj)
+        cache = self.__dict__.setdefault('_client_rights_cache', {})
+        if obj.pk not in cache:
+            cache[obj.pk] = client_rights(obj)
+        return cache[obj.pk]
+
+    def get_can_view_clients(self, obj):
+        return self._client_rights(obj)['view']
 
     def get_can_manage_clients(self, obj):
-        from clients.permissions import can_manage_clients
+        return self._client_rights(obj)['manage']
 
-        return can_manage_clients(obj)
+    def get_can_view_cash_clients(self, obj):
+        return self._client_rights(obj)['view_cash']
+
+    def get_can_manage_cash_clients(self, obj):
+        return self._client_rights(obj)['manage_cash']
 
 
 class LoginSerializer(serializers.Serializer):

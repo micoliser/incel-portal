@@ -289,6 +289,7 @@ minute.
 | Manager | leads a department (`line_manager`), unit (`supervisor`) or team (`team_lead`); `tasks/hierarchy.py` |
 | Asset management | member of a department with `manages_inventory=True` (`inventory.permissions.can_manage_inventory`) |
 | Credit clients | `clients.permissions`: **manage** = superuser, a member of a unit with `credit_client_access=manage` (Tourism Accounts), or the supervisor of a unit with `supervisor_manages` (Tourism / Operations); **view** = anyone who manages, global access, members of a unit with any `credit_client_access` (Operations, Tourism Internal Control), or the line manager of a department with `manager_views_credit_clients` (Tourism). Set in Django admin on the unit or department; migration `organization/0006` set them by the production codes |
+| Cash clients | `clients.permissions`: **manage** = anyone who manages credit clients, a member of a unit with `cash_client_access=manage`, or the supervisor of a unit with `supervisor_manages`; **view** = anyone who views credit clients, anyone who manages cash clients, or a member of a unit with any `cash_client_access`; **search** (GET only, to pick one on a request) = viewers and anyone who can submit a service request. Migration `organization/0010` sets `manage` on TRADING/tourism-accounts and TOURISM/operations (every member) and prints "NOT FOUND" if a unit is missing. `/me` returns `can_view_cash_clients` and `can_manage_cash_clients` |
 | Service requests | `service_requests.access`: `Audience` rows per service (Django admin) name who **submits**, **views**, is **notified**, gives the **first approval** and the **final approval**, **reviews** the day's transactions, **views reviewed only**, is **Tourism Accounts** (`close_day`: pays out refunds) and **exports** the reviewed transactions (the last three see only reviewed transactions of the service, plus their own, unless another purpose shows them more), and (refunds) **recommends** them: members of a unit, a unit's supervisor, a department's line manager, or a role. A person sees the requests of the services whose audiences name them (`viewable_services`; any other request is 404 everywhere: list, detail, history, evidence, actions, suggestions), plus every request they submitted. Global access sees every service. `/me` returns `request_services` and `submit_services`. Migration `service_requests/0002` set the agreed ticket audiences by the production codes and prints any it could not find; `manage.py check_service_requests_setup` (run after every deploy and audience edit) fails if a service has nobody active to submit, first-approve, final-approve or review (and, for refunds, recommend or pay out). `/me` also returns `can_see_review`, `can_review_requests` and `can_export_requests` |
 | Managing another user | `can_manage_user`: administrators may manage ordinary staff; superusers and executives can only be managed by a superuser |
 
@@ -560,6 +561,20 @@ All paths are under `/api/v1`. Generated from the URL configuration on
 | POST | `/clients/imports/preview` | multipart `file`; checks only, saves nothing (managers) |
 | POST | `/clients/imports/confirm` | multipart `file`, `confirmed=true`, `decisions` JSON `{group id: "reject" or row number}`; 409 when errors or decisions are missing |
 
+### Cash clients
+
+The same shapes as credit clients, without the credit fields.
+
+| Methods | Path | Notes |
+|---|---|---|
+| GET, POST | `/cash-clients` | `search` (name, TIN, contact, email, phone), `status`; GET for anyone who can search, POST managers only |
+| GET, PATCH | `/cash-clients/{pk}` | no DELETE: set `status` to `inactive`; write `relationship_manager_id`, `referrer_id` |
+| GET | `/cash-clients/{pk}/history` | as for credit clients |
+| GET | `/cash-clients/imports` | confirmed imports (managers) |
+| GET | `/cash-clients/imports/template` | `cash-clients-template.xlsx` (managers) |
+| POST | `/cash-clients/imports/preview` | as for credit clients (managers) |
+| POST | `/cash-clients/imports/confirm` | as for credit clients (managers) |
+
 ### Service requests
 
 | Methods | Path | Notes |
@@ -591,7 +606,7 @@ All paths are under `/api/v1`. Generated from the URL configuration on
 | POST | `/service-requests/review-days/{day}/review` | `{count}`: marks the day's awaiting transactions (of the reviewer's services) reviewed; 409 if the count has changed |
 | GET | `/service-requests/export` | exporters: `start`, optional `end` (YYYY-MM-DD, at most 31 days, not after today); an .xlsx of the reviewed transactions of their export services; audit-logged |
 | GET | `/service-requests/{pk}/history` | paginated events |
-| GET | `/service-requests/{pk}/evidence` | `{url}`: short-lived link to the payment evidence (a refund's supporting document); `payment` (id) for a later payment's, `payout=true` for a refund's proof of payout |
+| GET | `/service-requests/{pk}/evidence` | `{url}`: short-lived link to the payment evidence (a refund's supporting document); `payment` (id) for a later payment's, `payout=true` for a refund's proof of payout; `file` (1 to 5, default 1) for one of several files |
 | GET | `/service-requests/awaiting-count` | requests waiting for the user's approval |
 | POST | `/service-requests/evidence-upload-url` | submitters; `{file_name, content_type, size}`; images and PDF, 5 MB |
 
@@ -816,6 +831,37 @@ allowlist).
 - Every create, edit and import is in the client's history and the audit log
   (`CREDIT_CLIENT_CREATED`, `CREDIT_CLIENT_UPDATED`, `CREDIT_CLIENTS_IMPORTED`).
 
+### 8.6c Cash clients
+
+- Added 2026-12-09 (`CashClient`, `CashClientChange`, `CashClientImport`;
+  migration `clients/0004_cash_clients`; `Unit.cash_client_access`,
+  migrations `organization/0009` and `0010`). The portal shows them at
+  `/service-requests/clients/cash`, with a Credit/Cash switch for whoever
+  sees both lists.
+- Fields: the credit client's without credit limit, credit days, credit
+  utilization and currency. Only the name is required. Name is unique among
+  cash clients ignoring case (`cash_client_name_unique_ci`); TIN, when given,
+  is unique among cash clients (`cash_client_tin_unique`). The same company
+  can be both a credit and a cash client. Contact person, phone and email are
+  optional but checked by the credit client rules when given
+  (`validation.CASH_CLEANERS`).
+- Import: the same importer with `importer.CASH` (`importer.Kind`): only
+  Name is a required column; there are no currency, utilization or
+  over-limit notices; duplicates match cash clients only.
+- History and audit as for credit clients (`CASH_CLIENT_CREATED`,
+  `CASH_CLIENT_UPDATED`, `CASH_CLIENTS_IMPORTED`).
+- On a request: `ServiceRequest.cash_client` (nullable, PROTECT; migration
+  `service_requests/0025_cash_client`). The form takes an optional
+  `cash_client_id` on a cash request for a client (not an affiliate; ignored
+  on credit). It must exist and be active; its name becomes the request's
+  `client_name`. Without it the typed name is used, as before. The
+  relationship manager and referrer are what the form sends (the portal
+  fills them from the client, and they can be changed). The detail returns
+  `cash_client` (`{id, name, status}` or null); the audit metadata has
+  `cash_client_id`. The export's request sheets and Transactions have a
+  "Cash client on file" column (Yes/No on cash requests, blank on credit),
+  and Client TIN falls back to the cash client's TIN.
+
 ### 8.6b Service requests
 
 - Replaces the emailed approval templates. Built: ticket and affiliate ticket
@@ -836,6 +882,28 @@ allowlist).
   charged the total. Each flight's discount may be in its own currency.
   In the portal, components are filled in from the package (travellers,
   dates, primary vendor) until those fields are changed by hand.
+- Per-person prices (2026-12-09; migration `service_requests/0021`). Every
+  service is priced per person: passengers, applicants, guests, and for other
+  services the new optional `beneficiaries` list ("People" in the portal;
+  `OtherServiceDetails.beneficiaries`). The form sends `participant_prices`,
+  one object per name in order, with the fields a whole booking had
+  (`selling_price`, `cost_price`, or for a ticket's discount `published_fare`,
+  `net_commission`, `commission_given`), each checked by the same rules
+  (`check_people_prices` in `validation.py`). The request's `selling_price`,
+  `cost_price`, `revenue`, discount amounts and their `foreign_*` amounts are
+  the sums, so credit, payments, review, refunds and exports are unchanged.
+  The saved `participant_prices` JSON (on `ServiceRequest` and
+  `PackageComponent`) holds each person's Naira and typed amounts as text.
+  Negative revenue is refused per person; zero is confirmed once
+  (`confirm_zero_revenue`), the message naming the people. Package
+  components send their own `participant_prices`; revenue is checked on the
+  package total only. Backward compatible: a form without
+  `participant_prices` is priced as a whole as before, and its
+  `participant_prices` is null (also on every request made before). The
+  portal always sends it. Errors come back as
+  `participant_prices: {"<n>": {"<field>": [...]}}` (nested under the
+  component for packages). The export has a People sheet (one row per
+  person), and the change history and emails list each person's prices.
 - PNRs are held in `PnrClaim` (one row per PNR, for a ticket or a package
   flight), so no two live requests share one; cancelling or rejecting frees it.
 - After `migrate` on a deploy, run `python manage.py check_service_requests_setup`
@@ -900,6 +968,21 @@ allowlist).
   constraint; cancelled, rejected and voided requests give it up). A copy of the
   user's own closed request reuses its file with the size and type recorded
   then.
+- Several proof files (2026-12-09; migration `service_requests/0022`). Every
+  upload (a request's payment evidence, a refund's supporting documents, a
+  later payment's proof, a refund's payout proof) takes up to 5 images or
+  PDFs of 5 MB each. Forms may send `evidence_files` (1 to 5 `Evidence`
+  objects) instead of `evidence`; the first is kept in the owner's own
+  columns (`evidence_*`, `payout_*`, so `evidence` and `payout_name` stay the
+  first file), the others in `EvidenceFile` (kind, position 2 to 5). A form
+  sending only `evidence` works as before; on a change it leaves the other
+  files as they are. Responses add `evidence_files` (request, later payment)
+  and `payout_files` (refund). Each file is checked as before; a problem
+  names its file, and the same file twice is refused. A file is proof in one
+  place only (checked in code for files 2 to 5). History, emails and exports
+  list every file name. In the portal: `EvidenceDrop` and the `ProofFile`
+  helpers in `lib/api/service-requests.ts` (upload on submit, one by one,
+  each kept so a retry does not upload it again).
 - PNR: 5 to 8 letters and digits, unique among requests that are not cancelled,
   rejected or voided (`TicketDetails.active_pnr`). Route: `LOS-ABV` style codes.
 - Credit: the client row is locked; within the balance the request is
@@ -953,8 +1036,8 @@ allowlist).
   review again. Each step is an event and an audit entry. The reviewers are
   told (`edited`), and Tourism Accounts plus everyone told when it went
   through (`edited_after_review` notice); Accounts' "day reviewed" notice is
-  reset so it comes again. `edited_after_review` is set (export column
-  "Edited after review"; the column is still named `edited_after_close`).
+  reset so it comes again. `edited_after_review` is set (the column is
+  still named `edited_after_close`; no longer exported since 2026-12-09).
   `ServiceRequest.still_open()` counts it as open while it can move.
 - **Part payments** (team review of 2026-12-07, stage F; `payments.py`),
   cash only:
@@ -1076,24 +1159,60 @@ allowlist).
     nightly task), again after an edit or a later payment.
   - **Export** (`service_requests/export.py`, audience `export`; migration
     `0013` gave it to TRADING/tourism-accounts and
-    INTERNAL_CONTROL/tourism-internal-control members for every service):
+    INTERNAL_CONTROL/tourism-internal-control members for every service,
+    `0018` added refunds, `0023` added TOURISM/operations members for every
+    service and refunds; exporters also see the daily review page and the
+    reviewed requests of those services):
     one day or up to 31, reviewed transactions only (a request sent back or
     being edited leaves the file until it is reviewed again). Sheets:
-    **Transactions** (identity and review, edited after review, party and people, the service's fields, every price, commission,
-    currency and rate, amount received, evidence file name, credit at
-    submission and amount charged, approvals, submitter and the times it was
-    sent back, the excess received with its currency, the payment status,
-    why it was part paid, later payments and the balance due), **Later
+    **Tickets**, **Visas**, **Hotels**, **Other services** and **Travel
+    packages** (`service_columns(service)`, `service_lines`: one sheet per
+    exported service with only its own detail columns, discount columns on
+    Tickets only; `service_sections` labels the column groups): identity,
+    review and status, party (with client TIN and currency) and people,
+    every price, currency and rate, amount received, evidence file names,
+    the excess received with its currency, the payment status, why it was
+    part paid, later payments and the balance due, credit at submission and
+    amount charged, approvals, submitter and the times it was sent back; a
+    package's components are rows of their service's sheet
+    (`Line(request, component)`) under the package's (PKG-) reference, with
+    a "Package component" column ("Flight 1") and their own details and
+    prices, the request-only columns left empty), **People**, **Later
     payments** (payments added in the days, on reviewed transactions, with
     the status and balance now), **Voided**
     (transactions voided in the range, with who voided them, when and why;
-    not in the totals), **Package components** (one row per component with its own
-    fields and prices, under its package's reference) and **Summary** (the
+    not in the totals; still every service's columns) and **Summary** (the
     days, totals by service and by cash or credit, cash received, credit
     charged per client, and how many transactions were left out as not
-    reviewed). Typed text is always written as text, never a formula. Each
+    reviewed). Typed text is always written as text, never a formula.
+    Formatting (`_table`, `GROUPS`): header cells filled by column group
+    (the first column of each group is listed per sheet), wrapped and
+    frozen with the first column, widths fitted to the values (at most 45),
+    a filter on every column, money `#,##0.00` with negatives in red, rates
+    to as many decimals as they have (up to 6), dates `dd mmm yyyy`,
+    coloured tabs, A4 landscape one page wide with the header row repeated
+    (Summary portrait, no gridlines, Total lines bold). Row 1 is always the
+    header and row 2 the first item: nothing is added above or below. Each
     export is audit-logged (`SERVICE_REQUESTS_EXPORTED`: range, count,
-    services). No payment method or bank fields: requests do not record them.
+    services, and the chosen sheets and fields). No payment method or bank
+    fields: requests do not record them.
+  - **Choosing sheets and fields** (2026-12-09): `GET
+    service-requests/export/choices` lists the exporter's sheets (keys such
+    as `tickets`, `summary`) and every field once (`field_key(header)`, e.g.
+    `pnr`, `selling_price_ngn`), in labelled groups, each with the sheets
+    that have it. `POST service-requests/export/custom` (`start`, `end`,
+    `sheets`, `fields`) returns the workbook with only those sheets, and on
+    each only those columns: a field is kept or left out on every sheet that
+    has it, Reference is always kept, kept columns keep their group's
+    colour. A POST because a long list of fields does not fit in a link. The
+    plain `GET service-requests/export` is unchanged (everything).
+  - **Presets** (`ExportPreset`, migration `0024`): a named choice of sheets
+    and fields, shared by every exporter. `GET/POST
+    service-requests/export/presets`, `PATCH/DELETE
+    service-requests/export/presets/<id>` (only whoever saved it: 403 for
+    anyone else). Names are unique whatever the case. Keys the exporter
+    cannot choose are refused when saving; the portal drops keys a preset
+    has that no longer exist (`presetChoice`).
   - Migration `0011` marked the existing requests reviewed in their day and
     added the `review` (TOURISM/operations supervisor) and `close_day`
     (TRADING/tourism-accounts members) audiences for every service, turning

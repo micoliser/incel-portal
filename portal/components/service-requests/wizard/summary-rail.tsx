@@ -12,8 +12,10 @@ import {
   moneyMinus,
   negativeRevenue,
   packageParts,
+  zeroPeople,
   zeroRevenue,
   type Fx,
+  type PersonFigures,
   type TicketValues,
 } from "./model";
 
@@ -115,11 +117,38 @@ export function SummaryRail({ values }: { values: TicketValues }) {
             ) : null}
           </div>
         </dl>
-        {values.service === "travel_package" && values.components.length ? <Breakdown values={values} pricingFx={f.pricingFx} /> : null}
+        {values.service === "travel_package" && values.components.length ? (
+          <Breakdown
+            pricingFx={f.pricingFx}
+            items={(() => {
+              const counts: Record<string, number> = {};
+              const parts = packageParts(values, f.pricingFx);
+              return values.components.map((component, index) => {
+                counts[component.kind] = (counts[component.kind] ?? 0) + 1;
+                return {
+                  key: component.key,
+                  label: `${COMPONENT_LABEL[component.kind]} ${counts[component.kind]}`,
+                  selling: parts[index].selling,
+                  cost: parts[index].cost,
+                  people: parts[index].people.length > 1 ? parts[index].people : [],
+                };
+              });
+            })()}
+          />
+        ) : f.people.length > 1 ? (
+          <Breakdown
+            pricingFx={f.pricingFx}
+            items={f.people.map((person) => ({ key: String(person.index), label: person.name, selling: person.selling, cost: person.cost, people: [] }))}
+          />
+        ) : null}
         {revenueTone === "bad" ? (
-          <p className="mt-2 text-xs text-destructive-text">The selling price is below the cost price.</p>
+          <p className="mt-2 text-xs text-destructive-text">
+            {f.people.length > 1 ? "A selling price is below its cost price." : "The selling price is below the cost price."}
+          </p>
         ) : revenueTone === "zero" ? (
-          <p className="mt-2 text-xs text-amber-800 dark:text-amber-200">No profit: you will be asked to confirm.</p>
+          <p className="mt-2 text-xs text-amber-800 dark:text-amber-200">
+            {f.people.length > 1 ? `No profit on ${zeroPeople(f).join(", ")}` : "No profit"}: you will be asked to confirm.
+          </p>
         ) : null}
       </div>
 
@@ -165,51 +194,67 @@ export function SummaryRail({ values }: { values: TicketValues }) {
   );
 }
 
-/** A package's prices per component, folded away until asked for. */
-function Breakdown({ values, pricingFx }: { values: TicketValues; pricingFx: Fx }) {
-  const counts: Record<string, number> = {};
-  const parts = packageParts(values, pricingFx);
+type BreakdownItem = {
+  key: string;
+  label: string;
+  selling: number | null;
+  cost: number | null;
+  /** A package component's people, when it has several. */
+  people: PersonFigures[];
+};
+
+const revenueClass = (revenue: number | null) =>
+  revenue === null
+    ? "text-muted-foreground"
+    : revenue < 0
+      ? "text-destructive-text"
+      : revenue === 0
+        ? "text-amber-800 dark:text-amber-200"
+        : "text-success-text";
+
+/** The prices per person (or a package's per component, then per person), folded away until asked for. */
+function Breakdown({ items, pricingFx }: { items: BreakdownItem[]; pricingFx: Fx }) {
   const money = (value: number | null) => inCurrency(value, pricingFx);
+  const minus = (selling: number | null, cost: number | null) => (selling !== null && cost !== null ? moneyMinus(selling, cost) : null);
   return (
     <details className="group mt-3 rounded-lg border border-border">
       <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs font-medium text-foreground outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
         <span>
-          View breakdown <span className="font-normal text-muted-foreground">({values.components.length})</span>
+          View breakdown <span className="font-normal text-muted-foreground">({items.length})</span>
         </span>
         <ChevronDown className="size-4 text-muted-foreground transition-transform duration-200 group-open:rotate-180" aria-hidden="true" />
       </summary>
       <ol className="divide-y divide-border border-t border-border">
-        {values.components.map((component, index) => {
-          counts[component.kind] = (counts[component.kind] ?? 0) + 1;
-          const f = parts[index];
-          const revenue = f.selling !== null && f.cost !== null ? moneyMinus(f.selling, f.cost) : null;
+        {items.map((item) => {
+          const revenue = minus(item.selling, item.cost);
           return (
-            <li key={component.key} className="px-3 py-2.5">
+            <li key={item.key} className="px-3 py-2.5">
               <div className="flex items-baseline justify-between gap-3">
-                <span className="text-xs font-semibold text-foreground">
-                  {COMPONENT_LABEL[component.kind]} {counts[component.kind]}
-                </span>
+                <span className="min-w-0 truncate text-xs font-semibold text-foreground">{item.label}</span>
                 <span
-                  className={cn(
-                    "whitespace-nowrap text-xs font-semibold tabular-nums",
-                    revenue === null
-                      ? "text-muted-foreground"
-                      : revenue < 0
-                        ? "text-destructive-text"
-                        : revenue === 0
-                          ? "text-amber-800 dark:text-amber-200"
-                          : "text-success-text",
-                  )}
+                  className={cn("whitespace-nowrap text-xs font-semibold tabular-nums", revenueClass(revenue))}
                   aria-label={`Revenue ${money(revenue)}`}
                 >
                   {money(revenue)}
                 </span>
               </div>
               <p className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
-                <span className="whitespace-nowrap">Selling {money(f.selling)}</span>
+                <span className="whitespace-nowrap">Selling {money(item.selling)}</span>
                 {" · "}
-                <span className="whitespace-nowrap">Cost {money(f.cost)}</span>
+                <span className="whitespace-nowrap">Cost {money(item.cost)}</span>
               </p>
+              {item.people.length ? (
+                <ul className="mt-1.5 space-y-1 border-l border-border pl-2.5">
+                  {item.people.map((person) => (
+                    <li key={person.index} className="flex items-baseline justify-between gap-3 text-[11px]">
+                      <span className="min-w-0 truncate text-muted-foreground">{person.name}</span>
+                      <span className="whitespace-nowrap tabular-nums text-muted-foreground">
+                        {money(person.selling)} · <span className={revenueClass(person.revenue)}>{money(person.revenue)}</span>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
             </li>
           );
         })}

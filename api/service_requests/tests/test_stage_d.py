@@ -140,7 +140,7 @@ class ExportTests(ExportTestBase):
         gone = self.reviewed(self.ticket(pnr='VOID01', evidence=self.evidence(key='v.pdf')))
         self.post(f'{gone["id"]}/void', {'reason': 'Same-day void'}, user=self.agent)
         workbook = self.workbook(self.export(start=str(TODAY)))
-        rows = self.records(workbook['Transactions'])
+        rows = self.records(workbook['Tickets'])
         self.assertEqual([row['Reference'] for row in rows], [kept['reference']])
         self.assertEqual((rows[0]['Excess received'], rows[0]['Excess received in']), (700, 'NGN'))
         voided = self.records(workbook['Voided'])

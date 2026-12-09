@@ -34,13 +34,14 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from audit.actions import AuditAction
 from clients.models import CreditClient
 from common.exceptions import Conflict
-from common.uploads import checked_upload
 
 from . import access, payments, review
 from .models import (
-    ApprovalDecision, RefundDetails, RequestEvent, RequestPayment, Service, ServiceRequest,
+    ApprovalDecision, EvidenceFile, RefundDetails, RequestEvent, Service, ServiceRequest,
 )
-from .validation import EVIDENCE_MAX_BYTES, EVIDENCE_TYPES, EvidenceSerializer, collect, converted, money
+from .validation import (
+    EvidenceSerializer, collect, converted, evidence_files_field, money, require_evidence, take_evidence_files,
+)
 
 Status = ServiceRequest.Status
 Stage = ServiceRequest.ApprovalStage
@@ -196,8 +197,9 @@ class RefundSerializer(serializers.Serializer):
     bank_name = serializers.CharField(max_length=100, required=False, allow_blank=True, trim_whitespace=True)
     account_number = serializers.CharField(max_length=20, required=False, allow_blank=True, trim_whitespace=True)
     account_name = serializers.CharField(max_length=200, required=False, allow_blank=True, trim_whitespace=True)
-    # The supporting document (an image or a PDF), required.
-    evidence = EvidenceSerializer()
+    # The supporting documents (images or PDFs, up to five), at least one.
+    evidence = EvidenceSerializer(required=False, allow_null=True)
+    evidence_files = evidence_files_field()
     check_only = serializers.BooleanField(required=False, default=False)
     client_token = serializers.UUIDField(required=False, allow_null=True)
 
@@ -208,8 +210,8 @@ class RefundSerializer(serializers.Serializer):
         errors = {}
         if 'client_approval' in field_errors:
             field_errors['client_approval'] = ['Say whether the client approved this refund.']
-        if 'evidence' in field_errors and not data.get('evidence'):
-            field_errors['evidence'] = ['Attach the supporting document (an image or a PDF).']
+        take_evidence_files(values, field_errors, data)
+        require_evidence(values, field_errors, 'Attach the supporting document (an image or a PDF).')
         original = self.check_original(values, errors)
         if original is not None:
             self.check_amount(values, errors, field_errors, original)
@@ -375,11 +377,12 @@ def _title(original, naira):
 
 
 def create(data, *, user, request=None):
-    from .services import EVIDENCE_IN_USE, _audit, _check_evidence, next_reference, notify, submitted_with_token
+    from .services import EVIDENCE_IN_USE, _audit, _check_evidence, check_files, next_reference, notify, submitted_with_token
 
     if not access.can_submit(user, Service.REFUND):
         raise PermissionDenied('Only Tourism / Operations can make refund requests.')
-    evidence = _check_evidence(data['evidence'], user)
+    evidence, extras = check_files(data['evidence'], data.get('extra_evidence'), lambda item: _check_evidence(item, user))
+    data['extra_evidence'] = extras
     try:
         return _create(data, evidence, user=user, request=request, next_reference=next_reference, notify=notify, audit=_audit)
     except IntegrityError:
@@ -396,6 +399,8 @@ def create(data, *, user, request=None):
 
 
 def _create(data, evidence, *, user, request, next_reference, notify, audit):
+    from .services import save_extra_files
+
     with transaction.atomic():
         original = _locked(data['original'].pk)
         _recheck(original, data)
@@ -418,6 +423,7 @@ def _create(data, evidence, *, user, request, next_reference, notify, audit):
             **_request_fields(data),
         )
         refund.save(force_insert=True)
+        save_extra_files(refund, EvidenceFile.Kind.EVIDENCE, data.get('extra_evidence'))
         RefundDetails.objects.create(request=refund, original=original, **_detail_fields(data))
         RequestEvent.objects.create(
             request=refund, actor=user, action=RequestEvent.Action.SENT_FOR_APPROVAL,
@@ -452,7 +458,7 @@ def can_change(user, refund):
 def resubmit(refund, data, *, user, request=None):
     """The booker's changes after Internal Control sent it back: checked again,
     then it starts over at the first approval."""
-    from .services import _audit, _check_evidence, changes_between, notify, snapshot
+    from .services import _audit, _check_evidence, changes_between, check_files, notify, save_extra_files, snapshot
 
     with transaction.atomic():
         refund = _locked(refund.pk)
@@ -464,9 +470,11 @@ def resubmit(refund, data, *, user, request=None):
         original = _locked(details.original_id)
         _recheck(original, data, editing=refund)
         before = snapshot(_fresh(refund))
-        evidence = data['evidence']
+        evidence, extras = check_files(
+            data['evidence'], data.get('extra_evidence'), lambda item: _check_evidence(item, user, refund),
+        )
+        save_extra_files(refund, EvidenceFile.Kind.EVIDENCE, extras)
         if evidence['object_key'] != refund.evidence_key:
-            evidence = _check_evidence(evidence, user)
             refund.evidence_key = evidence['object_key']
             refund.evidence_name = evidence['file_name'][:255]
             refund.evidence_type = evidence['content_type']
@@ -627,29 +635,33 @@ def can_pay_out(user, refund, *, involved=None):
 
 
 class PayoutSerializer(serializers.Serializer):
-    evidence = EvidenceSerializer()
+    """The proof of the transfer: `evidence`, or up to five `evidence_files`."""
+
+    evidence = EvidenceSerializer(required=False, allow_null=True)
+    evidence_files = evidence_files_field()
     check_only = serializers.BooleanField(required=False, default=False)
 
+    def to_internal_value(self, data):
+        if not isinstance(data, Mapping):
+            raise serializers.ValidationError({'non_field_errors': ['Send the proof as an object.']})
+        values, field_errors = collect(self, data)
+        take_evidence_files(values, field_errors, data)
+        require_evidence(values, field_errors, 'Attach the proof of the transfer (an image or a PDF).')
+        if field_errors:
+            raise serializers.ValidationError(field_errors)
+        return values
 
-def pay_out(refund, evidence, *, user, request=None):
-    """Tourism Accounts marks a transfer paid out, with the proof."""
-    from .services import _audit, evidence_prefix, notify
+
+def pay_out(refund, evidence, *, user, request=None, extras=None):
+    """Tourism Accounts marks a transfer paid out, with the proof (up to five files)."""
+    from .services import _audit, check_files, check_new_proof, file_names, notify, save_extra_files
 
     if not access.can_pay_out(user):
         raise PermissionDenied('Only Tourism Accounts marks refunds paid out.')
-    key = evidence['object_key']
-    if not key or not key.startswith(evidence_prefix(user)):
-        raise ValidationError({'evidence': ['This file was not uploaded by you. Upload the proof again.']})
-    if (
-        ServiceRequest.objects.filter(evidence_key=key).exists()
-        or RequestPayment.objects.filter(evidence_key=key).exists()
-        or RefundDetails.objects.filter(payout_key=key).exists()
-    ):
-        raise ValidationError({'evidence': ['This file is already the proof for something else.']})
-    evidence['size'], evidence['content_type'] = checked_upload(
-        key, field='evidence', claimed_size=evidence['size'], claimed_type=evidence['content_type'],
-        max_size=EVIDENCE_MAX_BYTES, allowed_types=EVIDENCE_TYPES,
+    evidence, extras = check_files(
+        evidence, extras or [], lambda item: check_new_proof(item, user, 'This file is already the proof for something else.'),
     )
+    key = evidence['object_key']
     with transaction.atomic():
         refund = _locked(refund.pk)
         details = RefundDetails.objects.select_for_update().get(request=refund)
@@ -664,12 +676,13 @@ def pay_out(refund, evidence, *, user, request=None):
         details.payout_type = evidence['content_type']
         details.payout_size = evidence['size']
         details.save()
+        save_extra_files(refund, EvidenceFile.Kind.PAYOUT, extras)
         RequestEvent.objects.create(
             request=refund, actor=user, action=RequestEvent.Action.PAID_OUT,
             note=f'{label(refund.foreign_selling_price or refund.selling_price, refund.pricing_currency)} transferred '
                  f'to {details.account_name}, {details.bank_name} {details.account_number}.',
         )
-        _audit(refund, AuditAction.SERVICE_REQUEST_REFUND_PAID_OUT, request, user, proof=details.payout_name)
+        _audit(refund, AuditAction.SERVICE_REQUEST_REFUND_PAID_OUT, request, user, proof=file_names(details.payout_name, refund.extra_files.filter(kind=EvidenceFile.Kind.PAYOUT)))
         notify(refund, 'refund_paid_out', actor=user)
         return refund
 

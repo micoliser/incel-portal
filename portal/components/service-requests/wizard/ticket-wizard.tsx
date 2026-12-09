@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 
 import { StaffPicker, personName } from "@/components/clients/staff-picker";
+import { CashClientNameInput } from "@/components/service-requests/cash-client-name-input";
 import { CreditClientPicker } from "@/components/service-requests/credit-client-picker";
 import { SuggestInput } from "@/components/service-requests/suggest-input";
 import { Button } from "@/components/ui/button";
@@ -29,9 +30,11 @@ import {
   SERVICES,
   checkRequest,
   checkResubmit,
+  describeProofs,
+  proofFields,
   resubmitRequest,
   submitRequest,
-  uploadEvidence,
+  uploadProofs,
   type Evidence,
   type ServiceRequestDetail,
   type RequestPayload,
@@ -41,12 +44,15 @@ import { cn } from "@/lib/utils";
 
 import { CreditMeter } from "./credit-meter";
 import { CurrencyFields } from "./currency-fields";
-import { Computed, Field, Group, Segmented, Toggle } from "./parts";
-import { EvidenceDrop, type AttachedEvidence } from "./evidence-drop";
+import { Field, Group, Segmented, Toggle } from "./parts";
+import { EvidenceDrop } from "./evidence-drop";
 import { PackageComponents } from "./package-components";
+import { PersonPrices } from "./person-prices";
 import { ServiceCards } from "./service-cards";
 import {
   COMPONENT_LABEL,
+  COMPONENT_PEOPLE,
+  EMPTY_PRICE,
   FIELD_STEP,
   PEOPLE,
   STEPS,
@@ -55,14 +61,20 @@ import {
   figures,
   followDiscount,
   inCurrency,
-  negativeRevenue,
+  moneySum,
   packageParts,
+  peopleOf,
+  pricedPeople,
+  realign,
   stepsFor,
   toNaira,
   withPrefills,
+  zeroPeople,
   zeroRevenue,
   type Errors,
   type Fx,
+  type PersonFigures,
+  type PersonPrice,
   type StepId,
   type TicketValues,
 } from "./model";
@@ -98,18 +110,48 @@ const LOCKED_WHEN_EDITING: StepId[] = ["service", "payment"];
 // Package fields that components are filled in from.
 const PACKAGE_SOURCES = new Set(["travellers", "travel_start", "travel_end", "primary_vendor"]);
 
-/** Every field message from a 400, with a package's component problems as `components.<n>.<field>`. */
-function serverErrors(error: unknown): Errors {
+/**
+ * Every field message from a 400, nested ones flattened: a package's component
+ * problems as `components.<n>.<field>`, a person's as `prices.<row>.<field>`
+ * (the API's `participant_prices`; rows of named people, in order).
+ */
+function serverErrors(error: unknown, values: TicketValues): Errors {
   const flat: Errors = { ...fieldErrors(error) };
   const details = axios.isAxiosError(error)
     ? (error.response?.data as { error?: { details?: Record<string, unknown> } } | undefined)?.error?.details
     : undefined;
+  const messageOf = (value: unknown) => (Array.isArray(value) ? value.find((item) => typeof item === "string") : value);
+  const isNested = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  /** The API numbers the named people; the form's rows include blank lines. */
+  const rowOf = (names: string[], n: number) => pricedPeople(names, []).at(n)?.index ?? n;
+  const people = (prefix: string, names: string[], problems: unknown) => {
+    if (!isNested(problems)) {
+      const message = messageOf(problems);
+      if (typeof message === "string") flat[`${prefix}prices`] = message;
+      return;
+    }
+    for (const [n, fields] of Object.entries(problems)) {
+      for (const [field, value] of Object.entries(isNested(fields) ? fields : {})) {
+        const message = messageOf(value);
+        if (typeof message === "string") flat[`${prefix}prices.${rowOf(names, Number(n))}.${field}`] = message;
+      }
+    }
+  };
+  if (details && "participant_prices" in details) {
+    delete flat.participant_prices;
+    people("", peopleOf(values), details.participant_prices);
+  }
   const components = details?.components;
-  if (components && typeof components === "object" && !Array.isArray(components)) {
+  if (isNested(components)) {
     delete flat.components;
-    for (const [index, problems] of Object.entries(components as Record<string, Record<string, unknown>>)) {
-      for (const [field, value] of Object.entries(problems ?? {})) {
-        const message = Array.isArray(value) ? value.find((item) => typeof item === "string") : value;
+    for (const [index, problems] of Object.entries(components)) {
+      const component = values.components[Number(index)];
+      for (const [field, value] of Object.entries(isNested(problems) ? problems : {})) {
+        if (field === "participant_prices") {
+          people(`components.${index}.`, component ? component[COMPONENT_PEOPLE[component.kind].field] : [], value);
+          continue;
+        }
+        const message = messageOf(value);
         if (typeof message === "string") flat[`components.${index}.${field}`] = message;
       }
     }
@@ -124,6 +166,21 @@ function withNaira(amount: number | null, fx: Fx): string {
   return `${inCurrency(amount, fx)} (${naira(toNaira(amount, fx))})`;
 }
 
+/** The exact total of amounts typed, or null while any is missing. */
+function sumOf(typed: string[]): number | null {
+  const amounts = typed.map(parseAmount);
+  return amounts.length && amounts.every((n) => n !== null) ? moneySum(amounts as number[]) : null;
+}
+
+/** Each person's prices in a line, for the review (only when there are several). */
+function personRows(people: PersonFigures[], fx: Fx): Array<[string, string]> {
+  if (people.length < 2) return [];
+  return people.map((p) => [
+    p.name,
+    `Selling ${inCurrency(p.selling, fx)} · Cost ${inCurrency(p.cost, fx)} · Revenue ${inCurrency(p.revenue, fx)}`,
+  ]);
+}
+
 /** The currency a field is typed in, for its label: "₦" or "USD". */
 const symbol = (fx: Fx) => (fx ? fx.currency || "other currency" : "₦");
 
@@ -131,13 +188,6 @@ const symbol = (fx: Fx) => (fx ? fx.currency || "other currency" : "₦");
 function rateText(fx: Fx): string {
   if (!fx) return "Naira";
   return `${fx.currency || "—"} at ${fx.rate === null ? "—" : `₦${fx.rate.toLocaleString("en-NG", { maximumFractionDigits: 6 })}`}`;
-}
-
-/** The Naira amount under a field typed in another currency. */
-function nairaHint(amount: number | null, fx: Fx): string | undefined {
-  if (!fx) return undefined;
-  const value = toNaira(amount, fx);
-  return value === null ? `In Naira at the ${currencyOf(fx)} rate.` : `= ${naira(value)}`;
 }
 
 export function newToken() {
@@ -178,15 +228,14 @@ export function TicketWizard({
   const heading = useRef<HTMLHeadingElement | null>(null);
   const top = useRef<HTMLDivElement | null>(null);
   const f = figures(values);
-  const attached: AttachedEvidence = values.evidence_file
-    ? { name: values.evidence_file.name, type: values.evidence_file.type, size: values.evidence_file.size, kept: false }
-    : values.evidence
-      ? { name: values.evidence.file_name, type: values.evidence.content_type, size: values.evidence.size, kept: true }
-      : null;
 
   const set = useCallback(<K extends keyof TicketValues>(field: K, value: TicketValues[K]) => {
     setValues((current) => {
       const next = followDiscount({ ...current, [field]: value }, field);
+      // Each person's prices follow them when the list changes.
+      const before = peopleOf(current);
+      const after = peopleOf(next);
+      if (before !== after) next.prices = realign(before, after, current.prices);
       // A package's components follow its travellers, dates and primary vendor until changed there.
       if (PACKAGE_SOURCES.has(field as string)) {
         next.components = next.components.map((component) => withPrefills(component, next));
@@ -206,6 +255,33 @@ export function TicketWizard({
       return next;
     });
   }, []);
+
+  /** One person's price field (their row in the people list). */
+  const setPrice = (row: number, field: keyof PersonPrice, value: string) => {
+    setValues((current) => {
+      const prices = peopleOf(current).map((_name, i) => current.prices[i] ?? { ...EMPTY_PRICE });
+      prices[row] = { ...prices[row], [field]: value };
+      return { ...current, prices };
+    });
+    setErrors((current) => {
+      const key = `prices.${row}.${field}`;
+      if (!current[key]) return current;
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+  };
+
+  /** Everyone takes the first named person's prices. */
+  const copyFirstPrice = () => {
+    setValues((current) => {
+      const people = pricedPeople(peopleOf(current), current.prices);
+      if (!people.length) return current;
+      const first = people[0].price;
+      return { ...current, prices: peopleOf(current).map(() => ({ ...first })) };
+    });
+    setErrors((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !key.startsWith("prices."))));
+  };
 
   // Steps are history entries, so the browser's Back button goes back a step.
   const go = useCallback((next: StepId, push = true) => {
@@ -264,12 +340,18 @@ export function TicketWizard({
     if (stepIndex(step) > 0) window.history.back();
   }
 
-  function payload(evidence: Evidence | null): RequestPayload {
+  /** The form as sent, with its payment evidence files (none on credit or when nothing was received). */
+  function payload(files: Evidence[]): RequestPayload {
+    const proof = values.payment_type === "cash" ? proofFields(files) : { evidence: null };
     const credit = values.payment_type === "credit" && values.client;
     // A credit request takes its client's people, so only a cash form sends them.
     const people = credit
       ? {}
-      : { relationship_manager_id: values.relationship_manager?.id ?? null, referrer_id: values.referrer?.id ?? null };
+      : {
+          relationship_manager_id: values.relationship_manager?.id ?? null,
+          referrer_id: values.referrer?.id ?? null,
+          cash_client_id: values.party_type === "affiliate" ? null : values.cash_client?.id ?? null,
+        };
     const names = (list: string[]) => list.map((name) => name.trim()).filter(Boolean);
     const money = (value: string) => amountOrNull(value);
     // A section's currency and rate as sent: "" and null for Naira; a shared currency sends the rate it shares.
@@ -279,12 +361,20 @@ export function TicketWizard({
     });
     const pricing = fxFields(f.pricingFx, values.pricing_rate);
     const parts = values.service === "travel_package" ? packageParts(values, f.pricingFx) : [];
+    /** Each named person's prices, in the order of the names sent. */
+    const priced = (list: string[], prices: PersonPrice[], discount: boolean) =>
+      pricedPeople(list, prices).map(({ price }) => ({
+        selling_price: money(price.selling_price),
+        cost_price: discount ? null : money(price.cost_price),
+        published_fare: discount ? money(price.published_fare) : null,
+        net_commission: discount ? money(price.net_commission) : null,
+        commission_given: discount ? money(price.commission_given) : null,
+      }));
     const component = (c: (typeof values.components)[number], index: number): Record<string, unknown> => {
       const common = {
         kind: c.kind,
         vendor: c.vendor.trim(),
-        selling_price: money(c.selling_price) ?? "",
-        cost_price: c.kind === "ticket" && c.discount ? null : money(c.cost_price),
+        participant_prices: priced(c[COMPONENT_PEOPLE[c.kind].field], c.prices, c.kind === "ticket" && c.discount),
       };
       if (c.kind === "visa") return { ...common, applicants: names(c.applicants), country: c.country.trim(), visa_type: c.visa_type.trim() };
       if (c.kind === "hotel") {
@@ -301,6 +391,7 @@ export function TicketWizard({
       if (c.kind === "other_service") {
         return {
           ...common,
+          beneficiaries: names(c.beneficiaries),
           service_type: c.service_type.trim(),
           provider: c.provider.trim(),
           service_date: c.service_date,
@@ -315,9 +406,6 @@ export function TicketWizard({
         departure_date: c.departure_date,
         return_date: c.return_date || null,
         route: c.route.replace(/\s/g, "").toUpperCase(),
-        published_fare: c.discount ? money(c.published_fare) : null,
-        net_commission: c.discount ? money(c.net_commission) : null,
-        commission_given: c.discount ? money(c.commission_given) : null,
         discount_currency: fxFields(parts[index]?.discountFx ?? null, c.discount_rate).currency,
         discount_rate: fxFields(parts[index]?.discountFx ?? null, c.discount_rate).rate,
       };
@@ -346,7 +434,7 @@ export function TicketWizard({
         pricing_currency: pricing.currency,
         pricing_rate: pricing.rate,
         ...paid,
-        evidence: values.payment_type === "cash" ? evidence : null,
+        ...proof,
         created_from: editing ? null : createdFrom,
         client_token: clientToken.current,
       };
@@ -365,6 +453,7 @@ export function TicketWizard({
             }
           : values.service === "other_service"
             ? {
+                beneficiaries: names(values.beneficiaries),
                 service_type: values.service_type.trim(),
                 provider: values.provider.trim(),
                 service_date: values.service_date,
@@ -386,22 +475,18 @@ export function TicketWizard({
       ...people,
       ...details,
       vendor: values.vendor.trim(),
-      published_fare: f.discountUsed ? amountOrNull(values.published_fare) : null,
-      net_commission: f.discountUsed ? amountOrNull(values.net_commission) : null,
-      commission_given: f.discountUsed ? amountOrNull(values.commission_given) : null,
       ...(values.service === "ticket"
         ? {
             discount_currency: fxFields(f.discountFx, values.discount_rate).currency,
             discount_rate: fxFields(f.discountFx, values.discount_rate).rate,
           }
         : {}),
-      selling_price: amountOrNull(values.selling_price) ?? "",
-      cost_price: f.discountUsed ? null : amountOrNull(values.cost_price),
+      participant_prices: priced(peopleOf(values), values.prices, f.discountUsed),
       confirm_zero_revenue: values.confirm_zero_revenue,
       pricing_currency: pricing.currency,
       pricing_rate: pricing.rate,
       ...paid,
-      evidence: values.payment_type === "cash" ? evidence : null,
+      ...proof,
       created_from: editing ? null : createdFrom,
       client_token: clientToken.current,
     };
@@ -422,42 +507,40 @@ export function TicketWizard({
     try {
       // Nothing received: no evidence is sent or uploaded.
       const cash = values.payment_type === "cash" && !f.nothingPaid;
-      const file = cash ? values.evidence_file : null;
-      // 1. Check the whole request first. A file is only described, not sent,
-      //    so a request with mistakes never puts anything in storage.
-      const described: Evidence | null = file
-        ? { object_key: "", file_name: file.name, content_type: file.type, size: file.size }
-        : values.evidence;
+      const files = cash ? values.proofs : [];
+      // 1. Check the whole request first. New files are only described, not
+      //    sent, so a request with mistakes never puts anything in storage.
       const checked = editing
-        ? await checkResubmit(editing, payload(cash ? described : null))
-        : await checkRequest(values.service, payload(cash ? described : null));
+        ? await checkResubmit(editing, payload(describeProofs(files)))
+        : await checkRequest(values.service, payload(describeProofs(files)));
       if ("id" in checked) {
         // Already submitted by an earlier attempt whose response never arrived.
         submitted.current = true;
         onSubmitted(checked);
         return;
       }
-      // 2. Only now upload the chosen file, and keep the result so a retry does not upload it again.
-      let evidence = values.evidence;
-      if (file) {
-        setSubmitStage("uploading");
-        evidence = await uploadEvidence(file);
-        setValues((current) => ({ ...current, evidence, evidence_file: null }));
-      }
+      // 2. Only now upload the chosen files, and keep each result so a retry does not upload it again.
+      if (files.some((item) => !item.kept)) setSubmitStage("uploading");
+      const uploaded = await uploadProofs(files, (id, evidence) =>
+        setValues((current) => ({
+          ...current,
+          proofs: current.proofs.map((item) => (item.id === id ? { ...item, file: null, kept: evidence } : item)),
+        })),
+      );
       // 3. Save the request.
       setSubmitStage("saving");
       const created = editing
-        ? await resubmitRequest(editing, payload(cash ? evidence : null))
-        : await submitRequest(values.service, payload(cash ? evidence : null));
+        ? await resubmitRequest(editing, payload(uploaded))
+        : await submitRequest(values.service, payload(uploaded));
       submitted.current = true;
       onSubmitted(created);
     } catch (error) {
-      const byField = serverErrors(error);
+      const byField = serverErrors(error, values);
       const fields = Object.keys(byField);
       if (fields.length) {
         // Send them to the first step with a problem, with every message on it.
         const stepOf = (field: string): StepId | undefined => {
-          if (field.startsWith("components.")) return "pricing";
+          if (field.startsWith("components.") || field.startsWith("prices")) return "pricing";
           // A package's currency and rate are set on its own step.
           if (values.service === "travel_package" && (field === "pricing_currency" || field === "pricing_rate")) return "details";
           return FIELD_STEP[field];
@@ -497,6 +580,13 @@ export function TicketWizard({
     "aria-describedby": errors[field] ? `ticket-${field}-error` : undefined,
     className: cn(errors[field] && "border-destructive"),
   });
+  const clearError = (key: string) =>
+    setErrors((current) => {
+      if (!current[key]) return current;
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
   const text = (field: keyof TicketValues, props: React.ComponentProps<typeof Input> = {}) => (
     <Input
       id={`ticket-${field}`}
@@ -549,6 +639,7 @@ export function TicketWizard({
     }
     if (values.service === "other_service") {
       return [
+        ["People", list(values.beneficiaries)],
         ["Service type", values.service_type],
         ["Provider", values.provider],
         ["Service date", values.service_date ? day(values.service_date) : ""],
@@ -579,14 +670,18 @@ export function TicketWizard({
             ...(f.discountUsed
               ? ([
                   ...(f.discountFx ? [["Discount currency", rateText(f.discountFx)]] : []),
-                  ["Published fare", withNaira(parseAmount(values.published_fare), f.discountFx)],
+                  ["Published fare", withNaira(sumOf(pricedPeople(peopleOf(values), values.prices).map((p) => p.price.published_fare)), f.discountFx)],
                   ["Balance commission", withNaira(f.balanceCommission, f.discountFx)],
                 ] as Array<[string, string]>)
               : []),
             ...(f.pricingFx ? ([["Pricing currency", rateText(f.pricingFx)]] as Array<[string, string]>) : []),
-            ["Selling price", withNaira(f.selling, f.pricingFx)],
-            ["Cost price", withNaira(f.cost, f.pricingFx)],
-            ["Revenue", f.pricingFx ? `${inCurrency(f.revenue, f.pricingFx)} (${naira(f.revenueNaira)})` : naira(f.revenue)],
+            ...personRows(f.people, f.pricingFx),
+            [f.people.length > 1 ? "Total selling price" : "Selling price", withNaira(f.selling, f.pricingFx)],
+            [f.people.length > 1 ? "Total cost price" : "Cost price", withNaira(f.cost, f.pricingFx)],
+            [
+              f.people.length > 1 ? "Total revenue" : "Revenue",
+              f.pricingFx ? `${inCurrency(f.revenue, f.pricingFx)} (${naira(f.revenueNaira)})` : naira(f.revenue),
+            ],
           ],
         },
       ];
@@ -620,6 +715,7 @@ export function TicketWizard({
                   ["Visa type", component.visa_type],
                 ]
               : [
+                  ["People", list(component.beneficiaries)],
                   ["Service type", component.service_type],
                   ["Provider", component.provider],
                   ["Service date", component.service_date ? day(component.service_date) : ""],
@@ -632,6 +728,7 @@ export function TicketWizard({
           ...own,
           ["Vendor", component.vendor],
           ...((cf.discountFx ? [["Discount currency", rateText(cf.discountFx)]] : []) as Array<[string, string]>),
+          ...personRows(cf.people, f.pricingFx),
           ["Selling price", withNaira(cf.selling, f.pricingFx)],
           ["Cost price", withNaira(cf.cost, f.pricingFx)],
         ],
@@ -868,10 +965,37 @@ export function TicketWizard({
                       id="ticket-client_name"
                       label={`${partyLabel} name`}
                       required
-                      error={err("client_name")}
-                      hint="As it should appear in the request title, e.g. AFRIWINGS."
+                      error={err("client_name") || err("cash_client_id")}
+                      hint={
+                        values.party_type === "affiliate"
+                          ? "As it should appear in the request title, e.g. AFRIWINGS."
+                          : "Pick a client from the cash client list as you type, or type a new name."
+                      }
                     >
-                      {text("client_name", { maxLength: 200, autoComplete: "off" })}
+                      {values.party_type === "affiliate" ? (
+                        text("client_name", { maxLength: 200, autoComplete: "off" })
+                      ) : (
+                        <CashClientNameInput
+                          id="ticket-client_name"
+                          value={values.client_name}
+                          linked={values.cash_client}
+                          invalid={Boolean(err("client_name") || err("cash_client_id"))}
+                          describedBy={err("client_name") || err("cash_client_id") ? "ticket-client_name-error" : undefined}
+                          onType={(name) => {
+                            set("client_name", name);
+                            if (values.cash_client) set("cash_client", null);
+                            clearError("cash_client_id");
+                          }}
+                          onPick={(client) => {
+                            set("client_name", client.name);
+                            set("cash_client", { id: client.id, name: client.name });
+                            // The client's people, which can still be changed for this request.
+                            set("relationship_manager", client.relationship_manager);
+                            set("referrer", client.referrer);
+                            clearError("cash_client_id");
+                          }}
+                        />
+                      )}
                     </Field>
                     <div className="mt-4 grid gap-4 sm:grid-cols-2">
                       <StaffPicker
@@ -1177,52 +1301,11 @@ export function TicketWizard({
                           rateError={err("discount_rate")}
                         />
                       ) : null}
-                      <div className="grid gap-x-4 gap-y-5 sm:grid-cols-3">
-                        <Field
-                          id="ticket-published_fare"
-                          label={`Published fare (${symbol(f.discountFx)})`}
-                          required
-                          error={err("published_fare")}
-                          hint={nairaHint(parseAmount(values.published_fare), f.discountFx) ?? "The airline's fare."}
-                        >
-                          {text("published_fare", { inputMode: "decimal" })}
-                        </Field>
-                        <Field
-                          id="ticket-net_commission"
-                          label={`Net commission (${symbol(f.discountFx)})`}
-                          required
-                          error={err("net_commission")}
-                          hint={nairaHint(parseAmount(values.net_commission), f.discountFx) ?? "After withholding tax."}
-                        >
-                          {text("net_commission", { inputMode: "decimal" })}
-                        </Field>
-                        <Field
-                          id="ticket-commission_given"
-                          label={`Commission given (${symbol(f.discountFx)})`}
-                          required
-                          error={err("commission_given")}
-                          hint={nairaHint(parseAmount(values.commission_given), f.discountFx) ?? "To the customer."}
-                        >
-                          {text("commission_given", { inputMode: "decimal" })}
-                        </Field>
-                      </div>
-                      <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
-                        <Computed
-                          label="Balance commission"
-                          hint="Net commission − commission given: what the company keeps."
-                          value={withNaira(f.balanceCommission, f.discountFx)}
-                          tone={f.balanceCommission !== null && f.balanceCommission < 0 ? "bad" : undefined}
-                        />
-                        <Computed
-                          label="Cost price"
-                          hint={
-                            currencyOf(f.discountFx) === currencyOf(f.pricingFx)
-                              ? "Published fare − net commission."
-                              : `Published fare − net commission, in ${currencyOf(f.pricingFx) === "NGN" ? "Naira" : currencyOf(f.pricingFx)} at the rates above.`
-                          }
-                          value={withNaira(f.costFromDiscount, f.pricingFx)}
-                        />
-                      </div>
+                      <p className="text-sm text-muted-foreground">
+                        {f.people.length > 1
+                          ? "Each passenger's published fare and commissions are entered with their prices below; their cost price is worked out from them."
+                          : "The published fare and commissions are entered with the prices below; the cost price is worked out from them."}
+                      </p>
                     </div>
                   ) : (
                     <p className="text-sm text-muted-foreground">
@@ -1259,40 +1342,40 @@ export function TicketWizard({
                         rateHint={f.foreignClient ? `The client's credit is charged the selling price in ${values.client?.currency}.` : undefined}
                       />
                     ) : null}
-                    <div className="grid gap-x-4 gap-y-5 sm:grid-cols-3">
-                      <Field
-                        id="ticket-selling_price"
-                        label={`Selling price (${symbol(f.pricingFx)})`}
-                        required
-                        error={err("selling_price")}
-                        hint={nairaHint(f.selling, f.pricingFx)}
-                      >
-                        {text("selling_price", { inputMode: "decimal" })}
-                      </Field>
-                      {f.discountUsed ? (
-                        <Computed label={`Cost price (${symbol(f.pricingFx)})`} value={inCurrency(f.costFromDiscount, f.pricingFx)} hint={nairaHint(f.cost, f.pricingFx)} />
-                      ) : (
-                        <Field
-                          id="ticket-cost_price"
-                          label={`Cost price (${symbol(f.pricingFx)})`}
-                          required
-                          error={err("cost_price")}
-                          hint={nairaHint(f.cost, f.pricingFx)}
-                        >
-                          {text("cost_price", { inputMode: "decimal" })}
-                        </Field>
-                      )}
-                      <Computed
-                        label="Revenue"
-                        value={inCurrency(f.revenue, f.pricingFx)}
-                        hint={f.pricingFx ? `= ${naira(f.revenueNaira)}` : undefined}
-                        tone={negativeRevenue(f) ? "bad" : zeroRevenue(f) ? "warn" : undefined}
-                      />
-                    </div>
+                    <PersonPrices
+                      people={pricedPeople(peopleOf(values), values.prices)}
+                      figures={f.people}
+                      discount={f.discountUsed}
+                      discountFx={f.discountFx}
+                      pricingFx={f.pricingFx}
+                      idPrefix="ticket-prices"
+                      noun={PEOPLE[values.service].one.toLowerCase()}
+                      error={(row, field) => err(`prices.${row}.${field}`)}
+                      onChange={(row, field, value) => setPrice(row, field, value)}
+                      onCopyFirst={copyFirstPrice}
+                    />
+                    {err("prices") ? <p className="text-sm text-destructive-text">{err("prices")}</p> : null}
                   </div>
-                  {zeroRevenue(f) && !negativeRevenue(f) ? (
+                  {f.people.length > 1 ? (
+                    <dl className="mt-4 grid grid-cols-3 gap-4 rounded-lg bg-muted/40 px-4 py-3 text-sm">
+                      <div>
+                        <dt className="text-xs text-muted-foreground">Total selling price</dt>
+                        <dd className="mt-0.5 font-semibold tabular-nums">{inCurrency(f.selling, f.pricingFx)}</dd>
+                      </div>
+                      <div>
+                        <dt className="text-xs text-muted-foreground">Total cost price</dt>
+                        <dd className="mt-0.5 font-semibold tabular-nums">{inCurrency(f.cost, f.pricingFx)}</dd>
+                      </div>
+                      <div>
+                        <dt className="text-xs text-muted-foreground">Total revenue</dt>
+                        <dd className="mt-0.5 font-semibold tabular-nums">{inCurrency(f.revenue, f.pricingFx)}</dd>
+                      </div>
+                    </dl>
+                  ) : null}
+                  {zeroRevenue(f) ? (
                     <p className="mt-3 text-xs text-amber-800 dark:text-amber-200">
-                      No profit on this transaction. You will be asked to confirm it before submitting.
+                      {f.people.length > 1 ? `No profit on ${zeroPeople(f).join(", ")}.` : "No profit on this transaction."} You will be
+                      asked to confirm it before submitting.
                     </p>
                   ) : null}
                 </Group>
@@ -1357,15 +1440,9 @@ export function TicketWizard({
                   {f.nothingPaid ? null : (
                   <Group title="Payment evidence">
                     <EvidenceDrop
-                      attached={attached}
-                      onChoose={(file) => {
-                        set("evidence_file", file);
-                        set("evidence", null);
-                      }}
-                      onRemove={() => {
-                        set("evidence_file", null);
-                        set("evidence", null);
-                      }}
+                      files={values.proofs}
+                      onChange={(proofs) => set("proofs", proofs)}
+                      keptText={editing ? "already attached" : "from the earlier request"}
                       error={err("evidence")}
                       onError={(message) => setErrors((current) => ({ ...current, evidence: message }))}
                     />
@@ -1430,7 +1507,7 @@ export function TicketWizard({
                           ? [
                               ...((f.paymentFx ? [["Payment currency", rateText(f.paymentFx)]] : []) as Array<[string, string]>),
                               ["Amount received", withNaira(f.paid, f.paymentFx)],
-                              ["Evidence", f.nothingPaid ? "Not needed: nothing received" : attached?.name ?? "—"],
+                              ["Evidence", f.nothingPaid ? "Not needed: nothing received" : values.proofs.map((item) => item.name).join(", ") || "—"],
                               ...((f.partPaid ? [["Why the client paid less", values.part_payment_reason.trim()]] : []) as Array<
                                 [string, string]
                               >),

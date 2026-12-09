@@ -82,6 +82,7 @@ import {
   sendBackRefund,
   voidRequest,
   type PackageComponent,
+  type PersonPrices,
   type RequestEvent,
   type ServiceRequestDetail,
 } from "@/lib/api/service-requests";
@@ -154,6 +155,8 @@ function day(date: string) {
   return new Date(`${date}T00:00:00`).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" });
 }
 
+/** Which file is being opened (for its spinner). */
+const fileBusy = (payment: string | undefined, file: number) => `evidence-${payment ?? "request"}-${file}`;
 const naira = (value: string | null) => (value === null ? "—" : formatMoney(value, "NGN"));
 /** An amount typed in another currency, then its Naira amount: "USD 100.00 · ₦150,000.00". */
 const both = (foreign: string | null, currency: string, local: string | null) =>
@@ -364,6 +367,68 @@ function PeopleList({ label, names }: { label: [string, string]; names: string[]
   );
 }
 
+/**
+ * Each person's prices (2026-12-09), when there are several: the request's (or
+ * a component's) prices are their totals. Amounts as typed, then in Naira.
+ */
+function PersonPriceTable({
+  people,
+  pricingCurrency,
+  discountCurrency,
+  className,
+}: {
+  people: PersonPrices[] | null;
+  pricingCurrency: string;
+  discountCurrency: string;
+  className?: string;
+}) {
+  if (!people || people.length < 2) return null;
+  const discount = people.some((person) => person.published_fare);
+  const cell = "px-3 py-2 text-right tabular-nums whitespace-nowrap";
+  return (
+    <div className={cn("overflow-x-auto rounded-lg border border-border", className)}>
+      <table className="w-full text-sm">
+        <caption className="sr-only">Prices per person</caption>
+        <thead className="bg-muted/40 text-xs text-muted-foreground">
+          <tr>
+            <th scope="col" className="px-3 py-2 text-left font-medium">Person</th>
+            {discount ? (
+              <>
+                <th scope="col" className={cn(cell, "font-medium")}>Published fare</th>
+                <th scope="col" className={cn(cell, "font-medium")}>Commission given</th>
+              </>
+            ) : null}
+            <th scope="col" className={cn(cell, "font-medium")}>Selling</th>
+            <th scope="col" className={cn(cell, "font-medium")}>Cost</th>
+            <th scope="col" className={cn(cell, "font-medium")}>Revenue</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-border">
+          {people.map((person, index) => (
+            <tr key={`${person.name}-${index}`}>
+              <th scope="row" className="px-3 py-2 text-left font-medium text-foreground">
+                <span className="mr-2 text-xs tabular-nums text-muted-foreground">{index + 1}</span>
+                {person.name}
+              </th>
+              {discount ? (
+                <>
+                  <td className={cell}>{both(person.foreign_published_fare ?? null, discountCurrency, person.published_fare ?? null)}</td>
+                  <td className={cell}>{both(person.foreign_commission_given ?? null, discountCurrency, person.commission_given ?? null)}</td>
+                </>
+              ) : null}
+              <td className={cell}>{both(person.foreign_selling_price, pricingCurrency, person.selling_price)}</td>
+              <td className={cell}>{both(person.foreign_cost_price, pricingCurrency, person.cost_price)}</td>
+              <td className={cn(cell, isNegative(person.revenue ?? "0") ? "text-destructive-text" : "text-success-text")}>
+                {both(person.foreign_revenue, pricingCurrency, person.revenue)}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 const COMPONENT_NAME: Record<PackageComponent["kind"], string> = {
   ticket: "Flight",
   hotel: "Hotel",
@@ -414,6 +479,7 @@ function componentRows(component: PackageComponent): Array<[string, string]> {
     ];
   }
   return [
+    ...((names("beneficiaries") ? [["People", names("beneficiaries")]] : []) as Array<[string, string]>),
     ["Service type", t("service_type")],
     ["Provider", t("provider")],
     ["Date", [t("service_date") ? day(t("service_date")) : "", t("duration")].filter(Boolean).join(" · ")],
@@ -469,6 +535,12 @@ function PackageDetailsPanel({ request }: { request: ServiceRequestDetail }) {
                     </Detail>
                   ))}
                 </dl>
+                <PersonPriceTable
+                  people={component.participant_prices}
+                  pricingCurrency={request.pricing_currency}
+                  discountCurrency={typeof component.details.discount_currency === "string" ? component.details.discount_currency : ""}
+                  className="mx-4 mb-4"
+                />
               </li>
             );
           })}
@@ -558,6 +630,7 @@ function ServiceDetails({ request }: { request: ServiceRequestDetail }) {
           <Detail label="Service provider / company">{other.provider}</Detail>
           <Detail label="Vendor / supplier">{other.vendor}</Detail>
         </dl>
+        {other.beneficiaries?.length ? <PeopleList label={["Person", "People"]} names={other.beneficiaries} /> : null}
       </Panel>
     );
   }
@@ -810,11 +883,12 @@ export default function RequestDetailPage() {
     }
   }
 
-  async function openEvidence(payment?: string) {
+  /** Opens a proof file: the request's (no `payment`), a later payment's, or "payout"; `file` from 1. */
+  async function openEvidence(payment?: string, file = 1) {
     if (!request) return;
-    setBusy(payment ? `evidence-${payment}` : "evidence");
+    setBusy(fileBusy(payment, file));
     try {
-      window.open(await evidenceLink(request.id, payment), "_blank", "noopener");
+      window.open(await evidenceLink(request.id, payment, file), "_blank", "noopener");
     } catch (err) {
       toast.error(extractApiErrorMessage(err, "The file could not be opened."));
     } finally {
@@ -849,7 +923,45 @@ export default function RequestDetailPage() {
   const excess = request.excess_received;
   const owed = request.balance_due && Number(request.balance_due.amount) > 0 ? request.balance_due : null;
   const asking = request.edit_kind === "payment" ? "payment" : "edit";
-  const EvidenceIcon = request.evidence?.content_type === "application/pdf" ? FileText : ImageIcon;
+  /** One button per file of an upload, each opening its file. */
+  const fileButtons = (
+    files: Array<{ file_name: string; content_type: string }>,
+    label: string,
+    payment?: string,
+    tone: "blue" | "green" = "blue",
+  ) =>
+    files.map((file, index) => {
+      const number = index + 1;
+      const opening = busy === fileBusy(payment, number);
+      const Icon = tone === "green" ? Banknote : file.content_type === "application/pdf" ? FileText : ImageIcon;
+      return (
+        <button
+          key={`${file.file_name}-${number}`}
+          type="button"
+          onClick={() => openEvidence(payment, number)}
+          disabled={opening}
+          className="flex w-full items-center gap-3 rounded-lg border border-border px-3 py-2.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <span
+            className={cn(
+              "flex size-9 shrink-0 items-center justify-center rounded-md",
+              tone === "green" ? "bg-[#16a34a]/10 text-success-text" : "bg-[#0d47a1]/10 text-[#0d47a1] dark:text-[#38bdf8]",
+            )}
+          >
+            {opening ? <Loader2 className="size-4 animate-spin" /> : <Icon className="size-4" aria-hidden="true" />}
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-xs text-muted-foreground">
+              {label}
+              {files.length > 1 ? ` · ${number} of ${files.length}` : ""}
+            </span>
+            <span className="block truncate text-sm font-medium text-foreground">{file.file_name}</span>
+          </span>
+          <ExternalLink className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        </button>
+      );
+    });
+  const evidenceFiles = request.evidence_files?.length ? request.evidence_files : request.evidence ? [request.evidence] : [];
   const refund = request.refund;
   const refundAmount = refund
     ? request.pricing_currency && request.foreign_selling_price !== null
@@ -1226,6 +1338,15 @@ export default function RequestDetailPage() {
                 Priced in {request.pricing_currency} at {rateText(request.pricing_rate, request.pricing_currency)}.
               </p>
             ) : null}
+            <PersonPriceTable
+              people={request.participant_prices}
+              pricingCurrency={request.pricing_currency}
+              discountCurrency={ticket?.discount_currency ?? ""}
+              className="mt-5"
+            />
+            {request.participant_prices && request.participant_prices.length > 1 ? (
+              <p className="mt-2 text-xs text-muted-foreground">The prices above are the totals of each person&apos;s.</p>
+            ) : null}
             {ticket && ticket.published_fare !== null ? (
               <dl className="mt-5 grid gap-x-6 gap-y-4 border-t border-border pt-5 sm:grid-cols-2 xl:grid-cols-4">
                 {ticket.discount_currency ? (
@@ -1251,42 +1372,16 @@ export default function RequestDetailPage() {
         <div className="min-w-0 space-y-6 lg:sticky lg:top-4">
           {refund ? (
             <Panel title="Documents">
-              {request.evidence ? (
-                <button
-                  type="button"
-                  onClick={() => openEvidence()}
-                  disabled={busy === "evidence"}
-                  className="flex w-full items-center gap-3 rounded-lg border border-border px-3 py-2.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <span className="flex size-9 shrink-0 items-center justify-center rounded-md bg-[#0d47a1]/10 text-[#0d47a1] dark:text-[#38bdf8]">
-                    {busy === "evidence" ? <Loader2 className="size-4 animate-spin" /> : <EvidenceIcon className="size-4" aria-hidden="true" />}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-xs text-muted-foreground">Supporting document</span>
-                    <span className="block truncate text-sm font-medium text-foreground">{request.evidence.file_name}</span>
-                  </span>
-                  <ExternalLink className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                </button>
-              ) : null}
+              <div className="space-y-2">{fileButtons(evidenceFiles, "Supporting document")}</div>
               {refund.payout_status === "paid_out" ? (
-                <button
-                  type="button"
-                  onClick={() => openEvidence("payout")}
-                  disabled={busy === "evidence-payout"}
-                  className="mt-3 flex w-full items-center gap-3 rounded-lg border border-border px-3 py-2.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <span className="flex size-9 shrink-0 items-center justify-center rounded-md bg-[#16a34a]/10 text-success-text">
-                    {busy === "evidence-payout" ? <Loader2 className="size-4 animate-spin" /> : <Banknote className="size-4" aria-hidden="true" />}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-xs text-muted-foreground">
-                      Proof of payout · {refund.paid_out_by?.full_name}
-                      {refund.paid_out_at ? `, ${when(refund.paid_out_at)}` : ""}
-                    </span>
-                    <span className="block truncate text-sm font-medium text-foreground">{refund.payout_name}</span>
-                  </span>
-                  <ExternalLink className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                </button>
+                <div className="mt-3 space-y-2">
+                  {fileButtons(
+                    refund.payout_files?.length ? refund.payout_files : [{ file_name: refund.payout_name, content_type: "" }],
+                    `Proof of payout · ${refund.paid_out_by?.full_name ?? ""}${refund.paid_out_at ? `, ${when(refund.paid_out_at)}` : ""}`,
+                    "payout",
+                    "green",
+                  )}
+                </div>
               ) : null}
               {refund.credit_restored ? (
                 <p className="mt-3 rounded-md bg-[#16a34a]/[0.08] px-2.5 py-1.5 text-xs text-foreground">
@@ -1328,15 +1423,33 @@ export default function RequestDetailPage() {
                           {payment.recorded_by.full_name} · {when(payment.created_at)}
                         </p>
                       </div>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => openEvidence(payment.id)}
-                        disabled={busy === `evidence-${payment.id}`}
-                        aria-label={`Open the proof of the payment of ${naira(payment.amount)}`}
-                      >
-                        {busy === `evidence-${payment.id}` ? <Loader2 className="size-4 animate-spin" /> : <ExternalLink className="size-4" />}
-                      </Button>
+                      <div className="flex shrink-0 flex-col items-end">
+                        {(payment.evidence_files?.length
+                          ? payment.evidence_files
+                          : [{ file_name: payment.evidence_name, content_type: payment.evidence_type }]
+                        ).map((file, index, all) => (
+                          <Button
+                            key={`${file.file_name}-${index}`}
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => openEvidence(payment.id, index + 1)}
+                            disabled={busy === fileBusy(payment.id, index + 1)}
+                            aria-label={
+                              all.length > 1
+                                ? `Open ${file.file_name}, proof ${index + 1} of ${all.length} of the payment of ${naira(payment.amount)}`
+                                : `Open the proof of the payment of ${naira(payment.amount)}`
+                            }
+                            title={file.file_name}
+                          >
+                            {busy === fileBusy(payment.id, index + 1) ? (
+                              <Loader2 className="size-4 animate-spin" />
+                            ) : (
+                              <ExternalLink className="size-4" />
+                            )}
+                            {all.length > 1 ? <span className="ml-1 text-xs tabular-nums">{index + 1}</span> : null}
+                          </Button>
+                        ))}
+                      </div>
                     </li>
                   ))}
                 </ol>
@@ -1354,23 +1467,7 @@ export default function RequestDetailPage() {
               ) : (
                 <p className="mt-1 text-xs text-muted-foreground">Paid in full.</p>
               )}
-              {request.evidence ? (
-                <button
-                  type="button"
-                  onClick={() => openEvidence()}
-                  disabled={busy === "evidence"}
-                  className="mt-4 flex w-full items-center gap-3 rounded-lg border border-border px-3 py-2.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <span className="flex size-9 shrink-0 items-center justify-center rounded-md bg-[#0d47a1]/10 text-[#0d47a1] dark:text-[#38bdf8]">
-                    {busy === "evidence" ? <Loader2 className="size-4 animate-spin" /> : <EvidenceIcon className="size-4" aria-hidden="true" />}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-xs text-muted-foreground">Payment evidence</span>
-                    <span className="block truncate text-sm font-medium text-foreground">{request.evidence.file_name}</span>
-                  </span>
-                  <ExternalLink className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                </button>
-              ) : null}
+              {evidenceFiles.length ? <div className="mt-4 space-y-2">{fileButtons(evidenceFiles, "Payment evidence")}</div> : null}
             </Panel>
           ) : credit ? (
             <Panel

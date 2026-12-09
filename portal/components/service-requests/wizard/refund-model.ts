@@ -1,4 +1,13 @@
-import type { Evidence, RefundInfo, RefundMethod, RefundPayload, ServiceRequestDetail } from "@/lib/api/service-requests";
+import {
+  proofFields,
+  proofsOf,
+  type Evidence,
+  type ProofFile,
+  type RefundInfo,
+  type RefundMethod,
+  type RefundPayload,
+  type ServiceRequestDetail,
+} from "@/lib/api/service-requests";
 
 /* The refund wizard's steps, values and checks. The server checks everything
    again (refunds.py); these only catch what can be seen before sending. */
@@ -33,10 +42,8 @@ export type RefundValues = {
   bank_name: string;
   account_number: string;
   account_name: string;
-  /** The document already uploaded (kept when changing a refund). */
-  evidence: Evidence | null;
-  /** A document chosen but not uploaded yet: it goes up only on submit. */
-  evidence_file: File | null;
+  /** The supporting documents, up to five: already uploaded (kept when changing a refund) or chosen now (uploaded only on submit). */
+  proofs: ProofFile[];
 };
 
 export const EMPTY_REFUND: RefundValues = {
@@ -53,8 +60,7 @@ export const EMPTY_REFUND: RefundValues = {
   bank_name: "",
   account_number: "",
   account_name: "",
-  evidence: null,
-  evidence_file: null,
+  proofs: [],
 };
 
 /** Which step each field the server may refuse is on. */
@@ -138,13 +144,13 @@ export function checkRefundStep(step: RefundStepId, values: RefundValues): Error
       if (!values.account_name.trim()) problems.account_name = "Enter the account name.";
     }
   }
-  if (step === "document" && !values.evidence_file && !values.evidence) {
+  if (step === "document" && !values.proofs.length) {
     problems.evidence = "Attach the supporting document (an image or a PDF).";
   }
   return problems;
 }
 
-export function refundPayload(values: RefundValues, evidence: Evidence, clientToken?: string): RefundPayload {
+export function refundPayload(values: RefundValues, files: Evidence[], clientToken?: string): RefundPayload {
   const method = methodOf(values);
   const transfer = method === "transfer";
   return {
@@ -161,7 +167,7 @@ export function refundPayload(values: RefundValues, evidence: Evidence, clientTo
     bank_name: transfer ? values.bank_name.trim() : "",
     account_number: transfer ? values.account_number.trim() : "",
     account_name: transfer ? values.account_name.trim() : "",
-    evidence,
+    ...proofFields(files),
     client_token: clientToken,
   };
 }
@@ -183,7 +189,6 @@ export function refundValuesFrom(refund: ServiceRequestDetail, info: RefundInfo)
     bank_name: details.bank_name,
     account_number: details.account_number,
     account_name: details.account_name,
-    evidence: refund.evidence,
-    evidence_file: null,
+    proofs: proofsOf(refund.evidence, refund.evidence_files),
   };
 }

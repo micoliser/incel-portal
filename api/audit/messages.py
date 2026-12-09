@@ -312,18 +312,21 @@ def build_message(action, metadata, target_type='', target_id=''):
             )
         return message
 
-    if action == 'CREDIT_CLIENT_CREATED':
-        return f'Credit client added: {_clean_text(payload.get("name"), fallback="a client")}.'
+    if action in ('CREDIT_CLIENT_CREATED', 'CASH_CLIENT_CREATED'):
+        kind = 'Cash' if action.startswith('CASH') else 'Credit'
+        return f'{kind} client added: {_clean_text(payload.get("name"), fallback="a client")}.'
 
-    if action == 'CREDIT_CLIENT_UPDATED':
+    if action in ('CREDIT_CLIENT_UPDATED', 'CASH_CLIENT_UPDATED'):
+        kind = 'Cash' if action.startswith('CASH') else 'Credit'
         changes = payload.get('changes') or {}
         fields = ', '.join(_humanize_token(field).lower() for field in changes) if isinstance(changes, dict) else ''
         name = _clean_text(payload.get('name'), fallback='a client')
-        return f'Credit client {name} updated' + (f' ({fields}).' if fields else '.')
+        return f'{kind} client {name} updated' + (f' ({fields}).' if fields else '.')
 
-    if action == 'CREDIT_CLIENTS_IMPORTED':
+    if action in ('CREDIT_CLIENTS_IMPORTED', 'CASH_CLIENTS_IMPORTED'):
+        kind = 'Cash' if action.startswith('CASH') else 'Credit'
         return (
-            f'Credit clients imported from {_clean_text(payload.get("file_name"), fallback="a file")}: '
+            f'{kind} clients imported from {_clean_text(payload.get("file_name"), fallback="a file")}: '
             f'{_clean_text(payload.get("created"), "0")} added, {_clean_text(payload.get("updated"), "0")} updated, '
             f'{_clean_text(payload.get("rejected"), "0")} rejected.'
         )

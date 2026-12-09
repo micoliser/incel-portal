@@ -183,3 +183,24 @@ CLEANERS = {
     'status': clean_status,
     'notes': clean_notes,
 }
+
+
+def _optional(rule):
+    """The same rule, but blank is allowed (and stored as '')."""
+    def clean(value):
+        return rule(value) if _text(value) else ''
+    return clean
+
+
+# Cash clients (2026-12-09): the credit rules without the credit fields; only
+# the name is required.
+CASH_CLEANERS = {
+    'name': clean_name,
+    'tin': clean_tin,
+    'contact_person': _optional(clean_contact_person),
+    'phone': _optional(clean_phone),
+    'email': _optional(clean_email),
+    'address': clean_address,
+    'status': clean_status,
+    'notes': clean_notes,
+}

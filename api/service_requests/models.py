@@ -180,7 +180,14 @@ class ServiceRequest(TimeStampedModel):
     client = models.ForeignKey(
         'clients.CreditClient', on_delete=models.PROTECT, null=True, blank=True, related_name='service_requests',
     )
-    # The client's or affiliate's name: typed for cash, the credit client's name for credit.
+    # A cash request for a client on the cash client list (2026-12-09): picked
+    # on the form; its name is copied into client_name. Null when the name was
+    # typed (it need not be on the list) and on credit and affiliate requests.
+    cash_client = models.ForeignKey(
+        'clients.CashClient', on_delete=models.PROTECT, null=True, blank=True, related_name='service_requests',
+    )
+    # The client's or affiliate's name: typed for cash (or a cash client's
+    # name), the credit client's name for credit.
     client_name = models.CharField(max_length=200)
 
     # Pricing, in Naira (worked out from the amounts typed when it is priced in
@@ -196,6 +203,12 @@ class ServiceRequest(TimeStampedModel):
     foreign_selling_price = models.DecimalField(**MONEY, null=True, blank=True, db_column='foreign_amount')
     foreign_cost_price = models.DecimalField(**MONEY, null=True, blank=True)
     foreign_revenue = models.DecimalField(**MONEY, null=True, blank=True)
+    # Each person's own prices (2026-12-09), in the order of the service's
+    # people (passengers, applicants, guests, beneficiaries): a list of
+    # {name, selling_price, cost_price, revenue, foreign_*, and a ticket's
+    # discount amounts}, amounts as text. The prices above are their totals.
+    # Null: priced as a whole booking (requests made before).
+    participant_prices = models.JSONField(null=True, blank=True)
 
     # Cash: what the client paid in Naira, and the proof (an image or a PDF in
     # private storage). Paid in another currency: that currency, its rate and
@@ -407,6 +420,8 @@ class OtherServiceDetails(models.Model):
     service_date = models.DateField()
     duration = models.CharField(max_length=100)
     vendor = models.CharField('Vendor / supplier', max_length=150)
+    # The people using the service, one per line (added 2026-12-09; null before).
+    beneficiaries = models.JSONField(null=True, blank=True)
 
     def __str__(self):
         return self.service_type
@@ -448,6 +463,9 @@ class PackageComponent(models.Model):
     # As typed, when the package is priced in another currency.
     foreign_selling_price = models.DecimalField(**MONEY, null=True, blank=True, db_column='foreign_amount')
     foreign_cost_price = models.DecimalField(**MONEY, null=True, blank=True)
+    # Each person's own prices, as on ServiceRequest.participant_prices; the
+    # prices above are their totals. Null: priced as a whole (before 2026-12-09).
+    participant_prices = models.JSONField(null=True, blank=True)
 
     class Meta:
         ordering = ['request', 'position']
@@ -643,3 +661,54 @@ class RequestPayment(CreatedAtModel):
 
     def __str__(self):
         return f'{self.request.reference} payment {self.amount}'
+
+
+class EvidenceFile(CreatedAtModel):
+    """The second to fifth proof file of an upload (2026-12-09): a request's
+    payment evidence or a refund's supporting document, a later payment's
+    proof, or a refund transfer's payout proof. The first file stays in the
+    owner's own columns (evidence_*, payout_*), as before."""
+
+    class Kind(models.TextChoices):
+        EVIDENCE = 'evidence', 'Payment evidence or supporting document'
+        PAYMENT = 'payment', 'Later payment proof'
+        PAYOUT = 'payout', 'Payout proof'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    request = models.ForeignKey(ServiceRequest, on_delete=models.CASCADE, related_name='extra_files')
+    # A later payment's proof: that payment.
+    payment = models.ForeignKey(RequestPayment, on_delete=models.CASCADE, null=True, blank=True, related_name='extra_files')
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    # 2 to 5: the first file is the owner's own.
+    position = models.PositiveSmallIntegerField()
+    object_key = models.CharField(max_length=500, db_index=True)
+    file_name = models.CharField(max_length=255)
+    content_type = models.CharField(max_length=100)
+    size = models.PositiveIntegerField()
+
+    class Meta:
+        ordering = ['position']
+
+    def __str__(self):
+        return f'{self.request.reference} {self.kind} file {self.position}'
+
+
+class ExportPreset(TimeStampedModel):
+    """A named choice of export sheets and fields (keys, see export.choices),
+    shared by everyone who exports; only whoever saved it changes it (2026-12-09)."""
+
+    name = models.CharField(max_length=80)
+    sheets = models.JSONField(default=list)
+    fields = models.JSONField(default=list)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
+    )
+
+    class Meta:
+        ordering = ['name']
+        constraints = [
+            models.UniqueConstraint(models.functions.Lower('name'), name='export_preset_name_unique'),
+        ]
+
+    def __str__(self):
+        return self.name

@@ -23,7 +23,7 @@ const TABS: Tab[] = [
     badge: true,
   },
   { href: "/service-requests/review", label: "Daily review", icon: CalendarCheck2, shown: (me) => Boolean(me.can_see_review) },
-  { href: "/service-requests/clients", label: "Clients", icon: Briefcase, shown: (me) => Boolean(me.can_view_clients) },
+  { href: "/service-requests/clients", label: "Clients", icon: Briefcase, shown: (me) => Boolean(me.can_view_clients || me.can_view_cash_clients) },
 ];
 
 /**

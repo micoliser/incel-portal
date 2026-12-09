@@ -253,7 +253,7 @@ class ExportTests(PartPaymentTestBase, ExportTestBase):
         self.post(f'{reviewed["id"]}/payments', self.payment(amount='20000'), user=self.agent)
         self.post(f'{reviewed["id"]}/review', user=self.ops_head)
         workbook = self.workbook(self.export(start=str(PAST), end=str(timezone.localdate())))
-        row = {item['Reference']: item for item in self.records(workbook['Transactions'])}[reviewed['reference']]
+        row = {item['Reference']: item for item in self.records(workbook['Tickets'])}[reviewed['reference']]
         self.assertEqual(
             (row['Payment status'], row['Why it was part paid'], row['Later payments (NGN)'], row['Balance due'], row['Balance due in']),
             ('Partially paid', 'Balance on arrival', 20000, 29300, 'NGN'),

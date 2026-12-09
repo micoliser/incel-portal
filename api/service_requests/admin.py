@@ -3,6 +3,7 @@ from django.contrib import admin
 from .models import (
     ApprovalDecision,
     Audience,
+    EvidenceFile,
     HotelDetails,
     OtherServiceDetails,
     PackageComponent,
@@ -106,3 +107,18 @@ class PnrClaimAdmin(admin.ModelAdmin):
     list_display = ('pnr', 'request')
     search_fields = ('pnr',)
     readonly_fields = ('pnr', 'request')
+
+
+@admin.register(EvidenceFile)
+class EvidenceFileAdmin(admin.ModelAdmin):
+    """The second to fifth proof files of an upload. Read only: they change only through the forms."""
+
+    list_display = ('request', 'kind', 'position', 'file_name', 'created_at')
+    list_filter = ('kind',)
+    search_fields = ('request__reference', 'file_name')
+    readonly_fields = (
+        'request', 'payment', 'kind', 'position', 'object_key', 'file_name', 'content_type', 'size', 'created_at',
+    )
+
+    def has_add_permission(self, request):
+        return False

@@ -290,7 +290,7 @@ class RefundExportTests(RefundTestBase, ExportTestBase):
             self.move_to(request_id, PAST)
             self.assertEqual(self.post(f'{request_id}/review', user=self.ops_head).status_code, 200)
         workbook = self.workbook(self.export(start=PAST.isoformat()))
-        transactions = self.records(workbook['Transactions'])
+        transactions = self.records(workbook['Tickets'])
         self.assertEqual([row['Reference'] for row in transactions], [original['reference']])
         self.assertEqual(transactions[0]['Refund status'], 'Partly refunded')
         rows = self.records(workbook['Refunds'])

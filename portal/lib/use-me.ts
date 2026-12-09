@@ -9,6 +9,8 @@ export type Me = {
   id: number;
   can_view_clients?: boolean;
   can_manage_clients?: boolean;
+  can_view_cash_clients?: boolean;
+  can_manage_cash_clients?: boolean;
   can_view_requests?: boolean;
   can_submit_requests?: boolean;
   can_approve_requests?: boolean;

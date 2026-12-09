@@ -7,7 +7,14 @@ import { EvidenceDrop } from "@/components/service-requests/wizard/evidence-drop
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { fieldErrors } from "@/lib/api/clients";
-import { checkPayout, payOutRefund, uploadEvidence, type ServiceRequestDetail } from "@/lib/api/service-requests";
+import {
+  checkPayout,
+  describeProofs,
+  payOutRefund,
+  uploadProofs,
+  type ProofFile,
+  type ServiceRequestDetail,
+} from "@/lib/api/service-requests";
 import { extractApiErrorMessage } from "@/lib/api-errors";
 
 /**
@@ -28,24 +35,27 @@ export function PayoutDialog({
   onOpenChange: (open: boolean) => void;
   onPaid: (request: ServiceRequestDetail) => void;
 }) {
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<ProofFile[]>([]);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [stage, setStage] = useState<"" | "checking" | "uploading" | "saving">("");
   const refund = request.refund;
 
   async function save() {
-    if (!file) {
+    if (!files.length) {
       setErrors({ evidence: "Attach the proof of the transfer (an image or a PDF)." });
       return;
     }
     setErrors({});
     try {
       setStage("checking");
-      await checkPayout(request.id, { object_key: "", file_name: file.name, content_type: file.type, size: file.size });
+      await checkPayout(request.id, describeProofs(files));
       setStage("uploading");
-      const evidence = await uploadEvidence(file);
+      // Each upload is kept, so a retry does not upload it again.
+      const uploaded = await uploadProofs(files, (id, evidence) =>
+        setFiles((current) => current.map((item) => (item.id === id ? { ...item, file: null, kept: evidence } : item))),
+      );
       setStage("saving");
-      onPaid(await payOutRefund(request.id, evidence));
+      onPaid(await payOutRefund(request.id, uploaded));
     } catch (error) {
       const byField = fieldErrors(error);
       if (Object.keys(byField).length) setErrors(byField);
@@ -88,12 +98,14 @@ export function PayoutDialog({
         <div>
           <p className="mb-2 text-sm font-medium text-foreground">Proof of transfer</p>
           <EvidenceDrop
-            attached={file ? { name: file.name, type: file.type, size: file.size, kept: false } : null}
-            onChoose={(chosen) => {
-              setFile(chosen);
+            files={files}
+            onChange={(next) => {
+              setFiles(next);
               setErrors((current) => ({ ...current, evidence: "" }));
             }}
-            onRemove={() => setFile(null)}
+            label="Proof of transfer"
+            prompt="Drop the transfer receipts here"
+            keptText="uploaded, saved when marked paid out"
             error={errors.evidence}
             onError={(message) => setErrors((current) => ({ ...current, evidence: message }))}
           />

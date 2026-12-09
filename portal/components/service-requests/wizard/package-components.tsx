@@ -6,35 +6,31 @@ import { SuggestInput } from "@/components/service-requests/suggest-input";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { formatMoney } from "@/lib/api/clients";
-import { parseAmount, type ComponentKind, type SuggestedField } from "@/lib/api/service-requests";
+import { type ComponentKind, type SuggestedField } from "@/lib/api/service-requests";
 import { cn } from "@/lib/utils";
 
 import { CurrencyFields } from "./currency-fields";
 import {
   COMPONENT_LABEL,
+  COMPONENT_PEOPLE,
+  EMPTY_PRICE,
   PREFILLS,
-  currencyOf,
-  inCurrency,
   newComponent,
   packageParts,
-  toNaira,
+  pricedPeople,
+  withComponentPeople,
   type ComponentValues,
   type Errors,
   type Fx,
+  type PersonPrice,
   type TicketValues,
 } from "./model";
-import { Computed, Field, Toggle } from "./parts";
+import { PersonPrices } from "./person-prices";
+import { Field, Toggle } from "./parts";
 
 const ICONS = { ticket: Plane, hotel: BedDouble, visa: FileCheck2, other_service: Sparkles } as const;
 const KINDS: ComponentKind[] = ["ticket", "hotel", "visa", "other_service"];
 const naira = (value: number | null) => (value === null ? "—" : formatMoney(value, "NGN"));
-const symbol = (fx: Fx) => (fx ? fx.currency || "other currency" : "₦");
-/** The Naira amount under an amount typed in another currency. */
-const nairaHint = (amount: number | null, fx: Fx) => {
-  if (!fx) return undefined;
-  const value = toNaira(amount, fx);
-  return value === null ? `In Naira at the ${currencyOf(fx)} rate.` : `= ${naira(value)}`;
-};
 
 type Props = {
   values: TicketValues;
@@ -61,7 +57,34 @@ export function PackageComponents({ values, errors, pricingFx, onChange }: Props
         if (i !== index) return component;
         const prefilled = field in PREFILLS[component.kind];
         const edited = prefilled && !component.edited.includes(field) ? [...component.edited, field] : component.edited;
-        return { ...component, [field]: value, edited };
+        // Each person's prices follow them when the list changes.
+        return withComponentPeople(component, { ...component, [field]: value, edited });
+      }),
+    );
+  };
+
+  /** One person's price field in a component (their row in its people list). */
+  const setPrice = (index: number, row: number, field: keyof PersonPrice, value: string) => {
+    onChange(
+      components.map((component, i) => {
+        if (i !== index) return component;
+        const names = component[COMPONENT_PEOPLE[component.kind].field];
+        const prices = names.map((_name, j) => component.prices[j] ?? { ...EMPTY_PRICE });
+        prices[row] = { ...prices[row], [field]: value };
+        return { ...component, prices };
+      }),
+    );
+  };
+
+  /** Everyone in a component takes its first named person's prices. */
+  const copyFirst = (index: number) => {
+    onChange(
+      components.map((component, i) => {
+        if (i !== index) return component;
+        const names = component[COMPONENT_PEOPLE[component.kind].field];
+        const people = pricedPeople(names, component.prices);
+        if (!people.length) return component;
+        return { ...component, prices: names.map(() => ({ ...people[0].price })) };
       }),
     );
   };
@@ -128,12 +151,12 @@ export function PackageComponents({ values, errors, pricingFx, onChange }: Props
             {control}
           </Field>
         );
-        const people = (name: "passengers" | "guests" | "applicants", one: string) => {
+        const people = (name: "passengers" | "guests" | "applicants" | "beneficiaries", one: string, many = `${one}s`) => {
           const list = component[name];
           return (
             <div className="sm:col-span-2">
               <span className="text-sm font-medium">
-                {one}s<span className="text-destructive-text"> *</span>
+                {many}<span className="text-destructive-text"> *</span>
               </span>
               <ol className="mt-1.5 space-y-2">
                 {list.map((person, i) => (
@@ -252,6 +275,7 @@ export function PackageComponents({ values, errors, pricingFx, onChange }: Props
 
               {component.kind === "other_service" ? (
                 <>
+                  {people("beneficiaries", "Person", "People")}
                   {field("service_type", "Service type", suggest("service_type", 100), {
                     required: true,
                     hint: "Car hire, insurance, certificate and so on.",
@@ -291,51 +315,31 @@ export function PackageComponents({ values, errors, pricingFx, onChange }: Props
                           rateError={err("discount_rate")}
                         />
                       ) : null}
-                      <div className="grid gap-x-4 gap-y-5 sm:grid-cols-3">
-                        {field("published_fare", `Published fare (${symbol(f.discountFx)})`, text("published_fare", { inputMode: "decimal" }), {
-                          required: true,
-                          hint: nairaHint(parseAmount(component.published_fare), f.discountFx),
-                        })}
-                        {field("net_commission", `Net commission (${symbol(f.discountFx)})`, text("net_commission", { inputMode: "decimal" }), {
-                          required: true,
-                          hint: nairaHint(parseAmount(component.net_commission), f.discountFx) ?? "After withholding tax.",
-                        })}
-                        {field("commission_given", `Commission given (${symbol(f.discountFx)})`, text("commission_given", { inputMode: "decimal" }), {
-                          required: true,
-                          hint: nairaHint(parseAmount(component.commission_given), f.discountFx) ?? "To the customer.",
-                        })}
-                        <Computed
-                          label="Balance commission"
-                          value={inCurrency(f.balanceCommission, f.discountFx)}
-                          tone={f.balanceCommission !== null && f.balanceCommission < 0 ? "bad" : undefined}
-                        />
-                      </div>
+                      <p className="text-sm text-muted-foreground">
+                        Each passenger&apos;s published fare and commissions are entered with their prices below.
+                      </p>
                     </div>
                   ) : null}
                 </div>
               ) : null}
-              <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
-                {field("selling_price", `Selling price (${symbol(pricingFx)})`, text("selling_price", { inputMode: "decimal" }), {
-                  required: true,
-                  hint: nairaHint(f.selling, pricingFx),
-                })}
-                {component.kind === "ticket" && component.discount ? (
-                  <Computed
-                    label={`Cost price (${symbol(pricingFx)})`}
-                    value={inCurrency(f.costFromDiscount, pricingFx)}
-                    hint={
-                      currencyOf(f.discountFx) === currencyOf(pricingFx)
-                        ? `Published fare − net commission.${pricingFx ? ` ${nairaHint(f.cost, pricingFx)}` : ""}`
-                        : `Published fare − net commission, converted at the rates. ${nairaHint(f.cost, pricingFx) ?? ""}`.trim()
-                    }
-                  />
-                ) : (
-                  field("cost_price", `Cost price (${symbol(pricingFx)})`, text("cost_price", { inputMode: "decimal" }), {
-                    required: true,
-                    hint: nairaHint(f.cost, pricingFx),
-                  })
-                )}
-              </div>
+              <PersonPrices
+                people={pricedPeople(component[COMPONENT_PEOPLE[component.kind].field], component.prices)}
+                figures={f.people}
+                discount={component.kind === "ticket" && component.discount}
+                discountFx={f.discountFx}
+                pricingFx={pricingFx}
+                idPrefix={id("prices")}
+                noun={COMPONENT_PEOPLE[component.kind].one.toLowerCase()}
+                error={(row, name) => err(`prices.${row}.${name}`)}
+                onChange={(row, name, value) => setPrice(index, row, name, value)}
+                onCopyFirst={() => copyFirst(index)}
+              />
+              {pricedPeople(component[COMPONENT_PEOPLE[component.kind].field], component.prices).length === 0 ? (
+                <p className="text-sm text-muted-foreground">
+                  Add the {COMPONENT_PEOPLE[component.kind].many.toLowerCase()} above to enter their prices.
+                </p>
+              ) : null}
+              {err("prices") ? <p className="text-sm text-destructive-text">{err("prices")}</p> : null}
             </div>
           </section>
         );

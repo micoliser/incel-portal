@@ -145,3 +145,84 @@ class CreditClientImport(CreatedAtModel):
 
     class Meta:
         ordering = ['-created_at']
+
+
+class CashClient(TimeStampedModel):
+    """A client who pays cash (2026-12-09): the credit client's fields without
+    the credit ones (limit, days, utilization, currency). Only the name is
+    required. A company can be both a cash and a credit client: names and TINs
+    are unique among cash clients only."""
+
+    Status = CreditClient.Status
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=200)
+    tin = models.CharField('TIN', max_length=20, blank=True, default='')
+    contact_person = models.CharField(max_length=150, blank=True, default='')
+    phone = models.CharField(max_length=30, blank=True, default='')
+    email = models.EmailField(max_length=254, blank=True, default='')
+    address = models.TextField(max_length=500, blank=True, default='')
+    status = models.CharField(max_length=10, choices=CreditClient.Status.choices, default=CreditClient.Status.ACTIVE)
+    notes = models.TextField(max_length=2000, blank=True, default='')
+    # Optional (clients.people), as on a credit client; a cash request that picks
+    # this client starts with them (the submitter can change them).
+    relationship_manager = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    referrer = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+
+    class Meta:
+        ordering = ['name']
+        constraints = [
+            models.UniqueConstraint(Lower('name'), name='cash_client_name_unique_ci'),
+            models.UniqueConstraint('tin', condition=~models.Q(tin=''), name='cash_client_tin_unique'),
+        ]
+
+    def __str__(self):
+        return self.name
+
+
+class CashClientChange(CreatedAtModel):
+    """One change to a cash client, as CreditClientChange."""
+
+    Source = CreditClientChange.Source
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    client = models.ForeignKey(CashClient, on_delete=models.CASCADE, related_name='changes')
+    changed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    source = models.CharField(max_length=10, choices=CreditClientChange.Source.choices)
+    client_import = models.ForeignKey(
+        'CashClientImport', on_delete=models.SET_NULL, null=True, blank=True, related_name='changes',
+    )
+    changes = models.JSONField(default=dict, blank=True)
+    note = models.CharField(max_length=255, blank=True, default='')
+
+    class Meta:
+        ordering = ['-created_at']
+
+
+class CashClientImport(CreatedAtModel):
+    """A confirmed cash client spreadsheet import."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    file_name = models.CharField(max_length=255)
+    rows = models.PositiveIntegerField(default=0)
+    created_count = models.PositiveIntegerField(default=0)
+    updated_count = models.PositiveIntegerField(default=0)
+    rejected_count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['-created_at']

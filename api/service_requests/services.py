@@ -34,6 +34,7 @@ from .models import (
     VisaDetails,
     ApprovalDecision,
     Audience,
+    EvidenceFile,
     ReferenceCounter,
     RequestEvent,
     RequestPayment,
@@ -125,29 +126,121 @@ def evidence_prefix(user):
 
 
 EVIDENCE_IN_USE = 'This file is already the evidence for another request.'
+CLOSED = ServiceRequest.CLOSED_STATUSES
 
 
-def _check_evidence(evidence, user):
-    """The uploaded proof of payment: this user's, unused (except on their own
-    cancelled or rejected requests, which "new request from this one" reuses),
-    and an image or PDF of at most 5 MB."""
+def _in_use(key, *, user=None, own=None):
+    """Whether a file is already proof somewhere: a live request's evidence (or
+    supporting document), a later payment's, a payout's. With `user`, their own
+    cancelled, rejected and voided requests may give theirs up (to a copy);
+    `own`, the request being changed, does not count."""
+    first = ServiceRequest.objects.filter(evidence_key=key)
+    extra = EvidenceFile.objects.filter(object_key=key, kind=EvidenceFile.Kind.EVIDENCE)
+    if user is not None:
+        first = first.exclude(status__in=CLOSED, submitted_by=user)
+        extra = extra.exclude(request__status__in=CLOSED, request__submitted_by=user)
+    if own is not None:
+        first = first.exclude(pk=own.pk)
+        extra = extra.exclude(request=own)
+    return (
+        first.exists() or extra.exists()
+        or RequestPayment.objects.filter(evidence_key=key).exists()
+        or RefundDetails.objects.filter(payout_key=key).exists()
+        or EvidenceFile.objects.filter(object_key=key).exclude(kind=EvidenceFile.Kind.EVIDENCE).exists()
+    )
+
+
+def _recorded(key):
+    """Size and type recorded when a file was first saved, if it was."""
+    first = ServiceRequest.objects.filter(evidence_key=key).first()
+    if first is not None:
+        return first.evidence_size, first.evidence_type
+    extra = EvidenceFile.objects.filter(object_key=key).first()
+    return (extra.size, extra.content_type) if extra is not None else None
+
+
+def _check_evidence(evidence, user, own=None):
+    """One file of a request's payment evidence (or a refund's supporting
+    document): this user's upload, not used elsewhere (except on their own
+    cancelled or rejected requests, which "new request from this one" reuses,
+    or on `own`, the request being changed), and an image or PDF of at most 5 MB."""
     key = evidence['object_key']
     if not key or not key.startswith(evidence_prefix(user)):
         raise ValidationError({'evidence': ['This file was not uploaded by you. Upload the payment evidence again.']})
-    used = ServiceRequest.objects.filter(evidence_key=key)
-    if used.exclude(status__in=ServiceRequest.CLOSED_STATUSES, submitted_by=user).exists():
+    if _in_use(key, user=user, own=own):
         raise ValidationError({'evidence': [EVIDENCE_IN_USE]})
-    source = used.first()
-    if source is None:
+    recorded = _recorded(key)
+    if recorded is None:
         evidence['size'], evidence['content_type'] = checked_upload(
             key, field='evidence', claimed_size=evidence['size'], claimed_type=evidence['content_type'],
             max_size=EVIDENCE_MAX_BYTES, allowed_types=EVIDENCE_TYPES,
         )
     else:
-        # The file of the user's own closed request, already checked when that one
-        # was saved: keep what was recorded then, not what the form says now.
-        evidence['size'], evidence['content_type'] = source.evidence_size, source.evidence_type
+        # A file already checked when it was saved (the user's own closed request,
+        # or this one): keep what was recorded then, not what the form says now.
+        evidence['size'], evidence['content_type'] = recorded
     return evidence
+
+
+def check_new_proof(evidence, user, in_use_message=EVIDENCE_IN_USE):
+    """A later payment's or a payout's proof file: this user's upload, used by nothing else."""
+    key = evidence['object_key']
+    if not key or not key.startswith(evidence_prefix(user)):
+        raise ValidationError({'evidence': ['This file was not uploaded by you. Upload it again.']})
+    if _in_use(key):
+        raise ValidationError({'evidence': [in_use_message]})
+    evidence['size'], evidence['content_type'] = checked_upload(
+        key, field='evidence', claimed_size=evidence['size'], claimed_type=evidence['content_type'],
+        max_size=EVIDENCE_MAX_BYTES, allowed_types=EVIDENCE_TYPES,
+    )
+    return evidence
+
+
+def check_files(evidence, extras, check):
+    """Each file checked by `check`; with several, a problem names its file.
+    Returns (the first, the others) as checked; `extras` None stays None."""
+    files = ([evidence] if evidence else []) + list(extras or [])
+    checked = []
+    for item in files:
+        try:
+            checked.append(check(item))
+        except ValidationError as exc:
+            if len(files) < 2:
+                raise
+            detail = exc.detail.get('evidence') if isinstance(exc.detail, dict) else exc.detail
+            messages = detail if isinstance(detail, list) else [detail]
+            raise ValidationError({'evidence': [f"{item['file_name']}: {message}" for message in messages]})
+    if not evidence:
+        return None, ([] if extras is not None else None)
+    return checked[0], (checked[1:] if extras is not None else None)
+
+
+def save_extra_files(service_request, kind, extras, payment=None):
+    """Keep the second to fifth files (None: leave the ones kept as they are)."""
+    if extras is None:
+        return
+    EvidenceFile.objects.filter(request=service_request, kind=kind, payment=payment).delete()
+    EvidenceFile.objects.bulk_create([
+        EvidenceFile(
+            request=service_request, payment=payment, kind=kind, position=position, object_key=item['object_key'],
+            file_name=item['file_name'][:255], content_type=item['content_type'], size=item['size'],
+        )
+        for position, item in enumerate(extras, start=2)
+    ])
+
+
+def extra_files(owner, kind):
+    """An owner's kept extra files of a kind, in order (uses a prefetch when there is one)."""
+    return [item for item in owner.extra_files.all() if item.kind == kind]
+
+
+def file_names(first, extras):
+    """The names of an upload's files, for the history, emails and exports."""
+    return ', '.join([first, *(item.file_name for item in extras)]) if first else ''
+
+
+def evidence_names(service_request):
+    return file_names(service_request.evidence_name, extra_files(service_request, EvidenceFile.Kind.EVIDENCE))
 
 
 # Creating ------------------------------------------------------------------
@@ -187,6 +280,7 @@ def _save_details(service, service_request, data):
         OtherServiceDetails.objects.create(
             request=service_request, service_type=data['service_type'], provider=data['provider'],
             service_date=data['service_date'], duration=data['duration'], vendor=data['vendor'],
+            beneficiaries=data.get('beneficiaries') or None,
         )
     elif service == Service.PACKAGE:
         PackageDetails.objects.create(
@@ -205,6 +299,7 @@ def _save_details(service, service_request, data):
                 selling_price=values['selling_price'], cost_price=values['cost_price'],
                 foreign_selling_price=values.get('foreign_selling_price'),
                 foreign_cost_price=values.get('foreign_cost_price'),
+                participant_prices=values.get('participant_prices'),
             )
             if kind == 'ticket':
                 PnrClaim.objects.create(pnr=values['pnr'], request=service_request)
@@ -246,7 +341,7 @@ def create_request(service, data, *, user, names, request=None):
     """Save a checked request of any service: its credit check, details, history, audit and notices."""
     if not access.can_submit(user, service):
         raise PermissionDenied(f'Only Tourism / Operations can submit {Service(service).label.lower()} requests.')
-    evidence = _check_evidence(data['evidence'], user) if data.get('evidence') else None
+    evidence, extras = check_files(data.get('evidence'), data.get('extra_evidence'), lambda item: _check_evidence(item, user))
 
     source = None
     if data.get('created_from'):
@@ -263,9 +358,11 @@ def create_request(service, data, *, user, names, request=None):
                 payment_type=data['payment_type'],
                 party_type=data['party_type'],
                 client_name=data['client_name'],
+                cash_client_id=_pk(data.get('cash_client')),
                 selling_price=data['selling_price'],
                 cost_price=data['cost_price'],
                 revenue=data['revenue'],
+                participant_prices=data.get('participant_prices'),
                 amount_paid=data.get('amount_paid'),
                 part_payment_reason=data.get('part_payment_reason') or '',
                 **{field: data.get(field) for field in REQUEST_CURRENCY_FIELDS},
@@ -313,6 +410,7 @@ def create_request(service, data, *, user, names, request=None):
             service_request = ServiceRequest(**fields)
             payments.refresh_balance(service_request, save=False)
             service_request.save(force_insert=True)
+            save_extra_files(service_request, EvidenceFile.Kind.EVIDENCE, extras)
             _save_details(service, service_request, data)
             moved = None
             if client and service_request.status == Status.SUBMITTED:
@@ -622,7 +720,7 @@ DETAIL_LABELS = {
         ('location', 'Location'), ('room_type', 'Room type'), ('vendor', 'Vendor'),
     ],
     Service.OTHER: [
-        ('service_type', 'Service type'), ('provider', 'Service provider'), ('service_date', 'Service date'),
+        ('beneficiaries', 'People'), ('service_type', 'Service type'), ('provider', 'Service provider'), ('service_date', 'Service date'),
         ('duration', 'Duration'), ('vendor', 'Vendor'),
     ],
     Service.PACKAGE: [
@@ -683,7 +781,7 @@ def snapshot(service_request):
             ('Refund currency', service_request.pricing_currency),
             ('Amount to refund (in refund currency)', service_request.foreign_selling_price),
             ('Amount to refund', service_request.selling_price),
-            ('Supporting document', service_request.evidence_name),
+            ('Supporting document', evidence_names(service_request)),
         ]
         return [(label, _text(value)) for label, value in rows]
     if service_request.service == Service.PACKAGE:
@@ -698,11 +796,13 @@ def snapshot(service_request):
             own = component.details
             if component.kind == 'ticket' and own.get('discount_currency'):
                 foreign += f" · discount in {own['discount_currency']} at {own.get('discount_rate')}"
+            label = f'{component.get_kind_display()} {component.position + 1}'
             rows.append((
-                f'{component.get_kind_display()} {component.position + 1}',
+                label,
                 f'{component_summary(component)} · selling {component.selling_price:,.2f} · '
                 f'cost {component.cost_price:,.2f}{foreign}',
             ))
+            rows += _people_rows(component.participant_prices, f'{label}: ', service_request.pricing_currency)
     if details is not None and service_request.service == Service.TICKET:
         rows += [
             ('Discount currency', details.discount_currency),
@@ -711,6 +811,7 @@ def snapshot(service_request):
             ('Net commission (in discount currency)', details.foreign_net_commission),
             ('Commission given (in discount currency)', details.foreign_commission_given),
         ]
+    rows += _people_rows(service_request.participant_prices, '', service_request.pricing_currency)
     rows += [
         ('Pricing currency', service_request.pricing_currency),
         ('Pricing rate', _rate_text(service_request.pricing_rate)),
@@ -723,11 +824,35 @@ def snapshot(service_request):
         ('Payment rate', _rate_text(service_request.payment_rate)),
         ('Amount received (in payment currency)', service_request.foreign_amount_paid),
         ('Amount received', service_request.amount_paid),
-        ('Payment evidence', service_request.evidence_name),
+        ('Payment evidence', evidence_names(service_request)),
         ('Why it was part paid', service_request.part_payment_reason),
         ('Charged to the client', service_request.requested_amount),
     ]
     return [(label, _text(value)) for label, value in rows]
+
+
+def _people_rows(people, prefix, pricing_currency):
+    """Each person's prices, one row each, for the history of changes."""
+    rows = []
+    for position, person in enumerate(people or []):
+        parts = []
+        if person.get('published_fare') is not None:
+            parts.append(
+                f"fare {_amount(person['published_fare'])} · net {_amount(person.get('net_commission'))} · "
+                f"given {_amount(person.get('commission_given'))}"
+            )
+        if person.get('foreign_selling_price') is not None:
+            parts.append(
+                f"{pricing_currency} selling {_amount(person['foreign_selling_price'])} · "
+                f"{pricing_currency} cost {_amount(person.get('foreign_cost_price'))}"
+            )
+        parts.append(f"selling {_amount(person.get('selling_price'))} · cost {_amount(person.get('cost_price'))}")
+        rows.append((f"{prefix}{position + 1}. {person.get('name', '')}", ' · '.join(parts)))
+    return rows
+
+
+def _amount(text):
+    return '-' if text is None else f'{Decimal(text):,.2f}'
 
 
 def changes_between(before, after):
@@ -762,9 +887,11 @@ def resubmit(service_request, data, *, user, names, request=None):
         service = service_request.service
         before = snapshot(service_request)
         owed_before = payments.owed_in_naira(service_request)
-        evidence = data.get('evidence')
+        evidence, extras = check_files(
+            data.get('evidence'), data.get('extra_evidence'), lambda item: _check_evidence(item, user, service_request),
+        )
+        save_extra_files(service_request, EvidenceFile.Kind.EVIDENCE, extras)
         if evidence and evidence['object_key'] != service_request.evidence_key:
-            evidence = _check_evidence(evidence, user)
             service_request.evidence_key = evidence['object_key']
             service_request.evidence_name = evidence['file_name'][:255]
             service_request.evidence_type = evidence['content_type']
@@ -773,12 +900,14 @@ def resubmit(service_request, data, *, user, names, request=None):
         service_request.title = request_title(service, data['client_name'], names, data['selling_price'])
         service_request.party_type = data['party_type']
         service_request.client_name = data['client_name']
+        service_request.participant_prices = data.get('participant_prices')
         for field in ('selling_price', 'cost_price', 'revenue'):
             setattr(service_request, field, data[field])
         for field in ('amount_paid', *REQUEST_CURRENCY_FIELDS):
             setattr(service_request, field, data.get(field))
         service_request.part_payment_reason = data.get('part_payment_reason') or ''
         if service_request.payment_type == ServiceRequest.PaymentType.CASH:
+            service_request.cash_client_id = _pk(data.get('cash_client'))
             service_request.relationship_manager_id = _pk(data.get('relationship_manager'))
             service_request.referrer_id = _pk(data.get('referrer'))
 
@@ -996,7 +1125,7 @@ def _decide_edit(service_request, *, user, grant, reason='', request=None):
 def add_payment(service_request, data, *, user, request=None):
     """Record a later payment the head of Operations granted (one), with its
     proof. The transaction is then reviewed again; Tourism Accounts is told."""
-    evidence = _check_payment_evidence(data['evidence'], user)
+    evidence, extras = check_files(data['evidence'], data.get('extra_evidence') or [], lambda item: check_new_proof(item, user))
     with transaction.atomic():
         service_request = _locked(service_request)
         if service_request.submitted_by_id != user.pk:
@@ -1011,6 +1140,7 @@ def add_payment(service_request, data, *, user, request=None):
                     evidence_key=evidence['object_key'], evidence_name=evidence['file_name'][:255],
                     evidence_type=evidence['content_type'], evidence_size=evidence['size'], recorded_by=user,
                 )
+                save_extra_files(service_request, EvidenceFile.Kind.PAYMENT, extras, payment=payment)
         except IntegrityError:
             raise ValidationError({'evidence': [EVIDENCE_IN_USE]})
         payments.refresh_balance(service_request, save=False)
@@ -1047,20 +1177,6 @@ def _balance_text(service_request):
     if due < 0:
         return f'Paid in full, with {label(-due)} more than the selling price.'
     return 'Paid in full.'
-
-
-def _check_payment_evidence(evidence, user):
-    """A later payment's proof: this user's upload, used by nothing else."""
-    key = evidence['object_key']
-    if not key or not key.startswith(evidence_prefix(user)):
-        raise ValidationError({'evidence': ['This file was not uploaded by you. Upload the payment evidence again.']})
-    if ServiceRequest.objects.filter(evidence_key=key).exists() or RequestPayment.objects.filter(evidence_key=key).exists():
-        raise ValidationError({'evidence': [EVIDENCE_IN_USE]})
-    evidence['size'], evidence['content_type'] = checked_upload(
-        key, field='evidence', claimed_size=evidence['size'], claimed_type=evidence['content_type'],
-        max_size=EVIDENCE_MAX_BYTES, allowed_types=EVIDENCE_TYPES,
-    )
-    return evidence
 
 
 def remind_unpaid_balances():
@@ -1201,6 +1317,8 @@ def _audit(service_request, action, request, user, *, utilization=None, **extra)
             metadata[f'{person}_id'] = str(person_id)
     if service_request.client_id:
         metadata['client_id'] = str(service_request.client_id)
+    if service_request.cash_client_id:
+        metadata['cash_client_id'] = str(service_request.cash_client_id)
     if service_request.requested_amount is not None:  # not on a refund
         metadata.update(
             requested_amount=f'{service_request.requested_amount:.2f}',
@@ -1466,7 +1584,8 @@ def service_detail_rows(service_request):
         return rows
     if service == Service.OTHER:
         other = service_request.other_service
-        return [('Service', other.service_type), ('Provider', other.provider),
+        people = [('People', ', '.join(other.beneficiaries))] if other.beneficiaries else []
+        return [*people, ('Service', other.service_type), ('Provider', other.provider),
                 ('Date', f'{_day(other.service_date)}, {other.duration}'), ('Vendor', other.vendor)]
     return []
 

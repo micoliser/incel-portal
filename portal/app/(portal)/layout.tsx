@@ -92,6 +92,8 @@ export default function PortalLayout({ children }: { children: ReactNode }) {
     can_manage_inventory?: boolean;
     can_view_clients?: boolean;
     can_manage_clients?: boolean;
+    can_view_cash_clients?: boolean;
+    can_manage_cash_clients?: boolean;
     can_view_requests?: boolean;
     can_submit_requests?: boolean;
     can_approve_requests?: boolean;
@@ -159,6 +161,8 @@ export default function PortalLayout({ children }: { children: ReactNode }) {
           can_manage_inventory?: boolean;
           can_view_clients?: boolean;
           can_manage_clients?: boolean;
+          can_view_cash_clients?: boolean;
+          can_manage_cash_clients?: boolean;
           can_view_requests?: boolean;
           can_submit_requests?: boolean;
           can_approve_requests?: boolean;
@@ -192,10 +196,23 @@ export default function PortalLayout({ children }: { children: ReactNode }) {
           router.replace("/dashboard");
         } else if (pathname.startsWith("/inventory") && !isAdminUser && !hasGlobalAccess && !isIT) {
           router.replace("/dashboard");
-        } else if (pathname.startsWith("/service-requests") && !data.can_view_requests && !data.can_view_clients) {
+        } else if (
+          pathname.startsWith("/service-requests") &&
+          !data.can_view_requests &&
+          !data.can_view_clients &&
+          !data.can_view_cash_clients
+        ) {
           router.replace("/dashboard");
-        } else if (pathname.startsWith("/service-requests/clients") && !data.can_view_clients) {
-          router.replace("/service-requests/requests");
+        } else if (pathname.startsWith("/service-requests/clients/cash/import") && !data.can_manage_cash_clients) {
+          router.replace("/service-requests/clients/cash");
+        } else if (pathname.startsWith("/service-requests/clients/cash") && !data.can_view_cash_clients) {
+          router.replace(data.can_view_clients ? "/service-requests/clients" : "/service-requests/requests");
+        } else if (
+          pathname.startsWith("/service-requests/clients") &&
+          !pathname.startsWith("/service-requests/clients/cash") &&
+          !data.can_view_clients
+        ) {
+          router.replace(data.can_view_cash_clients ? "/service-requests/clients/cash" : "/service-requests/requests");
         } else if (pathname.startsWith("/service-requests/clients/import") && !data.can_manage_clients) {
           router.replace("/service-requests/clients");
         } else if (pathname.startsWith("/service-requests/requests") && !data.can_view_requests) {
@@ -707,7 +724,7 @@ export default function PortalLayout({ children }: { children: ReactNode }) {
               />
               <span>Tasks</span>
             </Link>
-            {userInfo?.can_view_requests || userInfo?.can_view_clients ? (
+            {userInfo?.can_view_requests || userInfo?.can_view_clients || userInfo?.can_view_cash_clients ? (
               <Link
                 href="/service-requests"
                 onClick={handleCloseSidebar}
@@ -1140,7 +1157,9 @@ export default function PortalLayout({ children }: { children: ReactNode }) {
         ref={mainRef}
         tabIndex={-1}
         className={cn(
-          "h-screen max-w-full lg:ml-72 focus:outline-none",
+          // relative: absolutely placed parts (screen-reader text) stay inside this scrolling area,
+          // instead of stretching the window so it scrolls too.
+          "relative h-screen max-w-full lg:ml-72 focus:outline-none",
           pathname === "/summaries" || pathname.startsWith("/chat")
             ? "pt-[72px] overflow-hidden"
             : "overflow-y-auto overflow-x-hidden pt-[105px] px-4 pb-8 sm:px-6 sm:pb-10 lg:px-8",

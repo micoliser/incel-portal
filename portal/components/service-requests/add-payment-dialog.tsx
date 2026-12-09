@@ -13,9 +13,12 @@ import { fieldErrors, formatMoney } from "@/lib/api/clients";
 import {
   addPayment,
   checkPayment,
+  describeProofs,
   FOREIGN_CURRENCIES,
-  uploadEvidence,
+  proofFields,
+  uploadProofs,
   type PaymentPayload,
+  type ProofFile,
   type ServiceRequestDetail,
 } from "@/lib/api/service-requests";
 import { extractApiErrorMessage } from "@/lib/api-errors";
@@ -43,7 +46,7 @@ export function AddPaymentDialog({
   const [foreign, setForeign] = useState(false);
   const [currency, setCurrency] = useState(request.pricing_currency);
   const [rate, setRate] = useState(request.pricing_rate ?? "");
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<ProofFile[]>([]);
   const [errors, setErrors] = useState<Errors>({});
   const [stage, setStage] = useState<"" | "checking" | "uploading" | "saving">("");
   const owed = request.balance_due;
@@ -59,14 +62,14 @@ export function AddPaymentDialog({
       if (!rate.trim()) problems.rate = "Exchange rate is required.";
       else if (!Number.isFinite(rateValue) || rateValue <= 0) problems.rate = "Exchange rate must be more than 0.";
     }
-    if (!file) problems.evidence = "Attach the payment evidence (an image or a PDF).";
+    if (!files.length) problems.evidence = "Attach the payment evidence (an image or a PDF).";
     return problems;
   }
 
   async function save() {
     const problems = check();
     setErrors(problems);
-    if (Object.keys(problems).length || !file) return;
+    if (Object.keys(problems).length) return;
     const base = {
       amount: amount.replace(/,/g, "").trim(),
       currency: foreign ? currency : "",
@@ -74,12 +77,14 @@ export function AddPaymentDialog({
     };
     try {
       setStage("checking");
-      const described = { object_key: "", file_name: file.name, content_type: file.type, size: file.size };
-      await checkPayment(request.id, { ...base, evidence: described });
+      await checkPayment(request.id, { ...base, ...proofFields(describeProofs(files)) });
       setStage("uploading");
-      const evidence = await uploadEvidence(file);
+      // Each upload is kept, so a retry does not upload it again.
+      const uploaded = await uploadProofs(files, (id, evidence) =>
+        setFiles((current) => current.map((item) => (item.id === id ? { ...item, file: null, kept: evidence } : item))),
+      );
       setStage("saving");
-      const payload: PaymentPayload = { ...base, evidence };
+      const payload: PaymentPayload = { ...base, ...proofFields(uploaded) };
       onAdded(await addPayment(request.id, payload));
     } catch (error) {
       const byField = fieldErrors(error);
@@ -144,12 +149,12 @@ export function AddPaymentDialog({
           <div>
             <p className="mb-2 text-sm font-medium text-foreground">Payment evidence</p>
             <EvidenceDrop
-              attached={file ? { name: file.name, type: file.type, size: file.size, kept: false } : null}
-              onChoose={(chosen) => {
-                setFile(chosen);
+              files={files}
+              onChange={(next) => {
+                setFiles(next);
                 setErrors((current) => ({ ...current, evidence: "" }));
               }}
-              onRemove={() => setFile(null)}
+              keptText="uploaded, saved with the payment"
               error={errors.evidence}
               onError={(message) => setErrors((current) => ({ ...current, evidence: message }))}
             />

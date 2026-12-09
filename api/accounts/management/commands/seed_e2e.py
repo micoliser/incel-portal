@@ -173,6 +173,11 @@ class Seeder:
         self.unit_warehouse.credit_client_access = Unit.CreditClientAccess.MANAGE
         self.unit_warehouse.save()
         self.unit_logistics.credit_client_access = Unit.CreditClientAccess.SUPERVISOR_MANAGES
+        # Cash clients: Warehouse (standing in for Accounts) and every member
+        # of Logistics (standing in for Operations) manage them.
+        self.unit_warehouse.cash_client_access = Unit.CreditClientAccess.MANAGE
+        self.unit_warehouse.save()
+        self.unit_logistics.cash_client_access = Unit.CreditClientAccess.MANAGE
         self.unit_logistics.save()
         self.dept_ops.manager_views_credit_clients = True
         self.dept_ops.save()
@@ -603,8 +608,8 @@ class Seeder:
         submits; Sam, Mary and the ED are told; Sam or Mary gives the first
         approval and the ED the final one. Sam reviews each day's transactions
         (as the head of Operations); Warehouse (Wale) stands in for Tourism
-        Accounts: it sees reviewed transactions only, closes days and exports them.
-        Refunds involve the same people; Hana (the HR line manager) stands in for
+        Accounts: it sees reviewed transactions only, closes days and exports them;
+        Logistics exports too, as Operations does. Refunds involve the same people; Hana (the HR line manager) stands in for
         Internal Control, who recommends them to the ED."""
         from service_requests.models import Audience
 
@@ -613,6 +618,8 @@ class Seeder:
             ('view_reviewed', 'unit_members', {'unit': self.unit_warehouse}),
             ('close_day', 'unit_members', {'unit': self.unit_warehouse}),
             ('export', 'unit_members', {'unit': self.unit_warehouse}),
+            # Operations exports too (service_requests 0023).
+            ('export', 'unit_members', {'unit': self.unit_logistics}),
             ('review', 'unit_supervisor', {'unit': self.unit_logistics}),
             ('notify', 'unit_supervisor', {'unit': self.unit_logistics}),
             ('notify', 'department_manager', {'department': self.dept_ops}),

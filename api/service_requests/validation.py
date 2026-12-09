@@ -7,6 +7,11 @@ the fields of its approval email template.
 Pricing:
 - revenue = selling price - cost price; negative is refused, zero must be
   confirmed (`confirm_zero_revenue`);
+- each person (passenger, applicant, guest, beneficiary) has their own prices
+  (`participant_prices`, 2026-12-09), each checked by these rules, and the
+  request's prices are their totals. Zero revenue is confirmed once for the
+  request, naming the people. A form without them is priced as a whole, as
+  before (`check_people_prices`);
 - with the discount section (optional; required for affiliates) the cost price
   is worked out: published fare - net commission, and the balance commission
   is net commission - commission given (`ticket_costs`).
@@ -36,7 +41,7 @@ from rest_framework import serializers
 from rest_framework.fields import SkipField, get_error_detail
 
 from clients import people
-from clients.models import CreditClient, Currency
+from clients.models import CashClient, CreditClient, Currency
 from clients.serializers import PersonField
 
 from .models import PnrClaim, ServiceRequest
@@ -193,12 +198,74 @@ class EvidenceSerializer(serializers.Serializer):
         return value
 
 
-def people_field():
-    """People listed one per line (passengers, applicants, guests)."""
+MAX_EVIDENCE_FILES = 5
+
+
+def evidence_files_field():
+    """Up to five proof files (2026-12-09), each checked as `evidence` is. When
+    sent, the first is the `evidence` and the rest are kept beside it; a form
+    sending only `evidence` (one file) works as before."""
+    return serializers.ListField(
+        child=EvidenceSerializer(), required=False, allow_null=True, min_length=1, max_length=MAX_EVIDENCE_FILES,
+        error_messages={
+            'max_length': f'Attach at most {MAX_EVIDENCE_FILES} files.',
+            'min_length': 'Attach at least one file.',
+        },
+    )
+
+
+def _messages(detail):
+    """Every message of a nested error, flat."""
+    if isinstance(detail, dict):
+        return [m for value in detail.values() for m in _messages(value)]
+    if isinstance(detail, (list, tuple)):
+        return [m for value in detail for m in _messages(value)]
+    return [str(detail)]
+
+
+def take_evidence_files(values, field_errors, data):
+    """Sets `evidence` (the first file) and `extra_evidence` (the others; None
+    when the form sent no list, so the files already kept stay as they are).
+    Problems are reported on `evidence`, where the form shows its files."""
+    if 'evidence_files' in field_errors:
+        detail = field_errors.pop('evidence_files')
+        messages = []
+        if isinstance(detail, dict):
+            files = data.get('evidence_files') or []
+            for index, problem in detail.items():
+                name = files[int(index)].get('file_name') if int(index) < len(files) and isinstance(files[int(index)], Mapping) else None
+                messages += [f'{name}: {m}' if name else m for m in _messages(problem)]
+        else:
+            messages = _messages(detail)
+        field_errors['evidence'] = messages
+        values['extra_evidence'] = None
+        return
+    files = values.pop('evidence_files', None)
+    if files is None:
+        values['extra_evidence'] = None
+        return
+    # The list stands in for `evidence`.
+    field_errors.pop('evidence', None)
+    keys = [item['object_key'] for item in files if item['object_key']]
+    if len(set(keys)) != len(keys):
+        field_errors['evidence'] = ['The same file is attached twice.']
+    values['evidence'] = files[0]
+    values['extra_evidence'] = files[1:]
+
+
+def require_evidence(values, field_errors, message):
+    """For forms whose proof is required: one file at least, by either field."""
+    if not values.get('evidence') and 'evidence' not in field_errors:
+        field_errors['evidence'] = [message]
+
+
+def people_field(**kwargs):
+    """People listed one per line (passengers, applicants, guests, beneficiaries)."""
     return serializers.ListField(
         child=serializers.CharField(max_length=150, trim_whitespace=True, allow_blank=True),
         allow_empty=True,
         max_length=MAX_PASSENGERS,
+        **kwargs,
     )
 
 
@@ -211,6 +278,172 @@ def clean_names(value, message):
 
 def text(max_length):
     return serializers.CharField(max_length=max_length, trim_whitespace=True)
+
+
+DISCOUNT_AMOUNTS = ['published_fare', 'net_commission', 'commission_given']
+DISCOUNT_LABELS = {
+    'published_fare': 'Published fare', 'net_commission': 'Net commission',
+    'commission_given': 'Commission given to the customer',
+}
+# What each person's prices keep, besides the name (amounts as text).
+PERSON_AMOUNTS = [
+    'selling_price', 'cost_price', 'revenue', 'foreign_selling_price', 'foreign_cost_price', 'foreign_revenue',
+]
+PERSON_DISCOUNT_AMOUNTS = [
+    *DISCOUNT_AMOUNTS, 'balance_commission', *(f'foreign_{field}' for field in [*DISCOUNT_AMOUNTS, 'balance_commission']),
+]
+
+
+class PersonPrice(serializers.Serializer):
+    """One person's prices, typed in the pricing currency (a ticket's discount
+    amounts in the discount currency)."""
+
+    selling_price = money(required=False, allow_null=True)
+    cost_price = money(required=False, allow_null=True)
+    published_fare = money(required=False, allow_null=True)
+    net_commission = money(required=False, allow_null=True)
+    commission_given = money(required=False, allow_null=True)
+
+
+def participant_prices_field():
+    return serializers.ListField(
+        child=serializers.JSONField(), required=False, allow_null=True, max_length=MAX_PASSENGERS,
+    )
+
+
+def amount_text(value):
+    return None if value is None else f'{value:.2f}'
+
+
+def check_people_prices(data, errors, field_errors, *, names_field, people_label, uses_discount, affiliate, rates,
+                        pricing_fx, each_revenue):
+    """Each person's prices (`participant_prices`, one per name in `names_field`,
+    in order), checked by the rules a whole booking has. The discount currency is
+    checked first, then the pricing currency (`pricing_fx()`), so one currency
+    keeps one rate. The request's (or component's) prices become the totals,
+    and `participant_prices` the list kept. `each_revenue`: refuse a negative
+    revenue per person (a package component's revenue is not checked on its
+    own). Returns (pricing currency, the people with no profit)."""
+    raw = data.get('participant_prices') or []
+    names = data.get(names_field) or []
+    parsed, problems = [], {}
+    for index, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            problems[str(index)] = {'non_field_errors': ["Send each person's prices as an object."]}
+            parsed.append({})
+            continue
+        values, item_errors = collect(PersonPrice(), item)
+        if item_errors:
+            problems[str(index)] = item_errors
+        parsed.append(values)
+    if names_field not in field_errors:
+        if not names:
+            errors[names_field] = f'Add at least one {people_label}.'
+        elif len(raw) != len(names):
+            errors['participant_prices'] = (
+                f'Give the prices of each of the {len(names)} people listed ({len(raw)} were sent).'
+            )
+    discount_used = uses_discount and (
+        affiliate or any(values.get(field) is not None for values in parsed for field in DISCOUNT_AMOUNTS)
+    )
+    discount_fx = None
+    if uses_discount and discount_used:
+        discount_fx = check_currency(data, errors, field_errors, 'discount_currency', 'discount_rate', rates=rates)
+    elif uses_discount:
+        data['discount_currency'], data['discount_rate'] = '', None
+    fx = pricing_fx()
+
+    kept, zero = [], []
+    for index, values in enumerate(parsed):
+        name = names[index] if index < len(names) else f'Person {index + 1}'
+        given_errors = problems.get(str(index), {})
+        own = {}
+        if discount_used:
+            for field, label in DISCOUNT_LABELS.items():
+                if values.get(field) is None and field not in given_errors:
+                    own[field] = (
+                        f'{label} is required for affiliates.' if affiliate
+                        else f'{label} is required when the discount section is used.'
+                    )
+            cost = balance = None
+            if not any(field in own or field in given_errors for field in DISCOUNT_AMOUNTS):
+                fare, net, given = (values[field] for field in DISCOUNT_AMOUNTS)
+                if net > fare:
+                    own['net_commission'] = 'Net commission cannot be more than the published fare.'
+                if given > net:
+                    own['commission_given'] = 'Commission given to the customer cannot be more than the net commission.'
+                if not ({'net_commission', 'commission_given'} & set(own)):
+                    cost, balance = ticket_costs(fare, net, given)
+            values['cost_price'] = between(cost, discount_fx, fx) if discount_fx is not INVALID else None
+            values['balance_commission'] = balance
+            put_naira(values, own, discount_fx, [*DISCOUNT_AMOUNTS, 'balance_commission'])
+        else:
+            for field in DISCOUNT_AMOUNTS:
+                values[field] = None
+            if values.get('cost_price') is None and 'cost_price' not in given_errors:
+                own['cost_price'] = 'Cost price is required.'
+        selling = values.get('selling_price')
+        if selling is None:
+            if 'selling_price' not in given_errors:
+                own['selling_price'] = 'Selling price is required.'
+        elif selling <= 0:
+            own['selling_price'] = 'Selling price must be more than 0.'
+        put_naira(values, own, fx, ['selling_price', 'cost_price'])
+        values['revenue'] = values['foreign_revenue'] = None
+        priced = not ({'selling_price', 'cost_price'} & (set(own) | set(given_errors)))
+        if priced and values.get('selling_price') is not None and values.get('cost_price') is not None:
+            values['revenue'] = values['selling_price'] - values['cost_price']
+            revenues = [values['revenue']]
+            if fx and fx is not INVALID and values.get('foreign_selling_price') is not None and values.get('foreign_cost_price') is not None:
+                values['foreign_revenue'] = values['foreign_selling_price'] - values['foreign_cost_price']
+                revenues.append(values['foreign_revenue'])
+            if each_revenue and any(revenue < 0 for revenue in revenues):
+                shown = values['foreign_revenue'] if values['foreign_revenue'] is not None else values['revenue']
+                own['selling_price'] = f'Selling price is below the cost price: revenue would be {money_label(shown, fx)}.'
+            elif any(revenue == 0 for revenue in revenues):
+                zero.append(name)
+        if own:
+            merged = dict(given_errors)
+            for field, message in own.items():
+                merged.setdefault(field, [message])
+            problems[str(index)] = merged
+        kept.append(values)
+
+    if problems:
+        errors['participant_prices'] = problems
+    if (problems or 'participant_prices' in errors or names_field in errors or len(kept) != len(names)
+            or fx is INVALID or discount_fx is INVALID):
+        return fx, zero
+
+    def total(field):
+        return sum((values[field] for values in kept), Decimal('0'))
+
+    def foreign_total(field, section):
+        return total(field) if section else None
+
+    data['selling_price'], data['cost_price'] = total('selling_price'), total('cost_price')
+    data['foreign_selling_price'] = foreign_total('foreign_selling_price', fx)
+    data['foreign_cost_price'] = foreign_total('foreign_cost_price', fx)
+    if uses_discount:
+        for field in [*DISCOUNT_AMOUNTS, 'balance_commission']:
+            data[field] = total(field) if discount_used else None
+            data[f'foreign_{field}'] = foreign_total(f'foreign_{field}', discount_fx) if discount_used else None
+    else:
+        data['balance_commission'] = None
+    if any(value > MAX_MONEY for value in (data['selling_price'], data['cost_price'])):
+        errors['participant_prices'] = (
+            f'The total is too large: it can be at most {naira(MAX_MONEY)}. Check the prices.'
+        )
+        return fx, zero
+    data['participant_prices'] = [
+        {
+            'name': names[index],
+            **{field: amount_text(values.get(field)) for field in PERSON_AMOUNTS},
+            **({field: amount_text(values.get(field)) for field in PERSON_DISCOUNT_AMOUNTS} if discount_used else {}),
+        }
+        for index, values in enumerate(kept)
+    ]
+    return fx, zero
 
 
 def collect(serializer, data):
@@ -275,6 +508,7 @@ def check_discount(data, errors, field_errors, *, rates, affiliate=False):
 
 class TicketFields(serializers.Serializer):
     names_field = 'passengers'
+    people_label = 'passenger'
 
     passengers = people_field()
     airline = text(100)
@@ -313,6 +547,7 @@ class VisaFields(serializers.Serializer):
     """The visa template: applicants, visa country and type, vendor / processing agent."""
 
     names_field = 'applicants'
+    people_label = 'applicant'
 
     applicants = people_field()
     country = text(100)
@@ -331,6 +566,7 @@ class HotelFields(serializers.Serializer):
     / booking platform, and the room type (added 2026-12-03 to match packages)."""
 
     names_field = 'guests'
+    people_label = 'guest'
 
     guests = people_field()
     check_in = serializers.DateField()
@@ -351,13 +587,20 @@ class HotelFields(serializers.Serializer):
 class OtherServiceFields(serializers.Serializer):
     """The other-services template: service type, provider / company, service date and duration, vendor / supplier."""
 
-    names_field = None
+    names_field = 'beneficiaries'
+    people_label = 'person'
 
+    # The people using the service (2026-12-09). Optional for a form priced as
+    # a whole, as before; needed to price each person.
+    beneficiaries = people_field(required=False)
     service_type = text(100)
     provider = text(150)
     service_date = serializers.DateField()
     duration = text(100)
     vendor = text(150)
+
+    def validate_beneficiaries(self, value):
+        return [' '.join(name.split()) for name in value if name and name.strip()]
 
     def fields_check(self, data, errors):
         pass
@@ -376,12 +619,17 @@ class RequestSerializer(serializers.Serializer):
     party_type = serializers.ChoiceField(choices=ServiceRequest.PartyType.choices, required=False, default='client')
     client_id = serializers.UUIDField(required=False, allow_null=True)
     client_name = serializers.CharField(max_length=200, required=False, allow_blank=True, trim_whitespace=True)
+    # Cash, for a client (not an affiliate): a client picked from the cash
+    # client list (2026-12-09). Its name is used; without it the name is typed.
+    cash_client_id = serializers.UUIDField(required=False, allow_null=True)
     # Cash only: a credit request copies its client's (services.create_request).
     relationship_manager_id = PersonField(people.RELATIONSHIP_MANAGER)
     referrer_id = PersonField(people.REFERRER)
 
-    selling_price = money()
+    # Required unless each person is priced (`participant_prices`).
+    selling_price = money(required=False, allow_null=True)
     cost_price = money(required=False, allow_null=True)
+    participant_prices = participant_prices_field()
     confirm_zero_revenue = serializers.BooleanField(required=False, default=False)
 
     # Prices are typed in this currency ('' for Naira).
@@ -393,6 +641,7 @@ class RequestSerializer(serializers.Serializer):
     payment_currency = currency_field()
     payment_rate = rate_field()
     evidence = EvidenceSerializer(required=False, allow_null=True)
+    evidence_files = evidence_files_field()
     # Cash received below the selling price (nothing included): why (stage F).
     part_payment_reason = serializers.CharField(required=False, allow_blank=True, max_length=1000, trim_whitespace=True)
     # "New request from this one": the cancelled request this copies.
@@ -407,6 +656,7 @@ class RequestSerializer(serializers.Serializer):
         if not isinstance(data, Mapping):
             raise serializers.ValidationError({'non_field_errors': ['Send the form as an object.']})
         values, errors = collect(self, data)
+        take_evidence_files(values, errors, data)
         self.cross_check(values, errors)
         if errors:
             raise serializers.ValidationError(errors)
@@ -422,7 +672,7 @@ class RequestSerializer(serializers.Serializer):
         # The rate each currency has on this transaction (one rate per currency).
         rates = {}
         pricing_fx = self.check_pricing(data, errors, field_errors, client, rates)
-        self.check_revenue(data, errors, pricing_fx)
+        self.check_revenue(data, errors, pricing_fx, data.pop('zero_revenue_people', None))
         self.check_payment(data, errors, field_errors, pricing_fx, rates)
         for field, message in errors.items():
             field_errors.setdefault(field, [message] if isinstance(message, str) else message)
@@ -430,8 +680,22 @@ class RequestSerializer(serializers.Serializer):
     def check_client(self, data, errors, field_errors):
         """Who it is for: the chosen credit client, or the typed name."""
         client = None
+        cash_client = None
         payment_type = data.get('payment_type')
         party_type = data.get('party_type')
+        cash_client_id = data.pop('cash_client_id', None)
+        if cash_client_id and payment_type == ServiceRequest.PaymentType.CASH:
+            if self.uses_discount and party_type == ServiceRequest.PartyType.AFFILIATE:
+                errors['cash_client_id'] = 'An affiliate is typed by name, not picked from the cash clients.'
+            else:
+                cash_client = CashClient.objects.filter(pk=cash_client_id).first()
+                if cash_client is None:
+                    errors['cash_client_id'] = 'This cash client no longer exists. Pick another or type the name.'
+                elif cash_client.status != CashClient.Status.ACTIVE:
+                    errors['cash_client_id'] = f'{cash_client.name} is inactive. Pick another or type the name.'
+                else:
+                    data['client_name'] = cash_client.name
+        data['cash_client'] = cash_client if 'cash_client_id' not in errors else None
         if payment_type == ServiceRequest.PaymentType.CREDIT:
             client_id = data.get('client_id')
             client = CreditClient.objects.filter(pk=client_id).first() if client_id else None
@@ -441,7 +705,7 @@ class RequestSerializer(serializers.Serializer):
                 errors['client_id'] = f'{client.name} is inactive and cannot take requests on credit.'
             else:
                 data['client_name'] = client.name
-        elif payment_type and not data.get('client_name') and 'client_name' not in field_errors:
+        elif payment_type and not data.get('client_name') and 'client_name' not in field_errors and 'cash_client_id' not in errors:
             errors['client_name'] = 'Affiliate name is required.' if party_type == 'affiliate' else 'Client name is required.'
         data['client'] = client
         # The two people: picked on a cash form; a credit request takes its
@@ -467,7 +731,19 @@ class RequestSerializer(serializers.Serializer):
     def check_pricing(self, data, errors, field_errors, client, rates):
         """The selling and cost prices in the pricing currency (the cost worked
         out from the ticket discount when it is used), then in Naira. Returns
-        the pricing currency."""
+        the pricing currency. Each person priced on their own when the form
+        sends `participant_prices`."""
+        if data.get('participant_prices') is not None and self.names_field:
+            fx, zero = check_people_prices(
+                data, errors, field_errors, names_field=self.names_field, people_label=self.people_label,
+                uses_discount=self.uses_discount,
+                affiliate=self.uses_discount and data.get('party_type') == ServiceRequest.PartyType.AFFILIATE,
+                rates=rates, pricing_fx=lambda: self.check_pricing_currency(data, errors, field_errors, client, rates),
+                each_revenue=True,
+            )
+            data['zero_revenue_people'] = zero
+            return fx
+        data['participant_prices'] = None
         discount_used, discount_fx, discount_cost = False, None, None
         if self.uses_discount:
             discount_used, discount_fx, discount_cost = check_discount(
@@ -483,17 +759,31 @@ class RequestSerializer(serializers.Serializer):
         elif data.get('cost_price') is None and 'cost_price' not in field_errors:
             errors['cost_price'] = 'Cost price is required.'
         selling = data.get('selling_price')
-        if selling is not None and selling <= 0:
+        if selling is None:
+            if 'selling_price' not in field_errors:
+                errors['selling_price'] = 'Selling price is required.'
+        elif selling <= 0:
             errors['selling_price'] = 'Selling price must be more than 0.'
         put_naira(data, errors, fx, ['selling_price', 'cost_price'])
         return fx
 
-    def check_revenue(self, data, errors, fx):
+    def check_revenue(self, data, errors, fx, zero_people=None):
         """Revenue = selling - cost, in the pricing currency and in Naira: negative
-        in either is refused, zero in either must be confirmed."""
+        in either is refused, zero in either must be confirmed. Priced per
+        person, each was checked: the people with no profit are confirmed once."""
         data['foreign_revenue'] = None
         selling, cost = data.get('selling_price'), data.get('cost_price')
-        if selling is None or cost is None or 'selling_price' in errors or 'cost_price' in errors:
+        if (selling is None or cost is None or 'selling_price' in errors or 'cost_price' in errors
+                or 'participant_prices' in errors):
+            return
+        if zero_people is not None:
+            data['revenue'] = selling - cost
+            if data.get('foreign_selling_price') is not None and data.get('foreign_cost_price') is not None:
+                data['foreign_revenue'] = data['foreign_selling_price'] - data['foreign_cost_price']
+            if zero_people and not data.get('confirm_zero_revenue'):
+                errors['confirm_zero_revenue'] = (
+                    f'There is no profit on {", ".join(zero_people)}. Confirm to submit anyway.'
+                )
             return
         data['revenue'] = selling - cost
         revenues = [data['revenue']]
@@ -516,6 +806,7 @@ class RequestSerializer(serializers.Serializer):
         data['part_paid'] = False
         if data.get('payment_type') != ServiceRequest.PaymentType.CASH:
             data['amount_paid'] = data['foreign_amount_paid'] = data['evidence'] = None
+            data['extra_evidence'] = []
             data['payment_currency'], data['payment_rate'] = '', None
             data['part_payment_reason'] = ''
             return
@@ -524,6 +815,7 @@ class RequestSerializer(serializers.Serializer):
             # Nothing received: no currency and no proof.
             data['payment_currency'], data['payment_rate'] = '', None
             data['foreign_amount_paid'] = data['evidence'] = None
+            data['extra_evidence'] = []
             fx = None
         else:
             fx = check_currency(data, errors, field_errors, 'payment_currency', 'payment_rate', rates=rates)
@@ -563,13 +855,16 @@ class PaymentSerializer(serializers.Serializer):
     amount = money()
     currency = currency_field()
     rate = rate_field()
-    evidence = EvidenceSerializer()
+    evidence = EvidenceSerializer(required=False, allow_null=True)
+    evidence_files = evidence_files_field()
     check_only = serializers.BooleanField(required=False, default=False)
 
     def to_internal_value(self, data):
         if not isinstance(data, Mapping):
             raise serializers.ValidationError({'non_field_errors': ['Send the payment as an object.']})
         values, field_errors = collect(self, data)
+        take_evidence_files(values, field_errors, data)
+        require_evidence(values, field_errors, 'Attach the payment evidence (an image or a PDF).')
         errors = {}
         fx = check_currency(values, errors, field_errors, 'currency', 'rate', rates={})
         amount = values.get('amount')
@@ -598,7 +893,7 @@ class HotelRequestSerializer(RequestSerializer, HotelFields):
 
 
 class OtherServiceRequestSerializer(RequestSerializer, OtherServiceFields):
-    names_field = None
+    names_field = 'beneficiaries'
 
 
 SERIALIZERS = {
@@ -621,14 +916,25 @@ class ComponentPricing(serializers.Serializer):
 
     uses_discount = False
 
-    selling_price = money()
+    # Required unless each person is priced (`participant_prices`).
+    selling_price = money(required=False, allow_null=True)
     cost_price = money(required=False, allow_null=True)
+    participant_prices = participant_prices_field()
 
     def check(self, data, errors, field_errors, *, fx, rates):
         """`fx`: the package's pricing currency (None for Naira)."""
         fields_check = getattr(self, 'fields_check', None)
         if fields_check:
             fields_check(data, errors)
+        if data.get('participant_prices') is not None:
+            # Each person priced; the revenue rules apply to the package's total only.
+            check_people_prices(
+                data, errors, field_errors, names_field=self.names_field, people_label=self.people_label,
+                uses_discount=self.uses_discount, affiliate=False, rates=rates, pricing_fx=lambda: fx,
+                each_revenue=False,
+            )
+            return
+        data['participant_prices'] = None
         if self.uses_discount:
             used, discount_fx, discount_cost = check_discount(data, errors, field_errors, rates=rates)
             if used:
@@ -640,7 +946,10 @@ class ComponentPricing(serializers.Serializer):
             if data.get('cost_price') is None and 'cost_price' not in field_errors:
                 errors['cost_price'] = 'Cost price is required.'
         selling = data.get('selling_price')
-        if selling is not None and selling <= 0:
+        if selling is None:
+            if 'selling_price' not in field_errors:
+                errors['selling_price'] = 'Selling price is required.'
+        elif selling <= 0:
             errors['selling_price'] = 'Selling price must be more than 0.'
         put_naira(data, errors, fx, ['selling_price', 'cost_price'])
 
@@ -702,6 +1011,8 @@ class TravelPackageSerializer(RequestSerializer):
     def check_pricing(self, data, errors, field_errors, client, rates):
         """The components, each priced in the package's currency; the package's
         prices are their totals (in that currency and in Naira)."""
+        # The package's people are priced in its components.
+        data['participant_prices'] = None
         fx = self.check_pricing_currency(data, errors, field_errors, client, rates)
         data['balance_commission'] = None
         raw = data.get('components') or []
@@ -727,7 +1038,7 @@ class TravelPackageSerializer(RequestSerializer):
                     own['pnr'] = 'Another request already uses this PNR.'
                 pnrs.setdefault(pnr, index)
             for field, message in own.items():
-                item_errors.setdefault(field, [message])
+                item_errors.setdefault(field, [message] if isinstance(message, str) else message)
             if item_errors:
                 problems[str(index)] = item_errors
             cleaned.append((kind, values))
