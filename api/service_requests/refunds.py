@@ -13,11 +13,12 @@ everything received; credit: what was charged). The booker types the rest
   the ED or sends it back to the booker for changes (then it starts again at
   the first approval), then the ED. The first approver and the ED can reject.
   The ED neither sees nor hears of it until Internal Control recommends it.
-- Once the ED approves: a credit note is taken off what the credit client owes
-  at once; a transfer (any cash client, or a credit client who chooses it)
-  waits for Tourism Accounts to mark it paid out, with the proof. It joins the
-  day's review like any transaction, and the original shows "Partly refunded"
-  or "Refunded".
+- Once the ED approves it joins the day's review like any transaction. A
+  credit note is taken off what the credit client owes at once; a transfer
+  (any cash client, or a credit client who chooses it) is paid out once the
+  head of Operations has reviewed it: Tourism Accounts is told then and marks
+  it paid out, with the proof. The original shows "Partly refunded" or
+  "Refunded".
 """
 
 import re
@@ -614,10 +615,12 @@ def refresh_original(original, newly_approved=None):
 
 
 def can_pay_out(user, refund, *, involved=None):
+    """Tourism Accounts pays an approved transfer out once the head of Operations has reviewed it."""
     details = getattr(refund, 'refund', None) if refund.service == Service.REFUND else None
     return (
         details is not None
         and refund.status in ServiceRequest.THROUGH_STATUSES
+        and refund.review_status == ServiceRequest.ReviewStatus.REVIEWED
         and details.payout_status == Payout.AWAITING
         and access.can_pay_out(user, involved=involved)
     )
@@ -732,7 +735,7 @@ def messages(refund, actor_name, note):
         ),
         'refund_sent_back': f'{actor_name} (Internal Control) sent refund {refund.reference} back for changes: {note}',
         'refund_to_pay': (
-            f'Refund {refund.reference} ({amount} of {original}) is approved for a transfer to '
+            f'Refund {refund.reference} ({amount} of {original}) is approved and reviewed, for a transfer to '
             f'{details.account_name if details else ""}. Pay it out and attach the proof.'
         ),
         'refund_paid_out': f'{actor_name} paid out refund {refund.reference} ({amount} of {original}).',

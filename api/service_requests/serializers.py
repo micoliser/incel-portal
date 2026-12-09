@@ -139,7 +139,7 @@ class ServiceRequestListSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'service', 'reference', 'title', 'status', 'approval_stage', 'payment_type', 'party_type',
             'client_name', 'selling_price', 'passengers', 'pnr', 'submitted_by', 'created_at', 'updated_at',
-            'review_status', 'review_day', 'excess_received', 'edit_status', 'edited_after_close',
+            'review_status', 'review_day', 'excess_received', 'edit_status', 'edited_after_review',
             'payment_status', 'balance_due', 'refund_status', 'refund_of',
         ]
         read_only_fields = fields
@@ -282,7 +282,6 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
     relationship_manager = UserSummarySerializer(read_only=True)
     referrer = UserSummarySerializer(read_only=True)
     reviewed_by = UserSummarySerializer(read_only=True)
-    day_closed = serializers.SerializerMethodField()
     refund = serializers.SerializerMethodField()
     refunds = serializers.SerializerMethodField()
 
@@ -291,7 +290,7 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
             'ticket', 'visa', 'hotel', 'other_service', 'package', 'components', 'client_id', 'cost_price', 'revenue',
             'pricing_currency', 'pricing_rate', 'foreign_selling_price', 'foreign_cost_price', 'foreign_revenue',
             'amount_paid', 'payment_currency', 'payment_rate', 'foreign_amount_paid', 'evidence', 'credit', 'decisions', 'closed_reason', 'completed_at', 'created_from',
-            'allowed', 'relationship_manager', 'referrer', 'review_note', 'reviewed_at', 'reviewed_by', 'day_closed',
+            'allowed', 'relationship_manager', 'referrer', 'review_note', 'reviewed_at', 'reviewed_by',
             'edit_reason', 'edit_kind', 'part_payment_reason', 'payments', 'refund', 'refunds',
         ]
         read_only_fields = fields
@@ -361,19 +360,11 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
             'balance_after_request': _money(obj.balance_after_request),
         }
 
-    def get_day_closed(self, obj):
-        # Asked twice per request (here and by `allowed`): one query.
-        cache = self.__dict__.setdefault('_closed_days', {})
-        if obj.review_day not in cache:
-            cache[obj.review_day] = review.is_closed(obj.review_day)
-        return cache[obj.review_day]
-
     def get_allowed(self, obj):
         """What the signed-in user may do with this request now."""
         user = self.context['request'].user
         mine = obj.submitted_by_id == user.pk
         decide = services.can_decide(user, obj)
-        unlocked = not review.locked_by_close(obj, self.get_day_closed(obj))
         involved = access.involvement(user)
         recommend = refunds.can_recommend(user, obj, involved=involved)
         return {
@@ -386,8 +377,8 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
             'recommend': recommend,
             'send_back': recommend,
             'pay_out': refunds.can_pay_out(user, obj, involved=involved),
-            'review': unlocked and review.can_review(user, obj),
-            'request_change': unlocked and review.can_request_change(user, obj),
+            'review': review.can_review(user, obj),
+            'request_change': review.can_request_change(user, obj),
             'resubmit': services.can_resubmit(user, obj),
             'request_edit': services.can_request_edit(user, obj),
             'request_payment': services.can_request_payment(user, obj),
@@ -412,10 +403,7 @@ class ReviewDaySerializer(serializers.Serializer):
     reviewed = serializers.IntegerField()
     changes_requested = serializers.IntegerField()
     pending_approval = serializers.IntegerField()
-    closed_at = serializers.DateTimeField(allow_null=True)
-    closed_by = UserSummarySerializer(allow_null=True)
     can_review_all = serializers.IntegerField()
-    can_close = serializers.BooleanField()
 
 
 class ReviewAllSerializer(serializers.Serializer):

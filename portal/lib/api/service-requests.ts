@@ -83,8 +83,8 @@ export type ServiceRequestSummary = {
   excess_received: { amount: string; currency: string } | null;
   /** Edit after review: asked for by the submitter, or granted by the head of Operations ("" = neither). */
   edit_status: EditStatus;
-  /** Changed after Tourism Accounts closed its day. */
-  edited_after_close: boolean;
+  /** Changed by an edit after its review at least once. */
+  edited_after_review: boolean;
   /** Cash only ("" for credit). */
   payment_status: PaymentStatus;
   /** Cash: still owed (negative: the excess received), in the pricing currency when every payment was in it, else "NGN". */
@@ -346,8 +346,6 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
   review_note: string;
   reviewed_at: string | null;
   reviewed_by: UserSummary | null;
-  /** Tourism Accounts closed its day: nothing can change any more. */
-  day_closed: boolean;
   /** Why the submitter asked to edit it (or their note on a payment), while asked or granted. */
   edit_reason: string;
   /** What was asked once it was reviewed: an edit, or to add a payment. */
@@ -570,11 +568,8 @@ export type ReviewDay = {
   changes_requested: number;
   /** Waiting for approval again after a change. */
   pending_approval: number;
-  closed_at: string | null;
-  closed_by: UserSummary | null;
   /** How many of the day's transactions this user can review now (for "Review all"). */
   can_review_all: number;
-  can_close: boolean;
 };
 
 export async function fetchReviewDays(params: Record<string, string | number> = {}) {
@@ -586,11 +581,6 @@ export async function fetchReviewDays(params: Record<string, string | number> = 
 export async function reviewDay(day: string, count: number) {
   const response = await apiClient.post<{ reviewed: number }>(`/service-requests/review-days/${day}/review`, { count });
   return response.data.reviewed;
-}
-
-export async function closeDay(day: string) {
-  const response = await apiClient.post<ReviewDay>(`/service-requests/review-days/${day}/close`, {});
-  return response.data;
 }
 
 /** The export holds at most this many days (the API checks it too). */

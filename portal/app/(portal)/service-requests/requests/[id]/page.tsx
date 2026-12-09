@@ -19,7 +19,6 @@ import {
   FileText,
   ImageIcon,
   Loader2,
-  Lock,
   MessageSquare,
   Pencil,
   RotateCcw,
@@ -42,6 +41,7 @@ import { toast } from "sonner";
 
 import { personName } from "@/components/clients/staff-picker";
 import { AddPaymentDialog } from "@/components/service-requests/add-payment-dialog";
+import { CopyReference } from "@/components/service-requests/copy-reference";
 import { PayoutDialog } from "@/components/service-requests/payout-dialog";
 import { CreditMeter } from "@/components/service-requests/wizard/credit-meter";
 import { EditBadge, RefundBadge, RequestStatusBadge, ReviewBadge } from "@/components/service-requests/status-badge";
@@ -246,23 +246,24 @@ function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[]
     const event = find("voided");
     list.push({ label: "Voided", state: "stopped", who: event?.actor?.full_name, at: event?.created_at });
   } else if (request.status !== "rejected") {
-    if (isRefund && request.refund?.method === "transfer") {
-      const paid = request.refund.payout_status === "paid_out";
-      list.push({
-        label: paid ? "Paid out" : "Payout",
-        state: paid ? "done" : request.refund.payout_status === "awaiting" ? "current" : "todo",
-        who: request.refund.paid_out_by?.full_name,
-        at: request.refund.paid_out_at ?? undefined,
-      });
-    }
-    if (request.review_status === "reviewed") {
+    const reviewed = request.review_status === "reviewed";
+    if (reviewed) {
       list.push({ label: "Reviewed", state: "done", who: request.reviewed_by?.full_name, at: request.reviewed_at ?? undefined });
     } else if (request.review_status === "changes_requested") {
       list.push({ label: "Changes requested", state: "current" });
     } else {
       list.push({ label: "Review", state: request.review_status === "awaiting" ? "current" : "todo" });
     }
-    list.push({ label: "Day closed", state: request.day_closed ? "done" : "todo" });
+    // A refund transfer is paid out once it is reviewed.
+    if (isRefund && request.refund?.method === "transfer") {
+      const paid = request.refund.payout_status === "paid_out";
+      list.push({
+        label: paid ? "Paid out" : "Payout",
+        state: paid ? "done" : reviewed && request.refund.payout_status === "awaiting" ? "current" : "todo",
+        who: request.refund.paid_out_by?.full_name,
+        at: request.refund.paid_out_at ?? undefined,
+      });
+    }
   }
   return list;
 }
@@ -309,7 +310,7 @@ function ProgressTrack({ items }: { items: Stage[] }) {
                 />
               ) : null}
             </div>
-            <span className="min-w-0 sm:pr-4">
+            <span className="block min-w-0 sm:w-full sm:pr-4">
               <span
                 className={cn(
                   "block text-sm font-medium",
@@ -328,9 +329,14 @@ function ProgressTrack({ items }: { items: Stage[] }) {
                 </span>
               </span>
               {item.who || item.at ? (
-                <span className="block truncate text-xs text-muted-foreground">
-                  {[item.who, item.at ? when(item.at) : null].filter(Boolean).join(" · ")}
-                </span>
+                <>
+                  {item.who ? (
+                    <span className="block truncate text-xs text-muted-foreground" title={item.who}>
+                      {item.who}
+                    </span>
+                  ) : null}
+                  {item.at ? <span className="block truncate text-xs text-muted-foreground">{when(item.at)}</span> : null}
+                </>
               ) : item.state === "current" ? (
                 <span className="block text-xs text-muted-foreground">Waiting</span>
               ) : null}
@@ -615,7 +621,7 @@ function RefundPanel({ request }: { request: ServiceRequestDetail }) {
         <p className="text-sm font-medium text-foreground break-words">{original.title}</p>
         <dl className="mt-4 grid gap-x-6 gap-y-5 sm:grid-cols-2 xl:grid-cols-4">
           <Detail label="Reference">
-            <span className="font-mono">{original.reference}</span>
+            <CopyReference reference={original.reference} />
           </Detail>
           <Detail label="Service">{SERVICES[original.service].label}</Detail>
           <Detail label="Date of initial payment">{original.first_paid_on ? when(original.first_paid_on) : "—"}</Detail>
@@ -645,15 +651,21 @@ function RefundsPanel({ request }: { request: ServiceRequestDetail }) {
     <Panel title={`Refunds (${request.refunds.length})`}>
       <ul className="space-y-2">
         {request.refunds.map((refund) => (
-          <li key={refund.id}>
-            <Link
-              href={`/service-requests/requests/${refund.id}`}
-              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2.5 transition-colors hover:bg-muted/40"
-            >
-              <span className="min-w-0">
-                <span className="block font-mono text-sm text-foreground">{refund.reference}</span>
-                <span className="block text-xs text-muted-foreground">{when(refund.created_at)}</span>
+          <li
+            key={refund.id}
+            className="relative flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2.5 transition-colors hover:bg-muted/40"
+          >
+            <span className="min-w-0">
+              <span className="flex items-center gap-1 text-sm text-foreground">
+                <Link
+                  href={`/service-requests/requests/${refund.id}`}
+                  aria-label={`Open ${refund.reference}`}
+                  className="absolute inset-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                />
+                <CopyReference reference={refund.reference} className="relative" />
               </span>
+              <span className="block text-xs text-muted-foreground">{when(refund.created_at)}</span>
+            </span>
               <span className="flex items-center gap-2">
                 <span className="text-sm font-medium tabular-nums text-foreground">
                   {refund.pricing_currency && refund.foreign_selling_price !== null
@@ -662,7 +674,6 @@ function RefundsPanel({ request }: { request: ServiceRequestDetail }) {
                 </span>
                 <RequestStatusBadge status={refund.status} stage={refund.approval_stage} />
               </span>
-            </Link>
           </li>
         ))}
       </ul>
@@ -839,7 +850,6 @@ export default function RequestDetailPage() {
   const owed = request.balance_due && Number(request.balance_due.amount) > 0 ? request.balance_due : null;
   const asking = request.edit_kind === "payment" ? "payment" : "edit";
   const EvidenceIcon = request.evidence?.content_type === "application/pdf" ? FileText : ImageIcon;
-  const reopening = request.review_status === "reviewed";
   const refund = request.refund;
   const refundAmount = refund
     ? request.pricing_currency && request.foreign_selling_price !== null
@@ -861,10 +871,10 @@ export default function RequestDetailPage() {
       <header className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-mono text-sm text-muted-foreground">{request.reference}</span>
+            <CopyReference reference={request.reference} className="text-sm text-muted-foreground" />
             <RequestStatusBadge status={request.status} stage={request.approval_stage} />
             <ReviewBadge status={request.review_status} />
-            <EditBadge status={request.edit_status} edited={request.edited_after_close} />
+            <EditBadge status={request.edit_status} edited={request.edited_after_review} />
             <RefundBadge status={request.refund_status} />
             {refund?.payout_status === "awaiting" ? <Badge variant="warning">Awaiting payout</Badge> : null}
             {refund?.payout_status === "paid_out" ? <Badge variant="success">Paid out</Badge> : null}
@@ -888,7 +898,7 @@ export default function RequestDetailPage() {
           ) : null}
           {allowed.refund ? (
             <Button asChild variant="outline">
-              <Link href={`/service-requests/refunds/new?from=${request.id}`}>
+              <Link href={`/service-requests/requests/new?refund_of=${request.id}`}>
                 <Undo className="mr-1.5 size-4" />
                 Request a refund
               </Link>
@@ -896,9 +906,7 @@ export default function RequestDetailPage() {
           ) : null}
           {allowed.resubmit ? (
             <Button asChild className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
-              <Link
-                href={refund ? `/service-requests/refunds/new?edit=${request.id}` : `/service-requests/requests/${request.id}/edit`}
-              >
+              <Link href={`/service-requests/requests/${request.id}/edit`}>
                 <Pencil className="mr-1.5 size-4" />
                 Make the changes
               </Link>
@@ -907,7 +915,7 @@ export default function RequestDetailPage() {
           {allowed.request_change ? (
             <Button variant="outline" onClick={() => setReasonFor("change")} disabled={busy !== null}>
               <Undo2 className="mr-1.5 size-4" />
-              {reopening ? "Reopen for changes" : "Ask for changes"}
+              Ask for changes
             </Button>
           ) : null}
           {allowed.review ? (
@@ -983,7 +991,7 @@ export default function RequestDetailPage() {
                   : `Internal Control recommended it. The ED approves last; ${
                       refund.method === "credit_note"
                         ? "the amount then comes off what the client owes."
-                        : "Tourism Accounts then pays it out."
+                        : "once the head of Operations reviews it, Tourism Accounts pays it out."
                     }`}
             </p>
           </div>
@@ -1027,10 +1035,13 @@ export default function RequestDetailPage() {
 
       {refund?.payout_status === "awaiting" ? (
         <div className="rounded-xl border border-[#0d47a1]/25 bg-[#0d47a1]/[0.05] p-5 dark:border-[#38bdf8]/30 dark:bg-[#38bdf8]/[0.06]">
-          <p className="font-semibold text-foreground">Approved: waiting to be paid out</p>
+          <p className="font-semibold text-foreground">
+            {request.review_status === "reviewed" ? "Reviewed: waiting to be paid out" : "Approved: waiting for the review"}
+          </p>
           <p className="mt-1 text-sm text-foreground/80">
-            Tourism Accounts transfers {refundAmount} to {refund.account_name} ({refund.bank_name}, {refund.account_number}),
-            then marks it paid out with the proof.
+            {request.review_status === "reviewed" ? "" : "Once the head of Operations reviews it, "}
+            Tourism Accounts transfers {refundAmount} to{" "}
+            {refund.account_name} ({refund.bank_name}, {refund.account_number}), then marks it paid out with the proof.
           </p>
         </div>
       ) : null}
@@ -1144,17 +1155,7 @@ export default function RequestDetailPage() {
             {allowed.resubmit
               ? "Make the changes: one round, checked like a new request. It then goes back to the head of Operations for review."
               : "The submitter makes the changes. It then comes back for review."}
-            {request.day_closed ? " Its day is closed, so Tourism Accounts and everyone told about it are told of the change." : ""}
-          </p>
-        </div>
-      ) : null}
-
-      {request.day_closed ? (
-        <div className="flex items-start gap-3 rounded-xl border border-border bg-muted/40 p-4 text-sm text-foreground">
-          <Lock className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-          <p>
-            Tourism Accounts has closed this day, so the transaction can no longer change unless the head of Operations
-            grants an edit its submitter asks for.
+            {" Tourism Accounts and everyone told about it hear of the change."}
           </p>
         </div>
       ) : null}
@@ -1500,9 +1501,7 @@ export default function RequestDetailPage() {
               {reasonFor === "reject"
                 ? "Reject this request"
                 : reasonFor === "change"
-                  ? reopening
-                    ? "Reopen for changes"
-                    : "Ask for changes"
+                  ? "Ask for changes"
                   : reasonFor === "void"
                     ? "Void this transaction"
                     : reasonFor === "edit"
@@ -1523,11 +1522,9 @@ export default function RequestDetailPage() {
               {reasonFor === "reject"
                 ? "The submitter and everyone involved are told why. The client's balance does not change."
                 : reasonFor === "change"
-                  ? reopening
-                    ? "It was reviewed: the submitter is told what to change, and Tourism Accounts is told it is reopened. The day cannot be closed until it is reviewed again."
-                    : "The submitter is told what to change. Once they resubmit it, it comes back for review."
+                  ? "The submitter is told what to change. Once they resubmit it, it comes back for review."
                   : reasonFor === "edit"
-                    ? `Say what needs to change and why. The head of Operations grants or declines it. A grant allows one round of changes, then it is reviewed again.${request.day_closed ? " Its day is closed: if you edit it, Tourism Accounts and everyone told about it are told." : ""}`
+                    ? `Say what needs to change and why. The head of Operations grants or declines it. A grant allows one round of changes, then it is reviewed again, and Tourism Accounts and everyone told about it hear of the change.`
                   : reasonFor === "decline_edit"
                     ? "The submitter is told why. They can ask again."
                   : reasonFor === "payment"
@@ -1631,7 +1628,7 @@ export default function RequestDetailPage() {
                   ? "Internal Control then checks it and recommends it to the ED, or sends it back."
                   : refund.method === "credit_note"
                     ? `${refundAmount} then comes off what ${request.client_name} owes, now. Everyone involved is told.`
-                    : `Tourism Accounts is then asked to transfer ${refundAmount} to ${refund.account_name}. Everyone involved is told.`
+                    : `Once the head of Operations reviews it, Tourism Accounts is asked to transfer ${refundAmount} to ${refund.account_name}. Everyone involved is told.`
                 : request.approval_stage === "first"
                 ? "The request then goes to the ED for the final approval. Everyone involved is told."
                 : request.payment_type === "cash"
@@ -1642,7 +1639,9 @@ export default function RequestDetailPage() {
           <dl className="space-y-2 rounded-lg bg-muted/50 px-4 py-3 text-sm">
             <div className="flex justify-between gap-3">
               <dt className="text-muted-foreground">Request</dt>
-              <dd className="font-mono">{request.reference}</dd>
+              <dd>
+                <CopyReference reference={request.reference} />
+              </dd>
             </div>
             <div className="flex justify-between gap-3">
               <dt className="text-muted-foreground">{request.party_type === "affiliate" ? "Affiliate" : "Client"}</dt>

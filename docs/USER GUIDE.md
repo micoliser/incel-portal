@@ -356,7 +356,7 @@ can be filtered by service.
 Who can do what: Tourism Operations submits. The head of Operations reviews
 each day's transactions. Tourism Internal Control, the Tourism manager, the ED
 and the MD can see every request. Tourism Accounts sees the transactions once
-they are reviewed, and closes each day.
+they are reviewed, and pays out refund transfers.
 
 **Submitting a ticket request (Tourism Operations):**
 
@@ -423,25 +423,24 @@ something (for example a PNR already used), you are taken back to that step.
   through.
 - To fix a mistake before it is reviewed, cancel the request with a reason,
   then click "New request from this one": the form opens with everything
-  filled in. Once it is reviewed, only the reviewer can reopen it.
+  filled in. Once it is reviewed, ask to edit it instead (below).
 - **Void** is for a transaction that was undone the same day it was submitted,
   at no charge (for example, the airline voided the ticket). Only the
   submitter can void, and only on the day it was submitted, even after it is
-  reviewed, until Tourism Accounts closes the day. Click "Void" and give a
+  reviewed. Click "Void" and give a
   reason. It leaves the day's review and the totals; a credit amount goes back
   to the client. Voiding is not the same as cancelling. After that day, a
   refund is the way back.
-- **Editing a reviewed transaction:** once a transaction is reviewed, even
-  after Tourism Accounts closes its day, its submitter can click "Ask to edit"
+- **Editing a reviewed transaction:** once a transaction is reviewed, its
+  submitter can click "Ask to edit"
   and say what needs to change and why. The head of Operations sees "Edit
   requested" on the request (the requests list can also be filtered by it)
   and clicks "Grant edit" or "Decline" (with a reason). If it is granted, the
   submitter clicks "Make the changes" and changes it once, in the same form,
   checked like a new request; a credit amount is charged again and may need
   both approvals again. It then goes back to the head of Operations for
-  review. If its day was closed, Tourism Accounts and everyone told about the
-  transaction are told, the day stays closed for everything else, and the
-  export marks it "Edited after close". Every step and every change is in the
+  review. Tourism Accounts and everyone told about the transaction are told,
+  and the export marks it "Edited after review". Every step and every change is in the
   request's history.
 - **Part payments (cash):** if the client paid less than the selling price,
   or nothing yet (enter 0; no evidence is needed then), say why in the
@@ -459,33 +458,40 @@ something (for example a PNR already used), you are taken back to that step.
   than the selling price is labelled "Overpaid".
 - **Monday reminder:** every Monday at 9am, everyone told about a transaction
   that still owes money gets one list of them, in the portal and by email.
-- **Refunds:** open the transaction and click "Request a refund" (or open
-  `/service-requests/refunds/new` and search by reference, PNR or client).
-  The form shows the transaction (payee, purpose, PNR, date of the first
-  payment, original value), what the client paid and what can still be
-  refunded. Enter the amount to refund (in the transaction's pricing
-  currency; the Naira value is shown), the airline/vendor refund, the
-  cancellation and service charges if any, the reason, whether the client
-  approved, and the supporting document (uploaded only when you send it). A
-  cash client is refunded by transfer; a credit client is refunded by credit
-  note or transfer. A transfer needs the bank, the 10-digit account number and
-  the account name. Several refunds of one transaction are allowed, but
-  together never more than the client paid.
+- **Refunds:** Refund is one of the services in "New request" (search for
+  the transaction by reference, PNR or client), or click "Request a refund"
+  on the transaction, which opens the same steps with it picked. The steps:
+  1. **Transaction:** the transaction refunded (PNR, date of the first
+     payment, original value), what the client paid and what can still be
+     refunded.
+  2. **Refund details:** the payee and payment purpose (filled in from the
+     transaction), the reason, and whether the client approved.
+  3. **Amount:** the amount to refund, in the transaction's pricing currency
+     (the Naira value is shown), and the airline/vendor refund, cancellation
+     and service charges if any.
+  4. **Refund method:** a cash client is refunded by transfer; a credit
+     client by credit note or transfer. A transfer needs the bank, the
+     10-digit account number and the account name.
+  5. **Supporting document:** uploaded only when you submit.
+  6. **Review & submit.**
+  Several refunds of one transaction are allowed, but together never more
+  than the client paid.
   - Approval: first the Sales supervisor, the Operations supervisor or the
     Tourism manager; then Tourism Internal Control checks it and either
     recommends it to the ED (with a comment) or sends it back for changes.
     A refund sent back is changed with "Make the changes" and starts again at
     the first approval. The ED sees the refund only once Internal Control has
     recommended it, then approves or rejects it.
-  - Once the ED approves: a credit note comes off what the client owes at
-    once; a transfer shows "Awaiting payout" until Tourism Accounts pays it,
-    clicks "Mark paid out" and attaches the proof. The refund then joins the
-    day's review like any transaction.
+  - Once the ED approves, the refund joins the day's review like any
+    transaction. A credit note comes off what the client owes at once. A
+    transfer shows "Awaiting payout": once the head of Operations reviews it,
+    Tourism Accounts is told, pays it, clicks "Mark paid out" and attaches
+    the proof.
   - The transaction shows "Partly refunded" or "Refunded" and lists its
     refunds. A transaction with a refund cannot be voided, and an approved
     refund cannot be cancelled.
 - **Comments:** anyone who can see a request can comment on it in the Activity
-  panel, at any time, including after the day is closed. The submitter and
+  panel, at any time. The submitter and
   earlier commenters are told in the portal.
 - **Overpaid:** when a client paid more than the selling price, the request is
   labelled "Overpaid" with the extra amount. It is a label only.
@@ -506,34 +512,33 @@ A reminder is sent at 5pm while anything is awaiting review.
   or credit and the credit client. The request's history lists each change.
   If a credit amount goes over the client's limit, it needs both approvals
   again. A resubmitted request comes back to you for review.
-- A reviewed request is locked: the submitter can no longer cancel it. Until
-  Tourism Accounts closes the day, you can still reopen it with "Reopen for
-  changes" (a reason is required, and Tourism Accounts is told). The submitter
-  can also ask you to let them edit it (see "Editing a reviewed transaction").
+- A reviewed request is locked: the submitter can no longer cancel it (even
+  after an edit), and
+  you can no longer ask for changes on it. If it needs to change, its
+  submitter asks you to let them edit it (see "Editing a reviewed
+  transaction").
 
-**Closing a day (Tourism Accounts):**
+**Tourism Accounts and the review:**
 
-Tourism Accounts sees only reviewed transactions (and refund transfers waiting
-to be paid out), and is told once a past day
-is fully reviewed. On the Daily review tab, open the day and click "Close day".
-A day can be closed once it is over and nothing in it is waiting for review,
-changes or approval. After that nothing in the day can change, except a
-transaction whose edit the head of Operations grants: you are told when one is
-edited.
+Tourism Accounts sees only reviewed transactions (and pays out refund
+transfers once they are reviewed), and is told once a past day is fully
+reviewed, so it can check and export it. Days are not closed: a reviewed
+transaction is locked, and changes only through an edit the head of
+Operations grants. You are told when one is edited, and told again once its
+day is fully reviewed.
 
 **Exporting transactions (Tourism Accounts and Internal Control):**
 
 On the Daily review tab, click "Export", choose the first and last day (one
 day, or up to 31), then "Download". The Excel file holds the reviewed
-transactions only, whether or not their day is closed (a "Day closed" column
-says which):
+transactions only:
 
 - **Transactions:** one row per transaction, with the client, relationship
   manager and referrer, the service's details, every price, the discount
   figures, each section's currency, rate and amounts as typed, the amount
   received and the evidence file
   name, any amount received above the selling price, the credit charged,
-  the approvals, whether it was edited after its day was closed, and for cash
+  the approvals, whether it was edited after its review, and for cash
   the payment status, why it was part paid, later payments and the balance due.
 - **Later payments:** payments added in those days, with the proof's file
   name and the transaction's balance now.

@@ -6,7 +6,6 @@ from .views_api import (
     EvidenceUploadUrlView,
     ExportView,
     ReviewDayAllView,
-    ReviewDayCloseView,
     ReviewDaysView,
     ServiceRequestViewSet,
     SuggestionsView,
@@ -21,6 +20,5 @@ urlpatterns = [
     path('service-requests/export', ExportView.as_view(), name='service-request-export'),
     path('service-requests/review-days', ReviewDaysView.as_view(), name='service-request-review-days'),
     path('service-requests/review-days/<str:day>/review', ReviewDayAllView.as_view(), name='service-request-review-day-all'),
-    path('service-requests/review-days/<str:day>/close', ReviewDayCloseView.as_view(), name='service-request-review-day-close'),
     path('', include(router.urls)),
 ]

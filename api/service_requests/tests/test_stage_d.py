@@ -103,13 +103,11 @@ class CommentTests(ReviewTestBase):
         self.comment(created['id'], 'Thanks', self.agent)  # the author is not told of their own
         self.assertEqual(self.told('service_request_commented'), {'ctl@example.com', 'head@example.com'})
 
-    def test_comments_on_a_closed_day(self):
+    def test_comments_on_a_reviewed_past_day(self):
         created = self.submit(self.ticket()).data
         self.post(f'{created["id"]}/review', user=self.ops_head)
         self.move_to(created['id'], TODAY - timedelta(days=2))
-        response = self.post(f'review-days/{TODAY - timedelta(days=2)}/close', user=self.accountant)
-        self.assertEqual(response.status_code, 200, response.data)
-        # Tourism Accounts sees reviewed transactions, and can comment on them after the close.
+        # Tourism Accounts sees reviewed transactions, and can comment on them.
         self.assertEqual(self.comment(created['id'], 'Matched to the bank statement.', self.accountant).status_code, 201)
 
 

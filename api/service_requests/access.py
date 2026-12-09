@@ -12,8 +12,10 @@
 - review: reviews each day's transactions (the head of Operations), and sees
   every request of the service;
 - view_reviewed: sees only requests that have been reviewed (Tourism Accounts);
-- close_day: closes a fully reviewed day, which locks its transactions, and
-  likewise sees only reviewed requests (Tourism Accounts);
+- close_day (`Purpose.ACCOUNTS`): Tourism Accounts. Pays out refund
+  transfers, is told when a reviewed transaction changes, and likewise sees
+  only reviewed requests. (It closed days until closing was removed on
+  2026-12-08; the stored value stayed.)
 - export: downloads the reviewed transactions as a workbook (export.py), and
   likewise sees only reviewed requests unless another purpose shows it more
   (Tourism Accounts and Internal Control).
@@ -146,12 +148,12 @@ def can_recommend(user, *, involved=None):
 
 
 def can_pay_out(user, *, involved=None):
-    """Tourism Accounts (those who close days): marks refund transfers paid out."""
-    return has_purpose(user, Service.REFUND, Audience.Purpose.CLOSE_DAY, involved=involved)
+    """Tourism Accounts: marks refund transfers paid out."""
+    return has_purpose(user, Service.REFUND, Audience.Purpose.ACCOUNTS, involved=involved)
 
 
 # Purposes that show only reviewed requests; every other purpose shows them all.
-REVIEWED_ONLY = (Audience.Purpose.VIEW_REVIEWED, Audience.Purpose.CLOSE_DAY, Audience.Purpose.EXPORT)
+REVIEWED_ONLY = (Audience.Purpose.VIEW_REVIEWED, Audience.Purpose.ACCOUNTS, Audience.Purpose.EXPORT)
 FULL_VIEW = tuple(purpose for purpose in Audience.Purpose.values if purpose not in REVIEWED_ONLY)
 
 
@@ -184,13 +186,6 @@ def can_review(user, service=None, *, involved=None):
     return any(has_purpose(user, each, Audience.Purpose.REVIEW, involved=involved) for each in services)
 
 
-def can_close_day(user, *, involved=None):
-    """A day holds every service's transactions, so anyone who closes days for
-    any service closes the whole day."""
-    involved = involvement(user) if involved is None else involved
-    return any(has_purpose(user, each, Audience.Purpose.CLOSE_DAY, involved=involved) for each in Service.values)
-
-
 def submittable_services(user, *, involved=None):
     involved = involvement(user) if involved is None else involved
     return [service for service in Service.values if has_purpose(user, service, Audience.Purpose.SUBMIT, involved=involved)]
@@ -208,7 +203,7 @@ def can_see_review(user, *, involved=None):
 def visible_condition(user, *, involved=None):
     """A filter on ServiceRequest: every request of the services the user sees in
     full, reviewed requests of those they see reviewed only, and anything they
-    submitted. A request reopened after its review stays visible."""
+    submitted. A request edited after its review stays visible."""
     involved = involvement(user) if involved is None else involved
     full = fully_viewable_services(user, involved=involved)
     reviewed_only = [service for service in viewable_services(user, involved=involved) if service not in full]
@@ -223,10 +218,6 @@ def visible_condition(user, *, involved=None):
     condition |= Q(service__in=full) | Q(submitted_by=user)
     if reviewed_only:
         condition |= Q(service__in=reviewed_only, reviewed_at__isnull=False)
-    if Service.REFUND in reviewed_only and can_pay_out(user, involved=involved):
-        # Tourism Accounts pays refund transfers out as soon as the ED approves them,
-        # and keeps seeing the ones it paid out before they are reviewed.
-        condition |= Q(service=Service.REFUND, refund__payout_status__in=('awaiting', 'paid_out'))
     return condition
 
 

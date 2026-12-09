@@ -289,7 +289,7 @@ minute.
 | Manager | leads a department (`line_manager`), unit (`supervisor`) or team (`team_lead`); `tasks/hierarchy.py` |
 | Asset management | member of a department with `manages_inventory=True` (`inventory.permissions.can_manage_inventory`) |
 | Credit clients | `clients.permissions`: **manage** = superuser, a member of a unit with `credit_client_access=manage` (Tourism Accounts), or the supervisor of a unit with `supervisor_manages` (Tourism / Operations); **view** = anyone who manages, global access, members of a unit with any `credit_client_access` (Operations, Tourism Internal Control), or the line manager of a department with `manager_views_credit_clients` (Tourism). Set in Django admin on the unit or department; migration `organization/0006` set them by the production codes |
-| Service requests | `service_requests.access`: `Audience` rows per service (Django admin) name who **submits**, **views**, is **notified**, gives the **first approval** and the **final approval**, **reviews** the day's transactions, **views reviewed only**, **closes the day** and **exports** the reviewed transactions (the last three see only reviewed transactions of the service, plus their own, unless another purpose shows them more; closing is for the whole day, every service): members of a unit, a unit's supervisor, a department's line manager, or a role. A person sees the requests of the services whose audiences name them (`viewable_services`; any other request is 404 everywhere: list, detail, history, evidence, actions, suggestions), plus every request they submitted. Global access sees every service. `/me` returns `request_services` and `submit_services`. Migration `service_requests/0002` set the agreed ticket audiences by the production codes and prints any it could not find; `manage.py check_service_requests_setup` (run after every deploy and audience edit) fails if a service has nobody active to submit, first-approve, final-approve, review or close days. `/me` also returns `can_see_review`, `can_review_requests`, `can_close_days` and `can_export_requests` |
+| Service requests | `service_requests.access`: `Audience` rows per service (Django admin) name who **submits**, **views**, is **notified**, gives the **first approval** and the **final approval**, **reviews** the day's transactions, **views reviewed only**, is **Tourism Accounts** (`close_day`: pays out refunds) and **exports** the reviewed transactions (the last three see only reviewed transactions of the service, plus their own, unless another purpose shows them more), and (refunds) **recommends** them: members of a unit, a unit's supervisor, a department's line manager, or a role. A person sees the requests of the services whose audiences name them (`viewable_services`; any other request is 404 everywhere: list, detail, history, evidence, actions, suggestions), plus every request they submitted. Global access sees every service. `/me` returns `request_services` and `submit_services`. Migration `service_requests/0002` set the agreed ticket audiences by the production codes and prints any it could not find; `manage.py check_service_requests_setup` (run after every deploy and audience edit) fails if a service has nobody active to submit, first-approve, final-approve or review (and, for refunds, recommend or pay out). `/me` also returns `can_see_review`, `can_review_requests` and `can_export_requests` |
 | Managing another user | `can_manage_user`: administrators may manage ordinary staff; superusers and executives can only be managed by a superuser |
 
 A deactivated role confers nothing.
@@ -564,32 +564,31 @@ All paths are under `/api/v1`. Generated from the URL configuration on
 
 | Methods | Path | Notes |
 |---|---|---|
-| GET | `/service-requests` | `search` (reference, client, title, PNR, any passenger, applicant or guest), `service`, `status`, `payment_type`, `mine`, `awaiting_me`, `relationship_manager_id`, `referrer_id`, `review_status` (awaiting, reviewed, changes_requested), `review_day` (YYYY-MM-DD; the day's transactions, without cancelled, rejected or voided ones). `edit_status` (requested, granted), `payment_status` (not_paid, partially_paid, paid, or unpaid for the first two), `refund_status` (partly_refunded, refunded). Each row has `excess_received` (`{amount, currency}` or null), `edit_status`, `edited_after_close`, `payment_status` and `balance_due` (`{amount, currency}`, negative is the excess) |
+| GET | `/service-requests` | `search` (reference, client, title, PNR, any passenger, applicant or guest), `service`, `status`, `payment_type`, `mine`, `awaiting_me`, `relationship_manager_id`, `referrer_id`, `review_status` (awaiting, reviewed, changes_requested), `review_day` (YYYY-MM-DD; the day's transactions, without cancelled, rejected or voided ones). `edit_status` (requested, granted), `payment_status` (not_paid, partially_paid, paid, or unpaid for the first two), `refund_status` (partly_refunded, refunded). Each row has `excess_received` (`{amount, currency}` or null), `edit_status`, `edited_after_review`, `payment_status` and `balance_due` (`{amount, currency}`, negative is the excess) |
 | POST | `/service-requests/tickets` | the ticket form; 400 lists every field problem at once; `confirm_zero_revenue` when revenue is 0; `check_only` checks without saving |
 | POST | `/service-requests/visas`, `/hotels`, `/other-services` | the same as tickets, with each service's own fields; no discount, always a client |
 | POST | `/service-requests/travel-packages` | travellers, travel dates, package name, primary vendor, `components` (each a `kind` with that service's fields and its prices); errors on a component come back under `components.<n>` |
-| GET | `/service-requests/{pk}` | includes `allowed` (approve, reject, cancel, void, copy, review, request_change, resubmit, request_edit, decide_edit, request_payment, add_payment, refund, recommend, send_back, pay_out), `refund` (a refund's details and its original) and `refunds` (a transaction's refunds), `edit_reason`, `edit_kind`, `part_payment_reason` and `payments` for the signed-in user, the review mark, note and day, and `day_closed` |
+| GET | `/service-requests/{pk}` | includes `allowed` (approve, reject, cancel, void, copy, review, request_change, resubmit, request_edit, decide_edit, request_payment, add_payment, refund, recommend, send_back, pay_out), `refund` (a refund's details and its original) and `refunds` (a transaction's refunds), `edit_reason`, `edit_kind`, `part_payment_reason` and `payments` for the signed-in user, the review mark, note and day |
 | POST | `/service-requests/{pk}/approve` | first-stage approver or ED, never the submitter |
 | POST | `/service-requests/{pk}/reject` | `{reason}` |
-| POST | `/service-requests/{pk}/cancel` | submitter only, `{reason}`, any open status, not once reviewed or its day is closed |
-| POST | `/service-requests/{pk}/void` | submitter only, `{reason}`: submitted or approved, on the Lagos day it was submitted, reviewed or not, day not closed; 409 otherwise |
-| POST | `/service-requests/{pk}/request-edit` | submitter, `{reason}`: a reviewed transaction (day closed or not) with no edit asked for or granted |
+| POST | `/service-requests/{pk}/cancel` | submitter only, `{reason}`, any open status, never once it has been reviewed (`reviewed_at` set, edits included) |
+| POST | `/service-requests/{pk}/void` | submitter only, `{reason}`: submitted or approved, on the Lagos day it was submitted, reviewed or not; 409 otherwise |
+| POST | `/service-requests/{pk}/request-edit` | submitter, `{reason}`: a reviewed transaction with no edit asked for or granted |
 | POST | `/service-requests/{pk}/request-payment` | submitter, optional `{note}`: a reviewed cash transaction that still owes money, nothing else asked for or granted |
 | POST | `/service-requests/{pk}/payments` | submitter, once a payment is granted: `{amount, currency, rate, evidence}` (`check_only` checks without saving); the amount in Naira or the currency with its own rate |
 | POST | `/service-requests/{pk}/grant-edit` | reviewer, while an edit or a payment is asked for |
 | POST | `/service-requests/{pk}/decline-edit` | reviewer, `{reason}`, while an edit or a payment is asked for |
-| POST | `/service-requests/{pk}/comments` | anyone who can see it, `{text}` (1 to 2,000 characters, trimmed), any status, closed days included; 201 with the `commented` event |
-| POST | `/service-requests/{pk}/review` | reviewer: marks it reviewed (awaiting review, day not closed) |
-| POST | `/service-requests/{pk}/request-change` | reviewer, `{reason}`: awaiting review, or reviewed (reopens it) while the day is open |
+| POST | `/service-requests/{pk}/comments` | anyone who can see it, `{text}` (1 to 2,000 characters, trimmed), any status; 201 with the `commented` event |
+| POST | `/service-requests/{pk}/review` | reviewer: marks it reviewed (awaiting review) |
+| POST | `/service-requests/{pk}/request-change` | reviewer, `{reason}`: awaiting review only (a reviewed one changes through an edit after review) |
 | POST | `/service-requests/{pk}/resubmit` | submitter, after changes were asked for or an edit was granted: the whole service form again (`check_only` checks); service, cash or credit and the credit client cannot change |
 | POST | `/service-requests/refunds` | Operations: the refund form (`original_id`, `payee_name`, `payment_purpose`, `amount`, `vendor_refund`, `cancellation_charge`, `service_charge`, `reason`, `client_approval`, `method`, `bank_name`, `account_number`, `account_name`, `evidence`, `client_token`); `check_only` checks without saving |
 | GET | `/service-requests/{pk}/refund-info` | Operations: what a refund of the transaction starts from (paid, refunded, refundable, `refusal`, the client's balance); `editing` (a refund's id) leaves that refund's own amount out |
 | POST | `/service-requests/{pk}/recommend` | Internal Control, `{note}` (required): recommends the refund to the ED |
 | POST | `/service-requests/{pk}/send-back` | Internal Control, `{reason}`: back to the submitter for changes |
 | POST | `/service-requests/{pk}/pay-out` | Tourism Accounts, `{evidence}` (`check_only` checks): an approved refund transfer is paid out |
-| GET | `/service-requests/review-days` | days with transactions, newest first, with counts, `closed_at`/`closed_by`, `can_review_all`, `can_close`; `day` for one |
+| GET | `/service-requests/review-days` | days with transactions, newest first, with counts and `can_review_all`; `day` for one |
 | POST | `/service-requests/review-days/{day}/review` | `{count}`: marks the day's awaiting transactions (of the reviewer's services) reviewed; 409 if the count has changed |
-| POST | `/service-requests/review-days/{day}/close` | closers: a past day with everything reviewed; 409 if not |
 | GET | `/service-requests/export` | exporters: `start`, optional `end` (YYYY-MM-DD, at most 31 days, not after today); an .xlsx of the reviewed transactions of their export services; audit-logged |
 | GET | `/service-requests/{pk}/history` | paginated events |
 | GET | `/service-requests/{pk}/evidence` | `{url}`: short-lived link to the payment evidence (a refund's supporting document); `payment` (id) for a later payment's, `payout=true` for a refund's proof of payout |
@@ -842,7 +841,7 @@ allowlist).
 - After `migrate` on a deploy, run `python manage.py check_service_requests_setup`
   (`--people` lists names). It exits with an error if any service has nobody
   active who can submit, give the first approval, give the final approval,
-  review the day's transactions or close the day,
+  review the day's transactions, or (refunds) recommend or pay them out,
   or no unit can manage credit clients, and warns about audiences naming an
   inactive unit, department or role, or a unit or department with nobody in
   charge. Fix gaps in Django admin; no redeploy is needed.
@@ -929,13 +928,13 @@ allowlist).
   Submitting is the end of the request: there is no completion step (removed
   at the team review of 2026-12-07; migration `0011` made completed requests
   submitted). Only the submitter cancels (reason required, any open status,
-  not once reviewed or its day is closed; a credit request's amount goes
+  never once it has been reviewed, even after an edit; a credit request's amount goes
   back). A cancelled, rejected or voided request can be copied into a new one
   (`created_from`), evidence included.
 - **Void** (team review of 2026-12-07; separate from Cancel): the submitter
   undoes a transaction that went through (submitted or approved), any service,
   only on the Lagos day it was **submitted** (`created_at`, not the approval
-  day), reviewed or not, while that day is open (`services.can_void`). A
+  day), reviewed or not (`services.can_void`). A
   reason is required. It frees the PNR and evidence, gives a credit amount
   back (client history note "… voided"), leaves the day's review and its
   totals, records a `voided` event and `SERVICE_REQUEST_VOIDED` audit entry,
@@ -943,25 +942,20 @@ allowlist).
   through approval, and the reviewers if it had a review day. After that day,
   the way back is a refund. A transaction with a live refund cannot be voided.
 - **Edit after review** (team review of 2026-12-07, stage E): once a
-  transaction is reviewed, its day closed or not, the submitter may ask to
+  transaction is reviewed, the submitter may ask to
   edit it with a reason (`edit_status` requested; reviewers told). The
   reviewer (head of Operations) grants or declines (reason required; the
   submitter is told either way). A grant (`edit_status` granted) allows one
   round of changes through `resubmit`, with every resubmission rule (checks,
   credit given back and charged again, both approvals again when over the
   limit). The change is an `edited` event with its field changes and a
-  `SERVICE_REQUEST_EDITED` audit entry (`after_close`); `edit_status` clears
-  and it awaits review again. Each step is an event and an audit entry.
-  - Open day: the reviewers are told, and Accounts' "day reviewed" notice is
-    reset so it comes again.
-  - Closed day: the day stays closed. Only that transaction can move
-    (`review.locked_by_close`: granted an edit, or not reviewed since; nothing
-    else in a closed day is unreviewed), until it is reviewed again.
-    `edited_after_close` is set (export column "Edited after close"), and
-    Tourism Accounts plus everyone told when it went through hear of it
-    (`edited_after_close` notice). Cancel and void still refuse a closed day
-    (`review.refuse_if_day_closed`). `ServiceRequest.still_open()` counts it
-    as open while it can move.
+  `SERVICE_REQUEST_EDITED` audit entry; `edit_status` clears and it awaits
+  review again. Each step is an event and an audit entry. The reviewers are
+  told (`edited`), and Tourism Accounts plus everyone told when it went
+  through (`edited_after_review` notice); Accounts' "day reviewed" notice is
+  reset so it comes again. `edited_after_review` is set (export column
+  "Edited after review"; the column is still named `edited_after_close`).
+  `ServiceRequest.still_open()` counts it as open while it can move.
 - **Part payments** (team review of 2026-12-07, stage F; `payments.py`),
   cash only:
   - At submission the amount received may be below the selling price, 0
@@ -983,8 +977,8 @@ allowlist).
     one payment (`payments`) with its amount, currency and that day's rate
     (a later payment may have its own rate) and proof (uploaded after the
     check, used by nothing else). Each is a `RequestPayment`; the original
-    is never changed. It then awaits review again (a closed day stays closed;
-    the transaction alone can move, as for an edit). The reviewers and
+    is never changed. It then awaits review again, and Accounts' "day
+    reviewed" notice is reset (it is not an edit). The reviewers and
     Tourism Accounts are told. Events `payment_requested`, `payment_granted`,
     `payment_declined`, `payment_added`; audit entries likewise.
   - Mondays at 9am (`remind_unpaid_balances`), everyone told when such a
@@ -1018,11 +1012,13 @@ allowlist).
     others outside the refund roles see it, and are told of it, only once
     Internal Control has recommended it (404 before).
   - On the ED's approval: a credit note is taken off the client's
-    utilization at once (`credit_restored`); a transfer waits for Tourism
-    Accounts (audience `close_day` for refunds), who see it before review and
-    mark it **Paid out** with the proof (`pay-out`; `payout_*` fields). It then
-    joins the day's review like any transaction. An approved refund cannot be
-    cancelled, voided or sent back by the reviewer.
+    utilization at once (`credit_restored`). Either way it joins the day's
+    review like any transaction. A transfer is paid out only once the head
+    of Operations has reviewed it: Tourism Accounts (audience `close_day`, i.e.
+    `Purpose.ACCOUNTS`, for refunds) is told then (`refund_to_pay`, from `review.tell_accounts_to_pay`,
+    for one review or a whole day) and marks it **Paid out** with the proof
+    (`pay-out`, refused before the review; `payout_*` fields). An approved
+    refund cannot be cancelled, voided or sent back by the reviewer.
   - The original's `refund_status` is Partly refunded or Refunded (approved
     refunds against what was paid), and its page lists its refunds.
   - The export leaves refunds out of the Transactions sheet and its totals;
@@ -1039,8 +1035,7 @@ allowlist).
     (`INTERNAL_CONTROL/tourism-internal-control`); `check_service_requests_setup`
     requires `recommend` for refunds only.
 - **Comments**: anyone who can see a request adds one (`commented` event, the
-  text in `note`; audit `SERVICE_REQUEST_COMMENTED`), at any status and after
-  the day closes. The submitter and earlier commenters are told in-app only
+  text in `note`; audit `SERVICE_REQUEST_COMMENTED`), at any status. The submitter and earlier commenters are told in-app only
   (no push or email), never the author.
 - **Overpayment label**: `ServiceRequest.excess_received` is the cash received
   above the selling price, in the pricing currency when paid in that same
@@ -1055,8 +1050,9 @@ allowlist).
     reviewed, or the whole day at once (`{count}` confirmed), including their
     own requests. Reviewed requests cannot be cancelled by the submitter.
   - **Ask for changes** (reason required) sends it back to the submitter
-    (in-app, push, email). On a reviewed request it is a reopen: Tourism
-    Accounts is told, and its day cannot close until it is reviewed again.
+    (in-app, push, email), only while it awaits review. A reviewed request
+    is locked: it changes only through an edit after review (above). The
+    reviewer's "Reopen for changes" was removed on 2026-12-08.
   - The submitter changes it with the same form (`resubmit`), checked by every
     rule again (the PNR may stay its own). Service, cash or credit and the
     credit client cannot change; a credit request keeps the people it copied.
@@ -1064,22 +1060,26 @@ allowlist).
     over the limit, it goes through both approvals again (its utilization
     then rises on the final approval). A `resubmitted` event records each
     changed field as `[label, old, new]`, then it is awaiting review again.
-  - Tourism Accounts (audience `close_day`, also `view_reviewed`) closes a day
-    once it is over and nothing in it is unreviewed (`ReviewDay.closed_at`).
-    Nothing in a closed day can change, except a transaction the reviewer
-    grants an edit (above); other corrections will be refunds (stage G). A credit client's
-    currency can change once none of its requests is open in an open day
-    (`ServiceRequest.still_open()`).
+  - **No closing days** (removed 2026-12-08): the review is the lock.
+    Closing existed to stop changes after a day was done, but edits after
+    review made it redundant. The close endpoint, `can_close_days` and the
+    "Day closed" export columns are gone; `ReviewDay.closed_at`/`closed_by`
+    stay in the table for history only, and old `SERVICE_REQUESTS_DAY_CLOSED`
+    audit entries still read. The `close_day` audience value is kept and now
+    means Tourism Accounts (`Purpose.ACCOUNTS`: pays out refunds, told of
+    reviewed days and edits); migration `0020` is state only. A credit
+    client's currency can change once none of its requests can still move
+    (`ServiceRequest.still_open()`: open status and not reviewed, being
+    edited, or submitted today).
   - Notices: the reviewers get each resubmission; Accounts gets one notice per
     past day once it is fully reviewed (on the last review action, or the
-    nightly task), again after a reopen.
+    nightly task), again after an edit or a later payment.
   - **Export** (`service_requests/export.py`, audience `export`; migration
     `0013` gave it to TRADING/tourism-accounts and
     INTERNAL_CONTROL/tourism-internal-control members for every service):
-    one day or up to 31, reviewed transactions only (a request sent back
-    leaves the file until it is reviewed again), whether or not the day is
-    closed. Sheets: **Transactions** (identity and review, day closed by and
-    when, edited after close, party and people, the service's fields, every price, commission,
+    one day or up to 31, reviewed transactions only (a request sent back or
+    being edited leaves the file until it is reviewed again). Sheets:
+    **Transactions** (identity and review, edited after review, party and people, the service's fields, every price, commission,
     currency and rate, amount received, evidence file name, credit at
     submission and amount charged, approvals, submitter and the times it was
     sent back, the excess received with its currency, the payment status,
@@ -1105,11 +1105,10 @@ allowlist).
   notify audience; needs approval → also first-stage approvers; first approval
   → submitter and final approvers; approved or rejected → all of them;
   cancelled → everyone told before; voided → as above; edit asked → the
-  reviewers; edit granted or declined → the submitter; edited → the reviewers
-  (and, after the close, Accounts and everyone told before); payment asked →
+  reviewers; edit granted or declined → the submitter; edited → the reviewers,
+  and Accounts and everyone told before; payment asked →
   the reviewers; payment granted or declined → the submitter; payment added →
-  the reviewers and Accounts; changes asked → the submitter; reopened →
-  Tourism Accounts; resubmitted → the reviewers. The actor is never notified.
+  the reviewers and Accounts; changes asked → the submitter; resubmitted → the reviewers. The actor is never notified.
   Balance changes appear in the client's history (`CreditClientChange` source
   `request`).
 

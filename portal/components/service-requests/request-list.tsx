@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { ClipboardList, RotateCcw, Search, X } from "lucide-react";
 
 import { EditBadge, RefundBadge, RequestStatusBadge, ReviewBadge } from "@/components/service-requests/status-badge";
+import { CopyReference } from "@/components/service-requests/copy-reference";
 import { InfiniteScrollLoader } from "@/components/infinite-scroll-loader";
 import { PageErrorCard } from "@/components/page-error-card";
 import { Badge } from "@/components/ui/badge";
@@ -408,13 +409,15 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
                         >
                           {request.title}
                         </Link>
-                        <span className="text-xs text-muted-foreground font-mono">{request.reference}</span>
+                        <CopyReference reference={request.reference} className="text-xs text-muted-foreground" />
                       </td>
                       <td className="px-4 py-3.5 whitespace-nowrap">
                         <span className="block text-sm">{SERVICES[request.service].label}</span>
                         {request.pnr ? <span className="font-mono text-xs text-muted-foreground">{request.pnr}</span> : null}
                         {request.refund_of ? (
-                          <span className="font-mono text-xs text-muted-foreground">of {request.refund_of.reference}</span>
+                          <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                            of <CopyReference reference={request.refund_of.reference} />
+                          </span>
                         ) : null}
                       </td>
                       <td className="px-4 py-3.5 text-right tabular-nums whitespace-nowrap">
@@ -432,7 +435,7 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
                         <div className="flex flex-col items-start gap-1">
                           <RequestStatusBadge status={request.status} stage={request.approval_stage} />
                           <ReviewBadge status={request.review_status} />
-                          <EditBadge status={request.edit_status} edited={request.edited_after_close} />
+                          <EditBadge status={request.edit_status} edited={request.edited_after_review} />
                           <RefundBadge status={request.refund_status} />
                           {request.payment_status === "not_paid" || request.payment_status === "partially_paid" ? (
                             <Badge

@@ -61,7 +61,8 @@ class Audience(TimeStampedModel):
         REVIEW = 'review', "Reviews the day's transactions"
         # These three see only requests that have been reviewed.
         VIEW_REVIEWED = 'view_reviewed', 'Can view reviewed requests only'
-        CLOSE_DAY = 'close_day', 'Closes the day (sees reviewed requests only)'
+        # Tourism Accounts. Stored as 'close_day' from when it closed days (removed 2026-12-08).
+        ACCOUNTS = 'close_day', 'Tourism Accounts: pays out refunds, told of changes (sees reviewed requests only)'
         EXPORT = 'export', 'Exports reviewed transactions (sees reviewed requests only)'
         # Refunds only (stage G): Internal Control checks a refund after the
         # first approval and recommends it to the ED, or sends it back.
@@ -244,7 +245,7 @@ class ServiceRequest(TimeStampedModel):
     # The Lagos date it went through (submitted, or given the final approval).
     # It keeps it when changes are made, so it stays in that day's review.
     review_day = models.DateField(null=True, blank=True)
-    # The last review. Kept when the reviewer reopens it, so those who see only
+    # The last review. Kept while it is edited after review, so those who see only
     # reviewed requests can still follow it.
     reviewed_at = models.DateTimeField(null=True, blank=True)
     reviewed_by = models.ForeignKey(
@@ -263,8 +264,9 @@ class ServiceRequest(TimeStampedModel):
     edit_reason = models.TextField(blank=True, default='', db_default='')  # the submitter's, while asked or granted
     # What was asked: an edit, or to add a later payment (stage F).
     edit_kind = models.CharField(max_length=10, choices=EditKind.choices, blank=True, default='', db_default='')
-    # Changed after Tourism Accounts closed its day (shown in the export).
-    edited_after_close = models.BooleanField(default=False, db_default=False)
+    # Changed after its review, through an edit the head of Operations granted (shown in the export).
+    # The column is still named edited_after_close, from when days were closed.
+    edited_after_review = models.BooleanField(default=False, db_default=False, db_column='edited_after_close')
 
     # Part payments (team review of 2026-12-07, stage F), cash only: received
     # less than the selling price at submission (nothing at all included), with
@@ -311,11 +313,16 @@ class ServiceRequest(TimeStampedModel):
     @classmethod
     def still_open(cls):
         """Requests whose credit can still move (be given back or changed): open,
-        and not in a closed review day."""
-        closed_days = ReviewDay.objects.filter(closed_at__isnull=False).values('day')
-        # In a closed day, one granted an edit, or edited and not reviewed again, can still move.
-        reopened = models.Q(edit_status=cls.EditStatus.GRANTED) | ~models.Q(review_status=cls.ReviewStatus.REVIEWED)
-        return models.Q(status__in=cls.OPEN_STATUSES) & (~models.Q(review_day__in=closed_days) | reopened)
+        and not reviewed, or granted an edit, or submitted today (it can still
+        be voided)."""
+        from django.utils import timezone
+
+        movable = (
+            ~models.Q(review_status=cls.ReviewStatus.REVIEWED)
+            | models.Q(edit_status=cls.EditStatus.GRANTED)
+            | models.Q(created_at__date=timezone.localdate())
+        )
+        return models.Q(status__in=cls.OPEN_STATUSES) & movable
 
     @property
     def excess_received(self):
@@ -584,8 +591,9 @@ class RequestEvent(CreatedAtModel):
 
 class ReviewDay(models.Model):
     """A day of the review, once something has happened to it: when Tourism
-    Accounts was told it was fully reviewed, and when they closed it. A closed
-    day's transactions can no longer be changed or cancelled."""
+    Accounts was told it was fully reviewed. `closed_at` and `closed_by` are
+    kept for days closed before closing was removed (2026-12-08); nothing reads
+    them any more."""
 
     day = models.DateField(primary_key=True)
     reviewed_notice_at = models.DateTimeField(null=True, blank=True)

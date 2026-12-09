@@ -730,12 +730,6 @@
       "get"
     ]
   },
-  "api/v1/service-requests/review-days/{}/close": {
-    "name": "service-request-review-day-close",
-    "methods": [
-      "post"
-    ]
-  },
   "api/v1/service-requests/review-days/{}/review": {
     "name": "service-request-review-day-all",
     "methods": [

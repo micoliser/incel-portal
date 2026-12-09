@@ -420,8 +420,6 @@ def approve(service_request, *, user, request=None):
         RequestEvent.objects.create(request=service_request, actor=user, action=RequestEvent.Action.APPROVED)
         _audit(service_request, AuditAction.SERVICE_REQUEST_APPROVED, request, user, stage='final', utilization=moved)
         notify(service_request, 'approved', actor=user)
-        if is_refund and service_request.refund.method == RefundDetails.Method.TRANSFER:
-            notify(service_request, 'refund_to_pay', actor=user)
         return service_request
 
 
@@ -460,31 +458,28 @@ def _decide_refusal(service_request, user):
 # The submitter's actions ---------------------------------------------------
 
 def can_cancel(user, service_request):
-    """The submitter, while it is open, not reviewed and its day not closed. A
-    refund only until the ED approves it (its money may already have moved)."""
+    """The submitter, while it is open and was never reviewed (one edited after
+    its review may already be in Accounts' export). A refund only until the ED approves it (its money may already have moved)."""
     if service_request.service == Service.REFUND and service_request.status in ServiceRequest.THROUGH_STATUSES:
         return False
     return (
         service_request.submitted_by_id == user.pk
         and service_request.status in ServiceRequest.OPEN_STATUSES
         and service_request.review_status != ServiceRequest.ReviewStatus.REVIEWED
-        and not review.is_closed(service_request.review_day)
+        and service_request.reviewed_at is None
     )
 
 
 def can_resubmit(user, service_request):
     """The submitter, after the reviewer asked for changes, or once granted an
-    edit after review (stage E; its day closed or not)."""
+    edit after review (stage E)."""
     if service_request.service == Service.REFUND:
         return refunds.can_change(user, service_request)
     if service_request.submitted_by_id != user.pk or service_request.status not in ServiceRequest.THROUGH_STATUSES:
         return False
     if service_request.edit_status == ServiceRequest.EditStatus.GRANTED:
         return service_request.edit_kind == ServiceRequest.EditKind.EDIT
-    return (
-        service_request.review_status == ServiceRequest.ReviewStatus.CHANGES_REQUESTED
-        and not review.locked_by_close(service_request)
-    )
+    return service_request.review_status == ServiceRequest.ReviewStatus.CHANGES_REQUESTED
 
 
 def cancel(service_request, *, user, reason, request=None):
@@ -496,11 +491,10 @@ def cancel(service_request, *, user, reason, request=None):
             raise Conflict(f'This request is {service_request.get_status_display().lower()} and cannot be cancelled.')
         if service_request.service == Service.REFUND and service_request.status in ServiceRequest.THROUGH_STATUSES:
             raise Conflict('This refund has been approved, so it can no longer be cancelled.')
-        review.refuse_if_day_closed(service_request)
-        if service_request.review_status == ServiceRequest.ReviewStatus.REVIEWED:
+        if service_request.review_status == ServiceRequest.ReviewStatus.REVIEWED or service_request.reviewed_at:
             raise Conflict(
                 'This transaction has been reviewed, so it can no longer be cancelled. '
-                'Ask the reviewer to reopen it if it needs to change.'
+                'Ask to edit it if it needs to change.'
             )
         moved = None
         if service_request.utilization_applied:
@@ -533,7 +527,6 @@ def can_void(user, service_request):
         and service_request.service != Service.REFUND
         and service_request.status in ServiceRequest.THROUGH_STATUSES
         and timezone.localdate(service_request.created_at) == review.today()
-        and not review.is_closed(service_request.review_day)
         and not refunds.live_refunds(service_request).exists()
     )
 
@@ -555,7 +548,6 @@ def void(service_request, *, user, reason, request=None):
             )
         if refunds.live_refunds(service_request).exists():
             raise Conflict('This transaction has a refund request. Cancel the refund before voiding it.')
-        review.refuse_if_day_closed(service_request)
         moved = None
         if service_request.utilization_applied:
             moved = _move_utilization(
@@ -588,7 +580,7 @@ MAX_COMMENT = 2000
 
 def comment(service_request, *, user, text, request=None):
     """A comment on the request's history, by anyone who can see it, at any
-    time (closed days included). It cannot be changed or removed. The
+    time. It cannot be changed or removed. The
     submitter and earlier commenters get an in-app notice."""
     event = RequestEvent.objects.create(
         request=service_request, actor=user, action=RequestEvent.Action.COMMENTED, note=text,
@@ -758,7 +750,6 @@ def resubmit(service_request, data, *, user, names, request=None):
         service_request = _locked(service_request)
         if service_request.submitted_by_id != user.pk:
             raise PermissionDenied('Only the person who submitted this request can change it.')
-        review._refuse_if_closed(service_request)
         if not can_resubmit(user, service_request):
             raise Conflict(
                 'This request can be changed only after the reviewer asks for changes, '
@@ -766,7 +757,6 @@ def resubmit(service_request, data, *, user, names, request=None):
             )
         # An edit after review (stage E): one round, then it is reviewed again.
         editing = service_request.edit_status == ServiceRequest.EditStatus.GRANTED
-        after_close = editing and review.is_closed(service_request.review_day)
         _check_unchangeable(service_request, data)
 
         service = service_request.service
@@ -821,7 +811,7 @@ def resubmit(service_request, data, *, user, names, request=None):
             service_request.edit_status = ServiceRequest.EditStatus.NONE
             service_request.edit_kind = ServiceRequest.EditKind.NONE
             service_request.edit_reason = ''
-            service_request.edited_after_close = service_request.edited_after_close or after_close
+            service_request.edited_after_review = True
         service_request.save()
 
         fresh = ServiceRequest.objects.select_related(
@@ -831,7 +821,6 @@ def resubmit(service_request, data, *, user, names, request=None):
         RequestEvent.objects.create(
             request=service_request, actor=user, changes=changes,
             action=RequestEvent.Action.EDITED if editing else RequestEvent.Action.RESUBMITTED,
-            note='Its day had been closed.' if after_close else '',
         )
         if pending:
             RequestEvent.objects.create(
@@ -847,15 +836,14 @@ def resubmit(service_request, data, *, user, names, request=None):
             AuditAction.SERVICE_REQUEST_EDITED if editing else AuditAction.SERVICE_REQUEST_RESUBMITTED,
             request, user, utilization=moves[-1] if moves else None, changes=changes,
             **({'given_back': moves[0]} if len(moves) > 1 else {}),
-            **({'after_close': after_close} if editing else {}),
         )
-        if editing and not after_close:
+        if editing:
             # Accounts may already have been told the day was done: they will be told again.
             ReviewDay.objects.filter(day=service_request.review_day).update(reviewed_notice_at=None)
         notify(service_request, 'approval_needed' if pending else ('edited' if editing else 'resubmitted'), actor=user)
-        if after_close:
-            # A closed day changed: Accounts, and everyone told when it was submitted, hear of it.
-            notify(service_request, 'edited_after_close', actor=user)
+        if editing:
+            # A reviewed transaction changed: Accounts, and everyone told when it went through, hear of it.
+            notify(service_request, 'edited_after_review', actor=user)
         return service_request
 
 
@@ -885,7 +873,7 @@ ASK = {
 
 
 def _may_ask(user, service_request):
-    """The submitter, once the transaction is reviewed (its day closed or not),
+    """The submitter, once the transaction is reviewed,
     with nothing else asked for or granted."""
     return (
         service_request.submitted_by_id == user.pk
@@ -1025,7 +1013,6 @@ def add_payment(service_request, data, *, user, request=None):
                 )
         except IntegrityError:
             raise ValidationError({'evidence': [EVIDENCE_IN_USE]})
-        after_close = review.is_closed(service_request.review_day)
         payments.refresh_balance(service_request, save=False)
         service_request.edit_status = ServiceRequest.EditStatus.NONE
         service_request.edit_kind = Kind.NONE
@@ -1042,11 +1029,10 @@ def add_payment(service_request, data, *, user, request=None):
             service_request, AuditAction.SERVICE_REQUEST_PAYMENT_ADDED, request, user,
             payment_id=str(payment.id), amount=f'{payment.amount:.2f}', currency=payment.currency,
             foreign_amount=f'{payment.foreign_amount:.2f}' if payment.foreign_amount is not None else None,
-            payment_status=service_request.payment_status, after_close=after_close,
+            payment_status=service_request.payment_status,
         )
-        if not after_close:
-            # Accounts may already have been told the day was done: they will be told again.
-            ReviewDay.objects.filter(day=service_request.review_day).update(reviewed_notice_at=None)
+        # Accounts may already have been told the day was done: they will be told again.
+        ReviewDay.objects.filter(day=service_request.review_day).update(reviewed_notice_at=None)
         notify(service_request, 'payment_added', actor=user, note=described)
         return service_request
 
@@ -1240,13 +1226,12 @@ EVENTS = {
     'cancelled': ('Request cancelled', 'service_request_cancelled'),
     'voided': ('Transaction voided', 'service_request_voided'),
     'changes_requested': ('Changes requested', 'service_request_changes_requested'),
-    'reopened': ('Reviewed transaction reopened', 'service_request_reopened'),
     'resubmitted': ('Changed and resubmitted', 'service_request_resubmitted'),
     'edit_requested': ('Edit requested', 'service_request_edit_requested'),
     'edit_granted': ('Edit granted', 'service_request_edit_decided'),
     'edit_declined': ('Edit declined', 'service_request_edit_decided'),
     'edited': ('Edited after review', 'service_request_edited'),
-    'edited_after_close': ('Closed day changed', 'service_request_edited'),
+    'edited_after_review': ('Reviewed transaction changed', 'service_request_edited'),
     'payment_requested': ('Payment to add', 'service_request_payment_requested'),
     'payment_granted': ('Payment granted', 'service_request_payment_decided'),
     'payment_declined': ('Payment declined', 'service_request_payment_decided'),
@@ -1260,7 +1245,7 @@ EVENTS = {
     'refund_to_pay': ('Refund to pay out', 'service_request_refund_to_pay'),
     'refund_paid_out': ('Refund paid out', 'service_request_refund_paid_out'),
     # Not about one request (review.py sends them with `tell`).
-    'day_reviewed': ('Day ready to close', 'service_request_day_reviewed'),
+    'day_reviewed': ('Day reviewed', 'service_request_day_reviewed'),
     'review_reminder': ('Transactions awaiting review', 'service_request_review_reminder'),
 }
 
@@ -1280,8 +1265,6 @@ def recipients(service_request, event):
 
     if event == 'changes_requested':
         return [person for person in submitter if person.is_active]
-    if event == 'reopened':
-        return review.accounts()
     if event in ('resubmitted', 'edit_requested', 'edited', 'payment_requested'):
         return [person for person in access.users_for(service, Audience.Purpose.REVIEW) if person.is_active]
     if event in ('edit_granted', 'edit_declined', 'payment_granted', 'payment_declined'):
@@ -1290,7 +1273,7 @@ def recipients(service_request, event):
         # Back to the reviewers for review, and Tourism Accounts.
         people = set(access.users_for(service, Audience.Purpose.REVIEW)) | set(review.accounts())
         return [person for person in people if person.is_active]
-    if event == 'edited_after_close':
+    if event == 'edited_after_review':
         # Tourism Accounts, and everyone told when it went through (the reviewers already were).
         people = stakeholders | approvers | (final_approvers if went_through_approval else set()) | set(review.accounts())
         return [person for person in people if person.is_active]
@@ -1331,11 +1314,6 @@ def _message(service_request, event, actor, note=''):
         'cancelled': f'{who} cancelled {service_request.reference}: {service_request.closed_reason}',
         'voided': f'{who} voided {service_request.reference} (same day, no charge): {service_request.closed_reason}',
         'changes_requested': f'{who} asked for changes to {service_request.reference}: {service_request.review_note}',
-        'reopened': (
-            f'{who} reopened {service_request.reference} of {_day(service_request.review_day)}, which had been '
-            f'reviewed, for changes: {service_request.review_note}. The day cannot be closed until it is reviewed again.'
-            if service_request.review_day else ''
-        ),
         'resubmitted': f'{who} changed {service_request.reference} as asked and resubmitted it for review.',
         'edit_requested': (
             f'{who} asks to edit {service_request.reference}, which has been reviewed: {service_request.edit_reason}. '
@@ -1354,8 +1332,8 @@ def _message(service_request, event, actor, note=''):
             f'{who} added a payment of {note} to {service_request.reference}. {_balance_text(service_request)} '
             'It needs reviewing again.'
         ),
-        'edited_after_close': (
-            f'{who} edited {service_request.reference} of {day} after Tourism Accounts closed the day. '
+        'edited_after_review': (
+            f'{who} edited {service_request.reference} of {day} after its review. '
             'The head of Operations reviews it again.'
         ),
     }[event]

@@ -1,7 +1,7 @@
 """Stage E of the team review of 2026-12-07: editing a reviewed transaction.
 The submitter asks with a reason, the head of Operations grants or declines,
-a grant allows one round of changes, then it is reviewed again. A closed day
-stays closed for everything else."""
+a grant allows one round of changes, then it is reviewed again, and Tourism
+Accounts and everyone told when it went through hear of it."""
 
 from decimal import Decimal
 
@@ -19,10 +19,6 @@ class EditTestBase(ReviewTestBase):
         response = self.post(f'{created["id"]}/review', user=self.ops_head)
         self.assertEqual(response.status_code, 200, response.data)
         return response.data
-
-    def close(self, day=PAST):
-        response = self.post(f'review-days/{day}/close', user=self.accountant)
-        self.assertEqual(response.status_code, 200, response.data)
 
     def ask(self, request_id, reason='The client changed the passenger name'):
         return self.post(f'{request_id}/request-edit', {'reason': reason}, user=self.agent)
@@ -54,11 +50,6 @@ class AskingTests(EditTestBase):
         self.as_user(self.ops_head)
         listed = self.client.get('/api/v1/service-requests', {'edit_status': 'requested'}).data['results']
         self.assertEqual([row['id'] for row in listed], [reviewed['id']])
-
-    def test_also_on_a_closed_day(self):
-        reviewed = self.reviewed(self.ticket())
-        self.close()
-        self.assertEqual(self.ask(reviewed['id']).status_code, 200)
 
 
 class DecidingTests(EditTestBase):
@@ -94,7 +85,7 @@ class DecidingTests(EditTestBase):
 
 
 class EditingTests(EditTestBase):
-    def test_an_edit_on_an_open_day_goes_back_for_review(self):
+    def test_an_edit_goes_back_for_review(self):
         reviewed = self.reviewed(self.ticket())
         ReviewDay.objects.filter(day=PAST).update(reviewed_notice_at='2026-01-01T00:00:00Z')
         self.ask(reviewed['id'])
@@ -103,23 +94,22 @@ class EditingTests(EditTestBase):
         response = self.post(f'{reviewed["id"]}/resubmit', changed, user=self.agent)
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual((response.data['review_status'], response.data['edit_status']), ('awaiting', ''))
-        self.assertFalse(response.data['edited_after_close'])
+        self.assertTrue(response.data['edited_after_review'])
         event = RequestEvent.objects.get(request_id=reviewed['id'], action='edited')
         self.assertIn(['Selling price', '149,300.00', '150,000.00'], event.changes)
         self.assertTrue(AuditLog.objects.filter(action='SERVICE_REQUEST_EDITED').exists())
-        self.assertEqual(self.told('service_request_edited'), {'head@example.com'})
+        self.assertTrue({'head@example.com', 'acc@example.com'} <= self.told('service_request_edited'))
         # Accounts will be told again once the day is fully reviewed.
         self.assertIsNone(ReviewDay.objects.get(day=PAST).reviewed_notice_at)
         # One round: it cannot be changed again without asking.
         self.assertEqual(self.post(f'{reviewed["id"]}/resubmit', changed, user=self.agent).status_code, 409)
         self.assertEqual(self.post(f'{reviewed["id"]}/review', user=self.ops_head).status_code, 200)
 
-    def test_an_edit_after_the_day_closed(self):
+    def test_an_edit_tells_everyone_told_when_it_went_through(self):
         reviewed = self.reviewed(self.credit_ticket(selling_price='100000', cost_price='90000'))
         other = self.reviewed(self.ticket(pnr='OTHER1', evidence=self.evidence(key='o.pdf')))
-        self.close()
         self.ask(reviewed['id'])
-        # Granted: that transaction alone opens; the rest of the closed day stays locked.
+        # Granted: that transaction alone opens; the rest of the day stays reviewed.
         self.grant(reviewed['id'])
         self.assertEqual(self.post(f'{other["id"]}/request-change', {'reason': 'x'}, user=self.ops_head).status_code, 409)
 
@@ -127,29 +117,28 @@ class EditingTests(EditTestBase):
             f'{reviewed["id"]}/resubmit', self.credit_ticket(selling_price='120000', cost_price='90000'), user=self.agent,
         )
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertTrue(response.data['edited_after_close'])
+        self.assertTrue(response.data['edited_after_review'])
         self.assertEqual(response.data['review_status'], 'awaiting')
         self.client_ngn.refresh_from_db()
         self.assertEqual(self.client_ngn.credit_utilization, Decimal('320000.00'))  # 100,000 back, 120,000 charged
-        self.assertEqual(RequestEvent.objects.get(request_id=reviewed['id'], action='edited').note, 'Its day had been closed.')
-        # Accounts and everyone told when it went through hear the closed day changed.
+        self.assertIn('after its review', Notification.objects.get(recipient__email='acc@example.com', notification_type='service_request_edited').body)
+        # Accounts and everyone told when it went through hear it changed.
         told = self.told('service_request_edited')
         self.assertTrue({'acc@example.com', 'ctl@example.com', 'tm@example.com', 'head@example.com'} <= told)
         self.assertNotIn('agent@example.com', told)  # the one who edited it
 
-        # The reviewer reviews it again, though the day is closed; cancelling stays closed off.
+        # The reviewer reviews it again; cancelling stays closed off.
         detail = self.get(reviewed['id'], self.ops_head)
         self.assertTrue(detail['allowed']['review'])
         self.assertFalse(self.get(reviewed['id'], self.agent)['allowed']['cancel'])
         self.assertEqual(self.post(f'{reviewed["id"]}/cancel', {'reason': 'x'}, user=self.agent).status_code, 409)
         self.assertEqual(self.post(f'{reviewed["id"]}/review', user=self.ops_head).status_code, 200)
-        # Reviewed again: locked by the close once more.
+        # Reviewed again: locked once more.
         self.assertFalse(self.get(reviewed['id'], self.ops_head)['allowed']['request_change'])
         self.assertTrue(self.get(reviewed['id'], self.agent)['allowed']['request_edit'])
 
     def test_an_edit_over_the_limit_needs_the_approvals_again(self):
         reviewed = self.reviewed(self.credit_ticket(selling_price='100000', cost_price='90000'))
-        self.close()
         self.ask(reviewed['id'])
         self.grant(reviewed['id'])
         response = self.post(
@@ -163,12 +152,11 @@ class EditingTests(EditTestBase):
 
 
 class ExportTests(ExportTestBase):
-    def test_edited_after_close_column(self):
+    def test_edited_after_review_column(self):
         kept, edited = (self.submit(self.ticket(pnr=pnr, evidence=self.evidence(key=f'{pnr}.pdf'))).data for pnr in ('KEPT01', 'EDIT02'))
         for created in (kept, edited):
             self.move_to(created['id'], PAST)
             self.post(f'{created["id"]}/review', user=self.ops_head)
-        self.assertEqual(self.post(f'review-days/{PAST}/close', user=self.accountant).status_code, 200)
         self.post(f'{edited["id"]}/request-edit', {'reason': 'Wrong fare'}, user=self.agent)
         self.post(f'{edited["id"]}/grant-edit', user=self.ops_head)
         response = self.post(
@@ -179,5 +167,5 @@ class ExportTests(ExportTestBase):
         self.assertEqual(response.status_code, 200, response.data)
         self.post(f'{edited["id"]}/review', user=self.ops_head)
         rows = {row['Reference']: row for row in self.records(self.workbook(self.export(start=str(PAST)))['Transactions'])}
-        self.assertEqual(rows[kept['reference']]['Edited after close'], 'No')
-        self.assertEqual(rows[edited['reference']]['Edited after close'], 'Yes')
+        self.assertEqual(rows[kept['reference']]['Edited after review'], 'No')
+        self.assertEqual(rows[edited['reference']]['Edited after review'], 'Yes')

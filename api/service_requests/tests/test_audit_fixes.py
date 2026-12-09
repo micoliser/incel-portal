@@ -251,7 +251,7 @@ class SetupCheckTests(RequestTestBase):
     def test_passes_when_everyone_is_there(self):
         out = io.StringIO()
         call_command('check_service_requests_setup', stdout=out)
-        self.assertIn('Every service has people to submit, approve, review and close days.', out.getvalue())
+        self.assertIn('Every service has people to submit, approve and review.', out.getvalue())
 
     def test_fails_without_final_approvers(self):
         Audience.objects.filter(service='visa', purpose='final_approval').delete()

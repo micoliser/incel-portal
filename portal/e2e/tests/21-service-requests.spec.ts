@@ -282,6 +282,12 @@ test.describe("service requests for a submitter", () => {
       "[TICKET] Client: [AFRIWINGS_STELLA CHIZENA ENOCK | Amount: ₦149,300]",
     );
     await expect(body.getByText(/^TKT-\d{4}-\d{5}$/)).toBeVisible();
+    // The reference can be copied.
+    const reference = ((await body.getByText(/^TKT-\d{4}-\d{5}$/).textContent()) ?? "").trim();
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await body.getByRole("button", { name: `Copy ${reference}` }).click();
+    await expectToast(page, `${reference} copied.`);
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(reference);
     await expect(body.getByText("Submitted", { exact: true })).toBeVisible();
     await expect(body.getByText("₦3,000.00")).toBeVisible();
     await expect(body.getByRole("button", { name: "receipt.pdf" })).toBeVisible();
@@ -596,37 +602,74 @@ test.describe("part payments", () => {
 test.describe("refunds", () => {
   test.use({ role: "peer" });
 
+  test("Refund is a service on the first step, and another service can still be picked from it", async ({ page }) => {
+    await page.goto("/service-requests/requests/new");
+    await expectStep(page, "Service");
+    await main(page).getByRole("radio", { name: /^Refund/ }).click();
+    await expectStep(page, "Transaction");
+    await expect(main(page).getByRole("heading", { level: 1, name: "New refund request" })).toBeVisible();
+    await expect(continueButton(page)).toBeDisabled();
+    await main(page).getByRole("button", { name: "Back" }).click();
+    await expectStep(page, "Service");
+    await expect(main(page).getByRole("radio", { name: /^Refund/ })).toHaveAttribute("aria-checked", "true");
+    await main(page).getByRole("radio", { name: /^Visa/ }).click();
+    await expectStep(page, "Payment type");
+    await expect(main(page).getByRole("heading", { level: 1, name: "New service request" })).toBeVisible();
+  });
+
   test("a transfer refund: first approval, Internal Control, the ED, then Accounts pays it out", async ({ page, browser }) => {
     await submitCash(page, { pnr: uniquePnr(), selling: "50000", cost: "45000" });
     const originalUrl = page.url();
     const body = main(page);
 
     // The form starts from the transaction, with what can be refunded.
+    // "Request a refund" opens the refund wizard with the transaction picked.
     await body.getByRole("link", { name: "Request a refund" }).click();
-    await expect(page).toHaveURL(/\/service-requests\/refunds\/new\?from=/);
+    await expect(page).toHaveURL(/\/service-requests\/requests\/new\?refund_of=/);
+    await expectStep(page, "Transaction");
     await expect(body.getByText("Can still be refunded")).toBeVisible();
     await expect(body.getByText("₦50,000.00").first()).toBeVisible();
+    await continueButton(page).click();
+    await expectStep(page, "Refund details");
     await expect(field(body, "Payee name")).toHaveValue("AFRIWINGS");
-    await body.getByRole("button", { name: "Send for approval" }).click();
-    await expect(body.getByText("Enter the amount to refund.")).toBeVisible();
+    await continueButton(page).click();
+    await expect(body.getByText("Say why the client is refunded.")).toBeVisible();
     await expect(body.getByText("Say whether the client approved this refund.")).toBeVisible();
-    await expect(body.getByText("Enter the 10-digit account number.")).toBeVisible();
-    await expect(body.getByText("Attach the supporting document (an image or a PDF).")).toBeVisible();
-
-    // More than was paid is refused by the server, before anything is uploaded.
-    await field(body, "Amount to refund").fill("60000");
     await field(body, "Reason").fill("Flight cancelled by the client.");
     await body.getByRole("radio", { name: "Yes" }).click();
+    await continueButton(page).click();
+    await expectStep(page, "Amount");
+    await continueButton(page).click();
+    await expect(body.getByText("Enter the amount to refund.")).toBeVisible();
+    await field(body, "Amount to refund").fill("60000");
+    await continueButton(page).click();
+    await expectStep(page, "Refund method");
+    await continueButton(page).click();
+    await expect(body.getByText("Enter the 10-digit account number.")).toBeVisible();
     await field(body, "Bank").fill("GTBank");
     await field(body, "Account number").fill("0123456789");
     await field(body, "Account name").fill("Afriwings Ltd");
+    await continueButton(page).click();
+    await expectStep(page, "Supporting document");
+    await continueButton(page).click();
+    await expect(body.getByText("Attach the supporting document (an image or a PDF).")).toBeVisible();
     const before = uploads.length;
     await page.locator("#ticket-evidence").setInputFiles(PDF);
-    await body.getByRole("button", { name: "Send for approval" }).click();
+    await continueButton(page).click();
+    await expectStep(page, "Review & submit");
+    expect(uploads.length).toBe(before); // choosing the file uploads nothing
+
+    // More than was paid is refused by the server, before anything is uploaded: back to the Amount step.
+    await body.getByRole("button", { name: "Submit for approval" }).click();
+    await expectStep(page, "Amount");
     await expect(body.getByText(/more than the client paid/)).toBeVisible();
     expect(uploads.length).toBe(before);
     await field(body, "Amount to refund").fill("20000");
-    await body.getByRole("button", { name: "Send for approval" }).click();
+    for (const label of ["Refund method", "Supporting document", "Review & submit"]) {
+      await continueButton(page).click();
+      await expectStep(page, label);
+    }
+    await body.getByRole("button", { name: "Submit for approval" }).click();
     await expect(page).toHaveURL(/\/service-requests\/requests\/[0-9a-f-]{36}$/);
     expect(uploads.length).toBe(before + 1);
     const url = page.url();
@@ -659,10 +702,21 @@ test.describe("refunds", () => {
     await director.goto(url);
     await main(director).getByRole("button", { name: "Give final approval" }).click();
     const finalDialog = director.getByRole("dialog", { name: "Give the final approval?" });
-    await expect(finalDialog).toContainText("Tourism Accounts is then asked to transfer ₦20,000.00 to Afriwings Ltd");
+    await expect(finalDialog).toContainText(
+      "Once the head of Operations reviews it, Tourism Accounts is asked to transfer ₦20,000.00 to Afriwings Ltd",
+    );
     await finalDialog.getByRole("button", { name: "Give final approval" }).click();
-    await expect(main(director).getByText("Approved: waiting to be paid out")).toBeVisible();
+    await expect(main(director).getByText("Approved: waiting for the review")).toBeVisible();
     await director.close();
+
+    // Reviewed first; only then is it paid out.
+    const reviewer = await pageAs(browser, "supervisor");
+    await reviewer.goto(url);
+    await expect(main(reviewer).getByRole("button", { name: "Mark paid out" })).toHaveCount(0);
+    await main(reviewer).getByRole("button", { name: "Mark reviewed" }).click();
+    await expectToast(reviewer, "Marked reviewed.");
+    await expect(main(reviewer).getByText("Reviewed: waiting to be paid out")).toBeVisible();
+    await reviewer.close();
 
     const accounts = await pageAs(browser, "warehouse");
     await fakeStorage(accounts);
@@ -832,7 +886,8 @@ test.describe("visa, hotel and other service requests", () => {
     await page.goto("/service-requests/requests/new");
     await expectStep(page, "Service");
     const services = main(page).getByRole("radiogroup", { name: "Service" });
-    await expect(services.getByRole("radio")).toHaveCount(5);
+    // Ticket, visa, hotel, other service, travel package and refund.
+    await expect(services.getByRole("radio")).toHaveCount(6);
     await services.getByRole("radio", { name: /^Hotel booking/ }).click();
     await expectStep(page, "Payment type");
     // Only tickets have the affiliate version.
@@ -1140,7 +1195,7 @@ test.describe("the daily review", () => {
     await accounts.context().close();
   });
 
-  test("the reviewer reviews a past day at once, then Tourism Accounts closes it", async ({ browser }) => {
+  test("the reviewer reviews a past day at once, and Tourism Accounts sees it reviewed", async ({ browser }) => {
     const day = lagosDay(3);
     const reviewer = await pageAs(browser, "supervisor");
     await reviewer.goto(`/service-requests/review?day=${day}`);
@@ -1158,15 +1213,10 @@ test.describe("the daily review", () => {
     await accounts.goto(`/service-requests/review?day=${day}`);
     const body = main(accounts);
     await expect(body.getByText("E2EDAY1")).toBeVisible();
-    await body.getByRole("button", { name: "Close day" }).click();
-    await accounts.getByRole("dialog", { name: "Close this day" }).getByRole("button", { name: "Close day" }).click();
-    await expectToast(accounts, /is closed/);
-    await expect(body.getByText(`Closed by ${USERS.warehouse.name}`, { exact: false })).toBeVisible();
+    await expect(body.getByText("All reviewed").first()).toBeVisible();
+    // Days are no longer closed: the review is the lock.
     await expect(body.getByRole("button", { name: "Close day" })).toHaveCount(0);
-
-    // Today cannot be closed yet.
-    await accounts.goto(`/service-requests/review?day=${lagosDay(0)}`);
-    await expect(body.getByRole("button", { name: "Close day" })).toHaveCount(0);
+    await expect(body.getByRole("button", { name: /^Review all/ })).toHaveCount(0);
     await accounts.context().close();
   });
 

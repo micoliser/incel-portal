@@ -1,12 +1,12 @@
 """The reviewed transactions of one day or a range of days, as an .xlsx workbook
 for Tourism Accounts and Internal Control (audit and reconciliation).
 
-Agreed at the team review of 2026-12-07: reviewed transactions only (whether or
-not their day is closed, with a "Day closed" column), up to 31 days, three
+Agreed at the team review of 2026-12-07: reviewed transactions only, up to 31 days, three
 sheets (Transactions, Package components, Summary), payment evidence by file
 name only. Since added: Voided (stage D), Later payments (stage F) and Refunds
 (stage G) sheets; refunds are left out of the transaction totals. Each export is
-recorded in the audit log (views_api.py).
+recorded in the audit log (views_api.py). Closing days was removed on
+2026-12-08: "Edited after review" marks a transaction changed after its review.
 """
 
 import io
@@ -20,7 +20,7 @@ from django.utils import timezone
 from common.users import display_name
 
 from . import access
-from .models import ApprovalDecision, Audience, RequestEvent, RequestPayment, ReviewDay, Service, ServiceRequest
+from .models import ApprovalDecision, Audience, RequestEvent, RequestPayment, Service, ServiceRequest
 from . import refunds as refund_rules
 from .services import component_summary
 
@@ -159,8 +159,7 @@ def _latest(service_request, stage):
     return found
 
 
-def refund_columns(closed_days):
-    closed = _closed(closed_days)
+def refund_columns():
     first = lambda sr: _latest(sr, 'first')  # noqa: E731
     control = lambda sr: _latest(sr, 'recommend')  # noqa: E731
     final = lambda sr: _latest(sr, 'final')  # noqa: E731
@@ -172,7 +171,6 @@ def refund_columns(closed_days):
         ('Status', lambda sr: sr.get_status_display(), 'text'),
         ('Reviewed by', lambda sr: _name(sr.reviewed_by), 'text'),
         ('Reviewed at', lambda sr: _local(sr.reviewed_at), 'datetime'),
-        ('Day closed', lambda sr: _yes(closed(sr)), 'text'),
         ('Refund of', lambda sr: original(sr).reference, 'text'),
         ('Service refunded', lambda sr: original(sr).get_service_display(), 'text'),
         ('Related PNR', lambda sr: refund_rules.related_pnr(original(sr)), 'text'),
@@ -217,14 +215,14 @@ def refund_columns(closed_days):
     ]
 
 
-def voided_columns(closed_days):
+def voided_columns():
     def event(sr):
         return sr.void_events[0] if sr.void_events else None
     return [
         ('Voided by', lambda sr: _name(event(sr).actor) if event(sr) else '', 'text'),
         ('Voided at', lambda sr: _local(event(sr).created_at) if event(sr) else None, 'datetime'),
         ('Why it was voided', lambda sr: sr.closed_reason, 'text'),
-        *transaction_columns(closed_days),
+        *transaction_columns(),
     ]
 
 
@@ -334,15 +332,8 @@ def payment_columns():
     ]
 
 
-def _closed(closed_days):
-    def read(service_request):
-        return closed_days.get(service_request.review_day)
-    return read
-
-
 # (header, value of a request, format): format is 'text', 'money', 'rate', 'date', 'datetime' or 'int'.
-def transaction_columns(closed_days):
-    closed = _closed(closed_days)
+def transaction_columns():
     first = lambda sr: _approval(sr, 'first')  # noqa: E731
     final = lambda sr: _approval(sr, 'final')  # noqa: E731
     return [
@@ -354,10 +345,7 @@ def transaction_columns(closed_days):
         ('Status', lambda sr: sr.get_status_display(), 'text'),
         ('Reviewed by', lambda sr: _name(sr.reviewed_by), 'text'),
         ('Reviewed at', lambda sr: _local(sr.reviewed_at), 'datetime'),
-        ('Day closed', lambda sr: _yes(closed(sr)), 'text'),
-        ('Day closed by', lambda sr: _name(closed(sr).closed_by) if closed(sr) else '', 'text'),
-        ('Day closed at', lambda sr: _local(closed(sr).closed_at) if closed(sr) else None, 'datetime'),
-        ('Edited after close', lambda sr: _yes(sr.edited_after_close), 'text'),
+        ('Edited after review', lambda sr: _yes(sr.edited_after_review), 'text'),
         # Party.
         ('Payment', lambda sr: sr.get_payment_type_display(), 'text'),
         ('Client or affiliate', lambda sr: sr.get_party_type_display(), 'text'),
@@ -578,7 +566,7 @@ def _rows(sheet, row, header, lines, kinds):
     return row + 1
 
 
-def _summary(sheet, *, start, end, items, excluded, closed_days, user, exported_at, voided_count=0, later=(), refunded=()):
+def _summary(sheet, *, start, end, items, excluded, user, exported_at, voided_count=0, later=(), refunded=()):
     days = [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
     row = _heading(sheet, 1, 'Reviewed service request transactions')
     for label, value, kind in (
@@ -602,14 +590,9 @@ def _summary(sheet, *, start, end, items, excluded, closed_days, user, exported_
         per_day[item.review_day] += 1
     row = _heading(sheet, row, 'Days')
     row = _rows(
-        sheet, row, ['Day', 'Transactions', 'Day closed', 'Closed by', 'Closed at'],
-        [
-            [day, per_day[day], _yes(closed_days.get(day)),
-             _name(closed_days[day].closed_by) if day in closed_days else '',
-             _local(closed_days[day].closed_at) if day in closed_days else None]
-            for day in days
-        ],
-        ['date', 'int', 'text', 'text', 'datetime'],
+        sheet, row, ['Day', 'Transactions'],
+        [[day, per_day[day]] for day in days],
+        ['date', 'int'],
     )
 
     def totals(key):
@@ -688,11 +671,6 @@ def build(start, end, *, user, services, exported_at=None):
 
     exported_at = exported_at or timezone.now()
     items = list(transactions(start, end, services))
-    closed_days = {
-        record.day: record
-        for record in ReviewDay.objects.filter(day__gte=start, day__lte=end, closed_at__isnull=False)
-        .select_related('closed_by')
-    }
     components = []
     for item in items:
         if item.service == Service.PACKAGE:
@@ -703,19 +681,19 @@ def build(start, end, *, user, services, exported_at=None):
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = 'Transactions'
-    _table(sheet, transaction_columns(closed_days), items)
+    _table(sheet, transaction_columns(), items)
     _table(workbook.create_sheet('Package components'), component_columns(), components)
     void_items = list(voided(start, end, services))
     later = list(later_payments(start, end, services))
     refunded = list(refunds(start, end, services))
     _summary(
         workbook.create_sheet('Summary'), start=start, end=end, items=items,
-        excluded=left_out(start, end, services), closed_days=closed_days, user=user, exported_at=exported_at,
+        excluded=left_out(start, end, services), user=user, exported_at=exported_at,
         voided_count=len(void_items), later=later, refunded=refunded,
     )
-    _table(workbook.create_sheet('Voided'), voided_columns(closed_days), void_items)
+    _table(workbook.create_sheet('Voided'), voided_columns(), void_items)
     _table(workbook.create_sheet('Later payments'), payment_columns(), later)
-    _table(workbook.create_sheet('Refunds'), refund_columns(closed_days), refunded)
+    _table(workbook.create_sheet('Refunds'), refund_columns(), refunded)
     output = io.BytesIO()
     workbook.save(output)
     return output.getvalue(), len(items)

@@ -7,12 +7,12 @@ Django admin:
     python manage.py check_service_requests_setup --people   # and their names
 
 Exits with an error when a service has nobody active who can submit, give the
-first approval, give the final approval, review the day's transactions,
-close the day, or (refunds) recommend them as Internal Control: such a service cannot be used, its over-limit credit requests
-would wait for approval forever, or its days could never be closed. Anything that
-only makes it less useful (nobody notified, an audience naming an inactive
-unit, a unit with no supervisor, nobody to export the
-transactions) is a warning.
+first approval, give the final approval or review the day's transactions, or
+(refunds) recommend them as Internal Control or pay them out as Tourism
+Accounts: such a service cannot be used, or its requests would wait forever.
+Anything that only makes it less useful (nobody notified, nobody in Tourism
+Accounts for another service, an audience naming an inactive unit, a unit with
+no supervisor, nobody to export the transactions) is a warning.
 """
 
 from django.core.management.base import BaseCommand, CommandError
@@ -24,8 +24,10 @@ from service_requests.models import Audience, Service
 
 REQUIRED = (
     Audience.Purpose.SUBMIT, Audience.Purpose.FIRST_APPROVAL, Audience.Purpose.FINAL_APPROVAL,
-    Audience.Purpose.REVIEW, Audience.Purpose.CLOSE_DAY,
+    Audience.Purpose.REVIEW,
 )
+# Needed by refunds only: Internal Control recommends them, Tourism Accounts pays them out.
+REFUND_ONLY = (Audience.Purpose.RECOMMEND, Audience.Purpose.ACCOUNTS)
 
 
 def describe(audience):
@@ -73,7 +75,7 @@ class Command(BaseCommand):
                 people = list(users_for(service, purpose).order_by('first_name', 'last_name', 'email'))
                 purpose_label = Audience.Purpose(purpose).label
                 line = f'  {purpose_label}: {len(people)} active {"person" if len(people) == 1 else "people"}'
-                required = purpose in REQUIRED or (purpose == Audience.Purpose.RECOMMEND and service == Service.REFUND)
+                required = purpose in REQUIRED or (purpose in REFUND_ONLY and service == Service.REFUND)
                 if not people and required:
                     self.stdout.write(self.style.ERROR(line))
                     errors.append(f'{label}: nobody active for "{purpose_label}".')
@@ -119,4 +121,4 @@ class Command(BaseCommand):
                 f'{len(errors)} problem{"s" if len(errors) != 1 else ""}: add the missing audiences in Django admin '
                 '(Service requests > Audiences) or fix the organization records, then run this again.'
             )
-        self.stdout.write(self.style.SUCCESS('\nEvery service has people to submit, approve, review and close days.'))
+        self.stdout.write(self.style.SUCCESS('\nEvery service has people to submit, approve and review.'))

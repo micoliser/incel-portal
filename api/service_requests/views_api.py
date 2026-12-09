@@ -472,16 +472,6 @@ class ReviewDayAllView(APIView):
         return Response({'reviewed': count})
 
 
-class ReviewDayCloseView(APIView):
-    permission_classes = [IsAuthenticated, CanSeeReview]
-
-    def post(self, request, day):
-        day = _day(day)
-        review.close_day(day, user=request.user, request=request)
-        rows = review.day_summaries().filter(review_day=day)
-        return Response(ReviewDaySerializer(review.describe_days(rows, request.user)[0]).data)
-
-
 class CanExport(BasePermission):
     message = 'Only Tourism Accounts and Internal Control export transactions.'
 

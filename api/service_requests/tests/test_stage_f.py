@@ -158,16 +158,17 @@ class LaterPaymentTests(PartPaymentTestBase):
         self.post(f'{reviewed["id"]}/review', user=self.ops_head)
         self.assertFalse(self.get(reviewed['id'], self.agent)['allowed']['request_payment'])
 
-    def test_on_a_closed_day(self):
+    def test_a_payment_is_reviewed_again_but_is_not_an_edit(self):
         reviewed = self.reviewed(self.part_paid())
-        ReviewDay.objects.update_or_create(day=PAST, defaults={'closed_at': '2026-01-01T00:00:00Z', 'closed_by': self.accountant})
+        ReviewDay.objects.update_or_create(day=PAST, defaults={'reviewed_notice_at': '2026-01-01T00:00:00Z'})
         self.granted(reviewed['id'])
         response = self.post(f'{reviewed["id"]}/payments', self.payment(), user=self.agent)
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data['payment_status'], 'paid')
-        # Reviewable again though its day is closed; it does not count as an edit.
+        # Reviewable again; it does not count as an edit. Accounts will be told the day is done again.
         self.assertTrue(self.get(reviewed['id'], self.ops_head)['allowed']['review'])
-        self.assertFalse(response.data['edited_after_close'])
+        self.assertFalse(response.data['edited_after_review'])
+        self.assertIsNone(ReviewDay.objects.get(day=PAST).reviewed_notice_at)
         self.assertEqual(self.post(f'{reviewed["id"]}/review', user=self.ops_head).status_code, 200)
 
     def test_the_proof_is_the_submitters_and_used_once(self):

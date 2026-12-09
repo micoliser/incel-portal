@@ -19,7 +19,6 @@ export type Me = {
   /** The daily review page: reviewers, Tourism Accounts and executives. */
   can_see_review?: boolean;
   can_review_requests?: boolean;
-  can_close_days?: boolean;
   can_export_requests?: boolean;
 };
 

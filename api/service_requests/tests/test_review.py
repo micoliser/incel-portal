@@ -161,8 +161,6 @@ class ChangeRequestTests(ReviewTestBase):
         self.client_ngn.refresh_from_db()
         self.assertEqual(self.client_ngn.credit_utilization, Decimal('200000.00'))  # old given back, new not yet charged
         self.assertIn('saleshead@example.com', self.told('service_request_approval_needed'))
-        # The day cannot close while it waits.
-        self.assertEqual(self.post(f'review-days/{PAST}/close', user=self.accountant).status_code, 409)
         self.post(f'{created["id"]}/approve', user=self.manager)
         response = self.post(f'{created["id"]}/approve', user=self.ed)
         self.assertEqual((response.data['review_status'], response.data['review_day']), ('awaiting', str(PAST)))
@@ -181,14 +179,17 @@ class ChangeRequestTests(ReviewTestBase):
         changes = RequestEvent.objects.get(request_id=created['id'], action='resubmitted').changes
         self.assertEqual([row[0] for row in changes], ['Hotel 2'])
 
-    def test_reopening_a_reviewed_transaction_tells_accounts(self):
+    def test_a_reviewed_transaction_is_not_sent_back(self):
         created = self.submit(self.ticket()).data
         self.post(f'{created["id"]}/review', user=self.ops_head)
+        self.assertFalse(self.get(created['id'], self.ops_head)['allowed']['request_change'])
         response = self.post(f'{created["id"]}/request-change', {'reason': 'Wrong PNR'})
-        self.assertEqual(response.data['review_status'], 'changes_requested')
-        self.assertIsNotNone(response.data['reviewed_at'])  # kept, so reviewed-only viewers still see it
-        self.assertEqual(self.told('service_request_reopened'), {'acc@example.com'})
-        self.assertEqual(RequestEvent.objects.filter(request_id=created['id'], action='reopened').count(), 1)
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('ask to edit', str(response.data))
+        # Nor cancelled by its submitter: an edit after review is the way.
+        response = self.post(f'{created["id"]}/cancel', {'reason': 'x'}, user=self.agent)
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('Ask to edit', str(response.data))
 
 
 class DayTests(ReviewTestBase):
@@ -205,7 +206,7 @@ class DayTests(ReviewTestBase):
         days = self.client.get(f'{BASE}/review-days').data['results']
         self.assertEqual(len(days), 1)
         self.assertEqual((days[0]['day'], days[0]['total'], days[0]['awaiting'], days[0]['can_review_all']), (str(PAST), 2, 2, 2))
-        self.assertFalse(days[0]['can_close'])
+        self.assertNotIn('can_close', days[0])
         # The count confirmed must still be right.
         response = self.post(f'review-days/{PAST}/review', {'count': 1})
         self.assertEqual(response.status_code, 409)
@@ -217,38 +218,16 @@ class DayTests(ReviewTestBase):
         self.assertEqual(self.told('service_request_day_reviewed'), {'acc@example.com'})
         self.assertFalse(review.tell_accounts_if_reviewed(PAST))
 
-    def test_closing_a_day(self):
-        first, second = self.two_in_the_past()
-        self.post(f'{first["id"]}/review', user=self.ops_head)
-        # Only Tourism Accounts closes, and only a fully reviewed day.
-        self.assertEqual(self.post(f'review-days/{PAST}/close', user=self.ops_head).status_code, 403)
+    def test_days_cannot_be_closed_any_more(self):
+        self.two_in_the_past()
         response = self.post(f'review-days/{PAST}/close', user=self.accountant)
-        self.assertEqual(response.status_code, 409)
-        self.assertIn('1 transaction is not reviewed', str(response.data))
-        self.post(f'{second["id"]}/review', user=self.ops_head)
-        self.as_user(self.accountant)
-        days = self.client.get(f'{BASE}/review-days').data['results']
-        self.assertTrue(days[0]['can_close'])
-        response = self.post(f'review-days/{PAST}/close')
-        self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data['closed_by']['id'], self.accountant.id)
-        self.assertEqual(self.post(f'review-days/{PAST}/close').status_code, 409)
-        self.assertTrue(AuditLog.objects.filter(action='SERVICE_REQUESTS_DAY_CLOSED').exists())
+        self.assertEqual(response.status_code, 404)
+        detail = self.get(ServiceRequest.objects.first().pk, self.ops_head)
+        self.assertNotIn('day_closed', detail)
 
-        # Closed: nothing can change any more.
-        detail = self.get(first['id'], self.ops_head)
-        self.assertTrue(detail['day_closed'])
-        self.assertFalse(detail['allowed']['request_change'])
-        self.assertEqual(self.post(f'{first["id"]}/request-change', {'reason': 'x'}).status_code, 409)
-        self.assertEqual(self.post(f'{first["id"]}/cancel', {'reason': 'x'}, user=self.agent).status_code, 409)
-
-    def test_today_cannot_be_closed(self):
+    def test_accounts_are_not_told_of_today(self):
         created = self.submit(self.ticket()).data
         self.post(f'{created["id"]}/review', user=self.ops_head)
-        response = self.post(f'review-days/{timezone.localdate()}/close', user=self.accountant)
-        self.assertEqual(response.status_code, 400)
-        self.assertIn('once it is over', str(response.data))
-        # And Accounts is not told about a day still under way.
         self.assertEqual(self.told('service_request_day_reviewed'), set())
 
     def test_cancelled_and_rejected_requests_leave_the_day(self):
@@ -257,14 +236,17 @@ class DayTests(ReviewTestBase):
         self.post(f'{second["id"]}/cancel', {'reason': 'Duplicate'}, user=self.agent)
         self.as_user(self.accountant)
         self.assertEqual(self.client.get(f'{BASE}/review-days').data['results'][0]['total'], 1)
-        self.assertEqual(self.post(f'review-days/{PAST}/close').status_code, 200)
+        # The day is fully reviewed once the cancelled one left it.
+        self.assertEqual(self.told('service_request_day_reviewed'), {'acc@example.com'})
 
-    def test_a_closed_day_frees_the_clients_currency(self):
+    def test_a_reviewed_past_transaction_frees_the_clients_currency(self):
         created = self.submit(self.credit_ticket()).data
         self.assertTrue(self.client_ngn.currency_change_problem(sets_utilization=True))
         self.move_to(created['id'], PAST)
         self.post(f'{created["id"]}/review', user=self.ops_head)
-        self.post(f'review-days/{PAST}/close', user=self.accountant)
+        # Still movable today (it can be voided); not once its day is over.
+        self.assertTrue(self.client_ngn.currency_change_problem(sets_utilization=True))
+        ServiceRequest.objects.filter(pk=created['id']).update(created_at=timezone.now() - timedelta(days=2))
         self.assertEqual(self.client_ngn.currency_change_problem(sets_utilization=True), '')
 
 
@@ -283,12 +265,9 @@ class ReviewedOnlyViewTests(ReviewTestBase):
         self.post(f'{first["id"]}/review', user=self.ops_head)
         self.as_user(self.accountant)
         self.assertEqual(self.client.get(BASE).data['count'], 1)
-        # Reopened: still visible, so Accounts can follow what they were told about.
-        self.post(f'{first["id"]}/request-change', {'reason': 'x'}, user=self.ops_head)
-        self.as_user(self.accountant)
-        self.assertEqual(self.client.get(BASE).data['count'], 1)
         me = self.client.get('/api/v1/me').data
-        self.assertEqual((me['can_see_review'], me['can_review_requests'], me['can_close_days']), (True, False, True))
+        self.assertEqual((me['can_see_review'], me['can_review_requests']), (True, False))
+        self.assertNotIn('can_close_days', me)
 
     def test_review_page_access(self):
         for user in (self.ops_head, self.accountant, self.ed):
@@ -312,7 +291,7 @@ class ReminderTests(ReviewTestBase):
         self.assertEqual(review.tell_accounts_of_reviewed_days(), 0)
         self.assertTrue(ReviewDay.objects.get(day=PAST).reviewed_notice_at)
 
-    def test_the_setup_check_requires_a_reviewer_and_a_closer(self):
+    def test_the_setup_check_requires_a_reviewer(self):
         Audience.objects.filter(purpose='review').delete()
         with self.assertRaises(Exception) as raised:
             call_command('check_service_requests_setup', stdout=open('/dev/null', 'w'))

@@ -8,12 +8,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Banknote,
-  BedDouble,
   Briefcase,
-  FileCheck2,
-  Luggage,
-  Plane,
-  Sparkles,
   Check,
   Loader2,
   Pencil,
@@ -49,11 +44,11 @@ import { CurrencyFields } from "./currency-fields";
 import { Computed, Field, Group, Segmented, Toggle } from "./parts";
 import { EvidenceDrop, type AttachedEvidence } from "./evidence-drop";
 import { PackageComponents } from "./package-components";
+import { ServiceCards } from "./service-cards";
 import {
   COMPONENT_LABEL,
   FIELD_STEP,
   PEOPLE,
-  SERVICE_CHOICES,
   STEPS,
   checkStep,
   currencyOf,
@@ -90,13 +85,16 @@ type Props = {
   allowedServices?: string[];
   /** The request being changed after the reviewer asked for changes. Its service, cash or credit and credit client stay. */
   editing?: string | null;
+  /** The step a new request opens on (the payment type when the service was picked elsewhere). */
+  startAt?: StepId;
+  /** Picking Refund on the service step: refunds have their own wizard. Without it, Refund is not offered. */
+  onChooseRefund?: () => void;
   onSubmitted: (request: ServiceRequestDetail) => void;
 };
 
 /** Steps that cannot be changed when editing a submitted request. */
 const LOCKED_WHEN_EDITING: StepId[] = ["service", "payment"];
 
-const SERVICE_ICONS = { ticket: Plane, visa: FileCheck2, hotel: BedDouble, other_service: Sparkles, travel_package: Luggage } as const;
 // Package fields that components are filled in from.
 const PACKAGE_SOURCES = new Set(["travellers", "travel_start", "travel_end", "primary_vendor"]);
 
@@ -152,12 +150,22 @@ export function newToken() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-export function TicketWizard({ initial, createdFrom, serviceChosen = false, allowedServices, editing = null, onSubmitted }: Props) {
+export function TicketWizard({
+  initial,
+  createdFrom,
+  serviceChosen = false,
+  allowedServices,
+  editing = null,
+  startAt,
+  onChooseRefund,
+  onSubmitted,
+}: Props) {
   const opened = Boolean(createdFrom || editing);
+  const first: StepId = opened ? "review" : startAt ?? "service";
   const [values, setValues] = useState<TicketValues>(initial);
-  const [chosen, setChosen] = useState(serviceChosen || opened);
-  const [step, setStep] = useState<StepId>(opened ? "review" : "service");
-  const [reached, setReached] = useState(opened ? STEPS.length - 1 : 0);
+  const [chosen, setChosen] = useState(serviceChosen || opened || Boolean(startAt));
+  const [step, setStep] = useState<StepId>(first);
+  const [reached, setReached] = useState(stepIndex(first));
   const [errors, setErrors] = useState<Errors>({});
   const [submitting, setSubmitting] = useState(false);
   const [submitStage, setSubmitStage] = useState<"checking" | "uploading" | "saving">("checking");
@@ -215,7 +223,13 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
   }, []);
 
   useEffect(() => {
-    window.history.replaceState({ ...window.history.state, ticketStep: step }, "", window.location.href);
+    if (startAt && step === startAt && step !== "service") {
+      // The service was picked in the refund wizard: put the service step behind this one, so Back reaches it.
+      window.history.replaceState({ ...window.history.state, ticketStep: "service" }, "", window.location.href);
+      window.history.pushState({ ...window.history.state, ticketStep: step }, "", window.location.href);
+    } else {
+      window.history.replaceState({ ...window.history.state, ticketStep: step }, "", window.location.href);
+    }
     const onPop = (event: PopStateEvent) => {
       const target = (event.state as { ticketStep?: StepId } | null)?.ticketStep;
       if (target) go(target, false);
@@ -702,52 +716,19 @@ export function TicketWizard({ initial, createdFrom, serviceChosen = false, allo
 
             {/* 1. Service */}
             {step === "service" ? (
-              <div role="radiogroup" aria-label="Service" className="grid gap-3 sm:grid-cols-2">
-                {SERVICE_CHOICES.filter((option) => !allowedServices || allowedServices.includes(option.service)).map((option) => {
-                  const Icon = SERVICE_ICONS[option.service];
-                  const selected = chosen && values.service === option.service;
-                  return (
-                    <button
-                      key={option.service}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      onClick={() => {
-                        set("service", option.service);
-                        setChosen(true);
-                        go("payment");
-                      }}
-                      className={cn(
-                        "group flex items-start gap-4 rounded-xl border p-5 text-left outline-none transition-[border-color,background-color,box-shadow] duration-150",
-                        "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
-                        selected
-                          ? "border-[#0d47a1] bg-[#0d47a1]/[0.04] shadow-[0_0_0_1px_#0d47a1] dark:border-[#38bdf8] dark:shadow-[0_0_0_1px_#38bdf8]"
-                          : "border-border hover:border-foreground/30 hover:bg-muted/30",
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          "flex size-11 shrink-0 items-center justify-center rounded-lg transition-colors",
-                          selected ? "bg-[#0d47a1] text-white" : "bg-[#0d47a1]/10 text-[#0d47a1] dark:text-[#38bdf8]",
-                        )}
-                      >
-                        <Icon className="size-5" aria-hidden="true" />
-                      </span>
-                      <span className="min-w-0 flex-1">
-                        <span className="flex items-center gap-2 font-semibold text-foreground">
-                          {SERVICES[option.service].label}
-                          {selected ? <Check className="size-4 text-[#0d47a1] dark:text-[#38bdf8]" aria-hidden="true" /> : null}
-                        </span>
-                        <span className="mt-1 block text-sm text-muted-foreground">{option.text}</span>
-                      </span>
-                      <ArrowRight
-                        className="mt-3 size-4 text-muted-foreground transition-transform duration-150 group-hover:translate-x-0.5"
-                        aria-hidden="true"
-                      />
-                    </button>
-                  );
-                })}
-              </div>
+              <ServiceCards
+                allowed={allowedServices?.filter((service) => service !== "refund" || onChooseRefund)}
+                chosen={chosen ? values.service : null}
+                onPick={(picked) => {
+                  if (picked === "refund") {
+                    onChooseRefund?.();
+                    return;
+                  }
+                  set("service", picked);
+                  setChosen(true);
+                  go("payment");
+                }}
+              />
             ) : null}
 
             {/* 2. Payment type */}

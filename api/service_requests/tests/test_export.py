@@ -114,7 +114,7 @@ class ContentTests(ExportTestBase):
         self.assertEqual(first['Day'].date(), TODAY)
         self.assertEqual((first['Payment'], first['Client'], first['PNR']), ('Cash', 'AFRIWINGS', 'AB3ZKB'))
         self.assertEqual(first['Reviewed by'], 'Head')
-        self.assertEqual(first['Day closed'], 'No')
+        self.assertEqual(first['Edited after review'], 'No')
         self.assertEqual(first['Payment evidence file'], 'proof.pdf')
         self.assertEqual((first['Selling price (NGN)'], first['Cost price (NGN)'], first['Revenue (NGN)']), (149300, 146300, 3000))
         self.assertEqual(first['Amount received (NGN, cash)'], 149300)
@@ -146,17 +146,8 @@ class ContentTests(ExportTestBase):
         rows = self.records(self.workbook(self.export(self.controller, start=str(TODAY)))['Transactions'])
         self.assertEqual([row['Reference'] for row in rows], [ticket['reference']])
 
-    def test_a_closed_day_says_so(self):
-        done = self.reviewed(self.ticket())
-        self.move_to(done['id'], PAST)
-        response = self.post(f'review-days/{PAST}/close', user=self.accountant)
-        self.assertEqual(response.status_code, 200, response.data)
-        row = self.records(self.workbook(self.export(start=str(PAST)))['Transactions'])[0]
-        self.assertEqual((row['Day closed'], row['Day closed by']), ('Yes', 'Acc'))
-        self.assertIsNotNone(row['Day closed at'])
-
-    def test_a_request_sent_back_leaves_the_export_until_reviewed_again(self):
-        done = self.reviewed(self.ticket())
+    def test_a_request_sent_back_is_counted_once_reviewed(self):
+        done = self.submit(self.ticket()).data
         self.post(f'{done["id"]}/request-change', {'reason': 'Wrong fare'}, user=self.ops_head)
         rows = self.records(self.workbook(self.export(start=str(TODAY)))['Transactions'])
         self.assertEqual(rows, [])
@@ -165,6 +156,18 @@ class ContentTests(ExportTestBase):
         self.post(f'{done["id"]}/review', user=self.ops_head)
         rows = self.records(self.workbook(self.export(start=str(TODAY)))['Transactions'])
         self.assertEqual(rows[0]['Times sent back for changes'], 1)
+
+    def test_an_edit_leaves_the_export_until_reviewed_again(self):
+        done = self.reviewed(self.ticket())
+        self.post(f'{done["id"]}/request-edit', {'reason': 'Wrong fare'}, user=self.agent)
+        self.post(f'{done["id"]}/grant-edit', user=self.ops_head)
+        data = self.ticket(selling_price='150000', amount_paid='150000', evidence=done['evidence'])
+        self.assertEqual(self.post(f'{done["id"]}/resubmit', data, user=self.agent).status_code, 200)
+        rows = self.records(self.workbook(self.export(start=str(TODAY)))['Transactions'])
+        self.assertEqual(rows, [])
+        self.post(f'{done["id"]}/review', user=self.ops_head)
+        rows = self.records(self.workbook(self.export(start=str(TODAY)))['Transactions'])
+        self.assertEqual(rows[0]['Edited after review'], 'Yes')
 
     def test_typed_text_never_becomes_a_formula(self):
         self.reviewed(self.ticket(client_name='=HYPERLINK("http://x","y")'))

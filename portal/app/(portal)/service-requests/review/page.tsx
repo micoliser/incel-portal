@@ -2,7 +2,7 @@
 
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { CalendarCheck2, CalendarDays, ClipboardCheck, Download, Loader2, Lock } from "lucide-react";
+import { CalendarDays, ClipboardCheck, Download, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { ExportDialog } from "@/components/service-requests/export-dialog";
@@ -19,7 +19,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-import { closeDay, fetchReviewDays, reviewDay, type ReviewDay } from "@/lib/api/service-requests";
+import { fetchReviewDays, reviewDay, type ReviewDay } from "@/lib/api/service-requests";
 import { hasNextPage } from "@/lib/api/types";
 import { extractApiErrorMessage } from "@/lib/api-errors";
 import { useMe } from "@/lib/use-me";
@@ -34,12 +34,10 @@ const longDay = (day: string) =>
   new Date(`${day}T00:00:00`).toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 const shortDay = (day: string) =>
   new Date(`${day}T00:00:00`).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
-const when = (iso: string) => new Date(iso).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
 /** Where a day stands, in a few words. */
-function dayState(day: ReviewDay): { label: string; tone: "done" | "closed" | "open" | "attention" } {
-  if (day.closed_at) return { label: "Closed", tone: "closed" };
+function dayState(day: ReviewDay): { label: string; tone: "done" | "open" | "attention" } {
   const open = day.total - day.reviewed;
   if (open === 0) return { label: "All reviewed", tone: "done" };
   if (day.changes_requested || day.pending_approval) return { label: `${open} not reviewed`, tone: "attention" };
@@ -48,7 +46,6 @@ function dayState(day: ReviewDay): { label: string; tone: "done" | "closed" | "o
 
 const TONES = {
   done: "text-emerald-700 dark:text-emerald-300",
-  closed: "text-muted-foreground",
   open: "text-[#0d47a1] dark:text-[#38bdf8]",
   attention: "text-amber-800 dark:text-amber-200",
 } as const;
@@ -74,7 +71,7 @@ function Review() {
   const [reloadKey, setReloadKey] = useState(0);
   // A day asked for by the link but not on the loaded pages.
   const [extra, setExtra] = useState<ReviewDay | null>(null);
-  const [confirm, setConfirm] = useState<"review" | "close" | null>(null);
+  const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [exporting, setExporting] = useState(false);
   const today = lagosToday();
@@ -128,31 +125,16 @@ function Review() {
     if (!selected || !confirm) return;
     setBusy(true);
     try {
-      if (confirm === "review") {
-        const count = await reviewDay(selected.day, selected.can_review_all);
-        toast.success(`${plural(count, "transaction")} marked reviewed.`);
-      } else {
-        await closeDay(selected.day);
-        toast.success(`${shortDay(selected.day)} is closed.`);
-      }
-      setConfirm(null);
+      const count = await reviewDay(selected.day, selected.can_review_all);
+      toast.success(`${plural(count, "transaction")} marked reviewed.`);
     } catch (err) {
-      toast.error(extractApiErrorMessage(err, confirm === "review" ? "The day could not be reviewed." : "The day could not be closed."));
-      setConfirm(null);
+      toast.error(extractApiErrorMessage(err, "The day could not be reviewed."));
     } finally {
+      setConfirm(false);
       setBusy(false);
       reload();
     }
   }
-
-  const closer = Boolean(me?.can_close_days);
-  const notReviewed = selected ? selected.total - selected.reviewed : 0;
-  const closeHint =
-    !selected || selected.closed_at || selected.can_close || !closer
-      ? ""
-      : selected.day >= today
-        ? "A day can be closed once it is over."
-        : `${plural(notReviewed, "transaction")} still ${notReviewed === 1 ? "needs" : "need"} review before the day can be closed.`;
 
   return (
     <div className="space-y-6 max-w-full">
@@ -161,7 +143,6 @@ function Review() {
           <h1 className="text-2xl font-bold tracking-tight text-foreground">Daily review</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Each day&apos;s transactions: what was submitted, or given its final approval, that day (Lagos time).
-            {closer ? " Close a day once it is over and everything in it is reviewed." : ""}
           </p>
         </div>
         {me?.can_export_requests ? (
@@ -213,10 +194,7 @@ function Review() {
                           </span>
                           <span className={cn("block text-xs", TONES[state.tone])}>{state.label}</span>
                         </span>
-                        <span className="flex shrink-0 items-center gap-1.5 text-xs tabular-nums text-muted-foreground">
-                          {day.closed_at ? <Lock className="size-3.5" aria-label="Closed" /> : null}
-                          {day.total}
-                        </span>
+                        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{day.total}</span>
                       </button>
                     </li>
                   );
@@ -246,26 +224,18 @@ function Review() {
                   <div className="min-w-0">
                     <h2 className="text-lg font-semibold tracking-tight text-foreground">{longDay(selected.day)}</h2>
                     <p className={cn("mt-0.5 text-sm", TONES[dayState(selected).tone])}>
-                      {selected.closed_at
-                        ? `Closed by ${selected.closed_by?.full_name ?? "Tourism Accounts"}, ${when(selected.closed_at)}`
-                        : dayState(selected).label}
+                      {dayState(selected).label}
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {selected.can_review_all > 0 ? (
                       <Button
-                        onClick={() => setConfirm("review")}
+                        onClick={() => setConfirm(true)}
                         disabled={busy}
                         className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
                       >
                         <ClipboardCheck className="mr-1.5 size-4" />
                         Review all ({selected.can_review_all})
-                      </Button>
-                    ) : null}
-                    {selected.can_close ? (
-                      <Button onClick={() => setConfirm("close")} disabled={busy} variant="outline">
-                        <CalendarCheck2 className="mr-1.5 size-4" />
-                        Close day
                       </Button>
                     ) : null}
                   </div>
@@ -277,7 +247,6 @@ function Review() {
                   <Stat label="Pending approval" value={selected.pending_approval} tone="text-amber-800 dark:text-amber-200" />
                   <Stat label="Reviewed" value={selected.reviewed} />
                 </dl>
-                {closeHint ? <p className="mt-4 text-sm text-muted-foreground">{closeHint}</p> : null}
               </Card>
             ) : loading ? (
               <Skeleton className="h-40 rounded-xl" />
@@ -305,25 +274,23 @@ function Review() {
         today={today}
       />
 
-      <Dialog open={confirm !== null} onOpenChange={(open) => !busy && !open && setConfirm(null)}>
+      <Dialog open={confirm} onOpenChange={(open) => !busy && !open && setConfirm(false)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{confirm === "close" ? "Close this day" : "Review the whole day"}</DialogTitle>
+            <DialogTitle>Review the whole day</DialogTitle>
             <DialogDescription>
-              {selected && confirm === "review"
+              {selected
                 ? `Mark all ${plural(selected.can_review_all, "transaction")} awaiting review on ${longDay(selected.day)} reviewed. Only do this once you have checked them.`
-                : selected
-                  ? `Close ${longDay(selected.day)} with its ${plural(selected.total, "transaction")}. Nothing in it can change afterwards: a correction is made with a new, linked transaction.`
-                  : ""}
+                : ""}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirm(null)} disabled={busy}>
+            <Button variant="outline" onClick={() => setConfirm(false)} disabled={busy}>
               Cancel
             </Button>
             <Button onClick={run} disabled={busy} className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
               {busy ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : null}
-              {confirm === "close" ? "Close day" : `Mark ${selected?.can_review_all ?? ""} reviewed`}
+              {`Mark ${selected?.can_review_all ?? ""} reviewed`}
             </Button>
           </DialogFooter>
         </DialogContent>

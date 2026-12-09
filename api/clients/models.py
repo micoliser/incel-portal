@@ -91,7 +91,7 @@ class CreditClient(TimeStampedModel):
         if self.service_requests.filter(ServiceRequest.still_open()).exists():
             return (
                 'The currency cannot be changed while this client has open requests '
-                '(waiting for approval, or in a day that Tourism Accounts has not closed).'
+                '(waiting for approval, not yet reviewed, being edited after review, or submitted today).'
             )
         if self.credit_utilization and not sets_utilization:
             return (

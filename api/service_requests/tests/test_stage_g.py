@@ -18,6 +18,8 @@ from service_requests.tests.test_review import PAST, ReviewTestBase
 class RefundTestBase(ReviewTestBase):
     def setUp(self):
         super().setUp()
+        # As in production: Tourism Accounts sees reviewed transactions only.
+        Audience.objects.filter(purpose='view', unit=self.accounts).update(purpose='view_reviewed')
         for row in list(Audience.objects.filter(service='ticket')):
             Audience.objects.create(
                 service='refund', purpose=row.purpose, kind=row.kind,
@@ -192,7 +194,8 @@ class FlowTests(RefundTestBase):
         self.assertEqual((response.data['status'], response.data['review_status']), ('approved', 'awaiting'))
         self.assertEqual(response.data['refund']['payout_status'], 'awaiting')
         self.assertFalse(response.data['allowed']['request_change'])
-        self.assertIn('acc@example.com', self.told('service_request_refund_to_pay'))
+        # Accounts is asked to pay it only once it is reviewed.
+        self.assertNotIn('acc@example.com', self.told('service_request_refund_to_pay'))
         original_now = self.get(original['id'], self.agent)
         self.assertEqual(original_now['refund_status'], 'partly_refunded')
         self.assertEqual([row['reference'] for row in original_now['refunds']], [refund['reference']])
@@ -201,13 +204,21 @@ class FlowTests(RefundTestBase):
         self.assertEqual(self.post(f'{refund["id"]}/cancel', {'reason': 'x'}, user=self.agent).status_code, 409)
         self.assertEqual(self.post(f'{refund["id"]}/request-change', {'reason': 'x'}, user=self.ops_head).status_code, 409)
         self.assertEqual(self.post(f'{refund["id"]}/review', user=self.ops_head).status_code, 200)
+        self.assertIn('acc@example.com', self.told('service_request_refund_to_pay'))
 
     def test_accounts_pays_a_transfer_out(self):
         original = self.original()
         refund = self.refund(original['id'], amount='149300')
         self.approved(refund['id'])
         self.assertEqual(self.get(original['id'], self.agent)['refund_status'], 'refunded')
-        # Tourism Accounts sees it before it is reviewed, to pay it out.
+        # Not paid out before the head of Operations reviews it: Accounts does not see it yet.
+        self.assertFalse(self.visible_to(self.accountant, refund['id']))
+        self.assertEqual(
+            self.post(f'{refund["id"]}/pay-out', {'evidence': self.evidence(self.accountant, 'early.pdf')}, user=self.accountant).status_code,
+            404,
+        )
+        self.assertFalse(self.get(refund['id'], self.ops_head)['allowed']['pay_out'])
+        self.assertEqual(self.post(f'{refund["id"]}/review', user=self.ops_head).status_code, 200)
         detail = self.get(refund['id'], self.accountant)
         self.assertTrue(detail['allowed']['pay_out'])
         self.assertFalse(self.get(refund['id'], self.agent)['allowed']['pay_out'])
@@ -218,8 +229,6 @@ class FlowTests(RefundTestBase):
         self.assertEqual(response.data['refund']['payout_status'], 'paid_out')
         self.assertEqual(response.data['refund']['payout_name'], 'proof.pdf')
         self.assertIn('agent@example.com', self.told('service_request_refund_paid_out'))
-        # Accounts still sees the refund it paid out, before it is reviewed.
-        self.assertTrue(self.visible_to(self.accountant, refund['id']))
         self.assertEqual(self.post(f'{refund["id"]}/pay-out', {'evidence': self.evidence(self.accountant, 'again.pdf')}).status_code, 409)
 
     def test_a_credit_note_comes_off_what_the_client_owes(self):

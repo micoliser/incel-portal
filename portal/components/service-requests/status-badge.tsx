@@ -32,10 +32,10 @@ export function ReviewBadge({ status }: { status: ReviewStatus }) {
   return <Badge variant={REVIEW_VARIANTS[status]}>{REVIEW_LABELS[status]}</Badge>;
 }
 
-/** An edit after review asked for or granted, or one made after the day closed. */
+/** An edit after review asked for or granted, or one already made. */
 export function EditBadge({ status, edited }: { status: EditStatus; edited?: boolean }) {
   if (status) return <Badge variant={status === "requested" ? "warning" : "outline"}>{EDIT_LABELS[status]}</Badge>;
-  return edited ? <Badge variant="outline">Edited after close</Badge> : null;
+  return edited ? <Badge variant="outline">Edited after review</Badge> : null;
 }
 
 export function RequestStatusBadge({
