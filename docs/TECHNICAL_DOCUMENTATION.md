@@ -151,7 +151,11 @@ Every action name is a constant in `audit/actions.py`
 `applications.audit*` modules forward to these for one release; import from
 `audit` in new code. Share
 tokens and passwords are never logged. Failed sign-in and failed reset rows
-are deleted after `AUDIT_AUTH_FAILURE_RETENTION_DAYS` (90).
+are deleted after `AUDIT_AUTH_FAILURE_RETENTION_DAYS` (90); nothing else is
+ever deleted. The log is read-only everywhere: the API only lists and reads
+entries, and Django admin cannot add, change or delete one, superusers
+included (`AuditLogAdmin`, 2026-12-10). Deactivate a user rather than delete
+them: deleting a user empties `actor_user` on their entries.
 
 ### 3.5 Code conventions
 
@@ -288,9 +292,9 @@ minute.
 | Global access (executive) | `has_global_access`: superuser, or an active role with `has_global_access=True` (ED, MD) |
 | Manager | leads a department (`line_manager`), unit (`supervisor`) or team (`team_lead`); `tasks/hierarchy.py` |
 | Asset management | member of a department with `manages_inventory=True` (`inventory.permissions.can_manage_inventory`) |
-| Credit clients | `clients.permissions`: **manage** = superuser, a member of a unit with `credit_client_access=manage` (Tourism Accounts), or the supervisor of a unit with `supervisor_manages` (Tourism / Operations); **view** = anyone who manages, global access, members of a unit with any `credit_client_access` (Operations, Tourism Internal Control), or the line manager of a department with `manager_views_credit_clients` (Tourism). Set in Django admin on the unit or department; migration `organization/0006` set them by the production codes |
+| Credit clients | `clients.permissions`: **manage** = superuser, a member of a unit with `credit_client_access=manage` (Tourism Accounts), or the supervisor of a unit with `supervisor_manages` (Tourism / Operations); **view** = anyone who manages, global access, members of a unit with any `credit_client_access` (Operations, Tourism Internal Control), or the line manager of a department with `manager_views_credit_clients` (Tourism), or the supervisor of a unit with `supervisor_views` (its members get nothing; TOURISM/sales, so the head of Sales views clients, migration `organization/0012`, 2026-12-10). Set in Django admin on the unit or department; migration `organization/0006` set them by the production codes |
 | Cash clients | `clients.permissions`: **manage** = anyone who manages credit clients, a member of a unit with `cash_client_access=manage`, or the supervisor of a unit with `supervisor_manages`; **view** = anyone who views credit clients, anyone who manages cash clients, or a member of a unit with any `cash_client_access`; **search** (GET only, to pick one on a request) = viewers and anyone who can submit a service request. Migration `organization/0010` sets `manage` on TRADING/tourism-accounts and TOURISM/operations (every member) and prints "NOT FOUND" if a unit is missing. Migration `organization/0011` gives `credit_client_access` and `manager_views_credit_clients` a database default (audit 2026-12-09 L-4). `/me` returns `can_view_cash_clients` and `can_manage_cash_clients` |
-| Service requests | `service_requests.access`: `Audience` rows per service (Django admin) name who **submits**, **views**, is **notified**, gives the **first approval** and the **final approval**, **reviews** the day's transactions, **views reviewed only**, is **Tourism Accounts** (`close_day`: pays out refunds) and **exports** the reviewed transactions (the last three see only reviewed transactions of the service, plus their own, unless another purpose shows them more), and (refunds) **recommends** them: members of a unit, a unit's supervisor, a department's line manager, or a role. A person sees the requests of the services whose audiences name them (`viewable_services`; any other request is 404 everywhere: list, detail, history, evidence, actions, suggestions), plus every request they submitted. Global access sees every service. `/me` returns `request_services` and `submit_services`. Migration `service_requests/0002` set the agreed ticket audiences by the production codes and prints any it could not find; `manage.py check_service_requests_setup` (run after every deploy and audience edit) fails if a service has nobody active to submit, first-approve, final-approve or review (and, for refunds, recommend or pay out), and warns when no unit is set to manage cash clients. `/me` also returns `can_see_review`, `can_review_requests` and `can_export_requests` |
+| Service requests | `service_requests.access`: `Audience` rows per service (Django admin) name who **submits**, **views**, is **notified**, gives the **first approval** and the **final approval**, **reviews** the day's transactions, **views reviewed only**, is **Tourism Accounts** (`close_day`: pays out refunds) and **exports** the reviewed transactions (the last three see only reviewed transactions of the service, plus their own, unless another purpose shows them more), and (refunds) **recommends** them: members of a unit, a unit's supervisor, a department's line manager, or a role. A person sees the requests of the services whose audiences name them (`viewable_services`; any other request is 404 everywhere: list, detail, history, evidence, actions, suggestions), plus every request they submitted. Global access sees every service. `/me` returns `request_services` and `submit_services`. Migration `service_requests/0002` set the agreed ticket audiences by the production codes and prints any it could not find; `0029` (2026-12-10, the Sales-to-Operations workflow) adds `notify` for TRADING/tourism-accounts members and the TOURISM/sales supervisor (head of Sales) on every service, so both are told of every submission and see every request; `manage.py check_service_requests_setup` (run after every deploy and audience edit) fails if a service has nobody active to submit, first-approve, final-approve or review (and, for refunds, recommend or pay out), and warns when no unit is set to manage cash clients. `/me` also returns `can_see_review`, `can_review_requests` and `can_export_requests` |
 | Managing another user | `can_manage_user`: administrators may manage ordinary staff; superusers and executives can only be managed by a superuser |
 
 A deactivated role confers nothing.
@@ -604,7 +608,7 @@ The same shapes as credit clients, without the credit fields.
 | POST | `/service-requests/{pk}/pay-out` | Tourism Accounts, `{evidence}` (`check_only` checks): an approved refund transfer is paid out |
 | GET | `/service-requests/review-days` | days with transactions, newest first, with counts and `can_review_all`; `day` for one |
 | POST | `/service-requests/review-days/{day}/review` | `{count}`: marks the day's awaiting transactions (of the reviewer's services) reviewed; 409 if the count has changed |
-| GET | `/service-requests/export` | exporters: `start`, optional `end` (YYYY-MM-DD, at most 31 days, not after today); an .xlsx of the reviewed transactions of their export services; audit-logged |
+| GET | `/service-requests/export` | exporters: `start`, optional `end` (YYYY-MM-DD, at most a year (366 days), not after today); an .xlsx of the reviewed transactions of their export services; audit-logged |
 | GET | `/service-requests/{pk}/history` | paginated events |
 | GET | `/service-requests/{pk}/evidence` | `{url}`: short-lived link to the payment evidence (a refund's supporting document); `payment` (id) for a later payment's, `payout=true` for a refund's proof of payout; `file` (1 to 5, default 1) for one of several files |
 | GET | `/service-requests/awaiting-count` | requests waiting for the user's approval |
@@ -1233,7 +1237,7 @@ allowlist).
     `0019` copied the ticket audiences (export included) to refunds, `0023` added TOURISM/operations members for every
     service and refunds; exporters also see the daily review page and the
     reviewed requests of those services):
-    one day or up to 31, reviewed transactions only (a request sent back or
+    one day or up to a year (366 days; 31 until 2026-12-10), reviewed transactions only (a request sent back or
     being edited leaves the file until it is reviewed again). Sheets:
     **Tickets**, **Visas**, **Hotels**, **Other services** and **Travel
     packages** (`service_columns(service)`, `service_lines`: one sheet per

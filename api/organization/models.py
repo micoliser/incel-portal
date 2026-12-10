@@ -59,6 +59,9 @@ class Unit(TimeStampedModel):
     class CreditClientAccess(models.TextChoices):
         NONE = '', 'No access'
         VIEW = 'view', 'Members view'
+        # The unit's supervisor only views; its members get nothing (2026-12-10:
+        # the head of Sales views clients, Sales members do not).
+        SUPERVISOR_VIEWS = 'supervisor_views', 'Supervisor views'
         SUPERVISOR_MANAGES = 'supervisor_manages', 'Members view, supervisor manages'
         MANAGE = 'manage', 'Members manage'
 

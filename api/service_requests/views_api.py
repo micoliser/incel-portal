@@ -529,7 +529,7 @@ class CanExport(BasePermission):
 
 
 class ExportView(APIView):
-    """The reviewed transactions of a day (`start`) or of up to 31 days
+    """The reviewed transactions of a day (`start`) or of up to a year
     (`start` to `end`), as an .xlsx workbook. Every export is audit-logged."""
 
     permission_classes = [IsAuthenticated, CanExport]

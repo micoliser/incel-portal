@@ -17,7 +17,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
-  EXPORT_MAX_DAYS,
   checkExportRange,
   createExportPreset,
   deleteExportPreset,
@@ -49,7 +48,7 @@ type Props = {
 const NO_PRESET = "none";
 
 /**
- * Downloads the reviewed transactions of one day, or of up to 31 days, as an
+ * Downloads the reviewed transactions of one day, or of up to a year, as an
  * .xlsx file: every sheet and field, or only the ones chosen (and saved as a
  * named preset for the team).
  */
@@ -245,7 +244,7 @@ export function ExportDialog({ open, onOpenChange, day, today }: Props) {
           <DialogHeader>
             <DialogTitle>Export transactions</DialogTitle>
             <DialogDescription>
-              An Excel file of the reviewed transactions of one day, or of up to {EXPORT_MAX_DAYS} days. Transactions
+              An Excel file of the reviewed transactions of one day, or of up to a year. Transactions
               not reviewed yet are left out. The export is recorded with your name.
             </DialogDescription>
           </DialogHeader>

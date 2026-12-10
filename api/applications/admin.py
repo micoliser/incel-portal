@@ -37,6 +37,18 @@ class AuditLogAdmin(admin.ModelAdmin):
     )
     readonly_fields = ('created_at', 'updated_at')
 
+    # The audit log is a record: nobody adds, changes or deletes an entry here,
+    # superusers included (2026-12-10, Internal Control's requirement). Entries
+    # are only written by the application (`audit.log_audit`).
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
 
 @admin.register(RecentApplication)
 class RecentApplicationAdmin(admin.ModelAdmin):

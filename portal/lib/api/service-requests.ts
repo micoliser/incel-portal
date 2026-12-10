@@ -649,8 +649,8 @@ export async function reviewDay(day: string, count: number) {
   return response.data.reviewed;
 }
 
-/** The export holds at most this many days (the API checks it too). */
-export const EXPORT_MAX_DAYS = 31;
+/** The export holds at most this many days, a year (the API checks it too). */
+export const EXPORT_MAX_DAYS = 366;
 
 /** What is wrong with an export range, by field (empty when it is fine). Days are YYYY-MM-DD. */
 export function checkExportRange(start: string, end: string, today: string): { start?: string; end?: string } {
@@ -659,7 +659,7 @@ export function checkExportRange(start: string, end: string, today: string): { s
   if (last < start) return { end: "The last day cannot be before the first." };
   if (last > today) return { end: "The last day cannot be after today." };
   const days = Math.round((Date.parse(`${last}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86_400_000) + 1;
-  if (days > EXPORT_MAX_DAYS) return { end: `Export at most ${EXPORT_MAX_DAYS} days at a time.` };
+  if (days > EXPORT_MAX_DAYS) return { end: "Export at most one year at a time." };
   return {};
 }
 

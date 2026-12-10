@@ -1,7 +1,7 @@
 """The reviewed transactions of one day or a range of days, as an .xlsx workbook
 for Tourism Accounts and Internal Control (audit and reconciliation).
 
-Agreed at the team review of 2026-12-07: reviewed transactions only, up to 31 days, three
+Agreed at the team review of 2026-12-07: reviewed transactions only, up to 31 days (one year since 2026-12-10), three
 sheets (Transactions, Package components, Summary), payment evidence by file
 name only. Since added: Voided (stage D), Later payments (stage F) and Refunds
 (stage G) sheets; refunds are left out of the transaction totals. People
@@ -30,7 +30,8 @@ from .models import ApprovalDecision, Audience, EvidenceFile, RequestEvent, Requ
 from . import refunds as refund_rules
 from .services import evidence_names, extra_files, file_names
 
-MAX_DAYS = 31
+# At most a year (a leap year's 366 days; raised from 31 on 2026-12-10).
+MAX_DAYS = 366
 Status = ServiceRequest.Status
 Review = ServiceRequest.ReviewStatus
 
@@ -72,7 +73,7 @@ def check_range(start, end, today=None):
     if end > today:
         return {'end': 'The last day cannot be after today.'}
     if (end - start).days + 1 > MAX_DAYS:
-        return {'end': f'Export at most {MAX_DAYS} days at a time.'}
+        return {'end': 'Export at most one year at a time.'}
     return {}
 
 

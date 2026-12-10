@@ -354,9 +354,13 @@ Open Service Requests in the sidebar; the Requests tab lists every request and
 can be filtered by service.
 
 Who can do what: Tourism Operations submits. The head of Operations reviews
-each day's transactions. Tourism Internal Control, the Tourism manager, the ED
-and the MD can see every request. Tourism Accounts sees the transactions once
-they are reviewed, and pays out refund transfers.
+each day's transactions. Tourism Internal Control, the Tourism manager, the
+head of Sales, Tourism Accounts, the ED and the MD can see every request.
+Every submission is notified, in the portal and by email, to the ED, the
+Tourism manager, Internal Control, the head of Operations, the head of Sales
+and Tourism Accounts. The head of Sales can also view credit and cash clients,
+and gives first approvals; nothing else. Tourism Accounts also pays out refund
+transfers.
 
 **Submitting a ticket request (Tourism Operations):**
 
@@ -559,7 +563,7 @@ day is fully reviewed.
 **Exporting transactions (Tourism Accounts, Internal Control and Operations):**
 
 On the Daily review tab, click "Export", choose the first and last day (one
-day, or up to 31), then "Download". The Excel file holds the reviewed
+day, or up to a year), then "Download". The Excel file holds the reviewed
 transactions only:
 
 - **Tickets, Visas, Hotels, Other services, Travel packages:** one sheet per

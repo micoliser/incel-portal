@@ -1385,11 +1385,11 @@ test.describe("the daily review", () => {
     const dialog = accounts.getByRole("dialog", { name: "Export transactions" });
     await expect(dialog.getByLabel("From")).toHaveValue(lagosDay(3));
 
-    // More than 31 days is refused before anything is asked of the server.
-    await dialog.getByLabel("From").fill(lagosDay(40));
+    // More than a year is refused before anything is asked of the server.
+    await dialog.getByLabel("From").fill(lagosDay(400));
     await dialog.getByLabel("To").fill(lagosDay(0));
     await dialog.getByRole("button", { name: "Download" }).click();
-    await expect(dialog.getByText("Export at most 31 days at a time.")).toBeVisible();
+    await expect(dialog.getByText("Export at most one year at a time.")).toBeVisible();
 
     await dialog.getByLabel("From").fill(lagosDay(3));
     const download = accounts.waitForEvent("download");

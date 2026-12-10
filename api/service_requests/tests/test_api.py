@@ -122,7 +122,8 @@ class RequestTestBase(BaseAPITestCase):
 class AccessTests(RequestTestBase):
     def test_only_operations_submit(self):
         for user in (self.agent, self.ops_head):
-            response = self.submit(self.ticket(pnr=f'PNR{user.pk:03d}', evidence=self.evidence(user)), user=user)
+            # The last three digits of the id: a reused test database keeps counting up.
+            response = self.submit(self.ticket(pnr=f'PNR{user.pk % 1000:03d}', evidence=self.evidence(user)), user=user)
             self.assertEqual(response.status_code, 201, response.data)
         for user in (self.sales_head, self.controller, self.accountant, self.ed, self.manager):
             response = self.submit(self.ticket(pnr='ZZZZZ1', evidence=self.evidence(user)), user=user)

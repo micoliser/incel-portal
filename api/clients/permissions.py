@@ -2,7 +2,8 @@
 
 Rights come from organization records, not from names or codes:
 - a unit's `credit_client_access` gives its members view or manage rights
-  ("supervisor_manages": members view, the unit's supervisor manages);
+  ("supervisor_manages": members view, the unit's supervisor manages;
+  "supervisor_views": only the unit's supervisor views, members get nothing);
 - a department's `manager_views_credit_clients` lets its line manager view;
 - global access (ED, MD and superusers) can always view; superusers can also manage.
 """
@@ -32,8 +33,9 @@ def client_rights(user):
     profile = _profile(user)
     unit = profile.unit if profile and profile.is_active else None
     unit = unit if unit and unit.is_active else None
-    credit_access = unit.credit_client_access if unit else ''
-    cash_access = unit.cash_client_access if unit else ''
+    # "Supervisor views" gives the members nothing.
+    credit_access = unit.credit_client_access if unit and unit.credit_client_access != Access.SUPERVISOR_VIEWS else ''
+    cash_access = unit.cash_client_access if unit and unit.cash_client_access != Access.SUPERVISOR_VIEWS else ''
     # The units this user supervises (a leader is always a member).
     supervised = list(Unit.objects.filter(supervisor=user, is_active=True).values_list(
         'credit_client_access', 'cash_client_access',
@@ -43,6 +45,7 @@ def client_rights(user):
     )
     rights['view'] = (
         rights['manage'] or has_global_access(user) or bool(credit_access)
+        or any(credit == Access.SUPERVISOR_VIEWS for credit, _cash in supervised)
         or bool(profile and profile.is_active and Department.objects.filter(
             line_manager=user, is_active=True, manager_views_credit_clients=True,
         ).exists())
@@ -50,7 +53,10 @@ def client_rights(user):
     rights['manage_cash'] = rights['manage'] or cash_access == Access.MANAGE or any(
         cash == Access.SUPERVISOR_MANAGES for _credit, cash in supervised
     )
-    rights['view_cash'] = rights['view'] or rights['manage_cash'] or bool(cash_access)
+    rights['view_cash'] = (
+        rights['view'] or rights['manage_cash'] or bool(cash_access)
+        or any(cash == Access.SUPERVISOR_VIEWS for _credit, cash in supervised)
+    )
     return rights
 
 

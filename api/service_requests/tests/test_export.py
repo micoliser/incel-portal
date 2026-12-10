@@ -79,14 +79,14 @@ class RangeTests(ExportTestBase):
             ({'start': 'yesterday'}, 'start'),
             ({'start': str(TODAY), 'end': str(TODAY - timedelta(days=1))}, 'end'),
             ({'start': str(TODAY + timedelta(days=1))}, 'end'),
-            ({'start': str(TODAY - timedelta(days=31)), 'end': str(TODAY)}, 'end'),
+            ({'start': str(TODAY - timedelta(days=366)), 'end': str(TODAY)}, 'end'),
         ]
         for params, field in cases:
             response = self.export(**params)
             self.assertEqual(response.status_code, 400, params)
             self.assertIn(field, str(response.data), params)
-        # 31 days is the most.
-        self.assertEqual(self.export(start=str(TODAY - timedelta(days=30)), end=str(TODAY)).status_code, 200)
+        # A year (366 days) is the most.
+        self.assertEqual(self.export(start=str(TODAY - timedelta(days=365)), end=str(TODAY)).status_code, 200)
 
     def test_the_file_is_named_for_its_days(self):
         response = self.export(start=str(TODAY))
