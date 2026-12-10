@@ -159,7 +159,8 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
     }
     setSubmitting(true);
     setServerError("");
-    const token = editing ? undefined : clientToken.current;
+    // Sent on a change too: a retry after a lost response gets the saved refund back.
+    const token = clientToken.current;
     try {
       // 1. Check the whole refund first; new files are only described, not sent.
       const checked = await checkRefund(refundPayload(values, describeProofs(values.proofs), token), editing ?? undefined);

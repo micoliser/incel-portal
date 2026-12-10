@@ -156,10 +156,11 @@ class ChangeRequestTests(ReviewTestBase):
         self.move_to(created['id'], PAST)
         self.post(f'{created["id"]}/request-change', {'reason': 'Amount'}, user=self.ops_head)
         response = self.post(f'{created["id"]}/resubmit', self.credit_ticket(selling_price='900000', cost_price='800000'), user=self.agent)
-        self.assertEqual(response.data['status'], 'pending_approval')
-        self.assertEqual(response.data['review_status'], '')
+        # Held for the approvals: it stays as it was, charge included (audit 2026-12-09 H-2).
+        self.assertEqual((response.data['status'], response.data['approval_stage']), ('submitted', 'first'))
+        self.assertEqual(response.data['review_status'], 'changes_requested')
         self.client_ngn.refresh_from_db()
-        self.assertEqual(self.client_ngn.credit_utilization, Decimal('200000.00'))  # old given back, new not yet charged
+        self.assertEqual(self.client_ngn.credit_utilization, Decimal('300000.00'))  # the old charge stays
         self.assertIn('saleshead@example.com', self.told('service_request_approval_needed'))
         self.post(f'{created["id"]}/approve', user=self.manager)
         response = self.post(f'{created["id"]}/approve', user=self.ed)

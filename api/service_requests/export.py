@@ -155,16 +155,19 @@ def refunds(start, end, services):
                 .select_related('decided_by').order_by('created_at'),
             ),
             'extra_files',
+            'refund__original__payments',  # what the client paid, per row (L-10)
         )
         .order_by('review_day', 'created_at')
     )
 
 
 def _latest(service_request, stage):
-    """The last approval at a stage (a refund sent back is approved again)."""
+    """The last approval at a stage: a refund sent back, or a transaction whose
+    change was held for approval, is approved again (audit 2026-12-09 L-5).
+    Rejections are left out."""
     found = None
-    for decision in service_request.decisions.all():
-        if decision.stage == stage:
+    for decision in service_request.decisions.all():  # oldest first
+        if decision.stage == stage and decision.decision == ApprovalDecision.Decision.APPROVED:
             found = decision
     return found
 
@@ -260,13 +263,6 @@ def _yes(value):
     return 'Yes' if value else 'No'
 
 
-def _approval(service_request, stage):
-    for decision in service_request.decisions.all():
-        if decision.stage == stage:
-            return decision
-    return None
-
-
 def _tin(service_request):
     """The TIN of the request's credit client, or of its cash client."""
     client = service_request.client or service_request.cash_client
@@ -360,8 +356,8 @@ def payment_columns():
 
 # (header, value of a request, format): format is 'text', 'money', 'rate', 'date', 'datetime' or 'int'.
 def transaction_columns():
-    first = lambda sr: _approval(sr, 'first')  # noqa: E731
-    final = lambda sr: _approval(sr, 'final')  # noqa: E731
+    first = lambda sr: _latest(sr, 'first')  # noqa: E731
+    final = lambda sr: _latest(sr, 'final')  # noqa: E731
     return [
         # Identity and review.
         ('Reference', lambda sr: sr.reference, 'text'),
@@ -575,8 +571,8 @@ def service_columns(service):
 
 def service_sections(service):
     """The columns of one service's sheet, in labelled groups: [(label, columns)]."""
-    first = lambda sr: _approval(sr, 'first')  # noqa: E731
-    final = lambda sr: _approval(sr, 'final')  # noqa: E731
+    first = lambda sr: _latest(sr, 'first')  # noqa: E731
+    final = lambda sr: _latest(sr, 'final')  # noqa: E731
     people_header, people_key = PEOPLE[service]
 
     def people(line):
@@ -795,7 +791,10 @@ def _put(sheet, row, column, value, kind='text'):
     if kind in ('money', 'rate') and not isinstance(value, Decimal):
         value = Decimal(str(value))
     if kind == 'text':
-        value = str(value)
+        # Anything a spreadsheet cannot hold is left out rather than failing the export.
+        from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
+        value = ILLEGAL_CHARACTERS_RE.sub('', str(value))
     cell = sheet.cell(row=row, column=column, value=value)
     if kind == 'text':
         cell.data_type = 's'

@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 
 import { EvidenceDrop } from "@/components/service-requests/wizard/evidence-drop";
+import { newToken } from "@/components/service-requests/wizard/ticket-wizard";
 import { Field, Toggle } from "@/components/service-requests/wizard/parts";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -16,12 +17,14 @@ import {
   describeProofs,
   FOREIGN_CURRENCIES,
   proofFields,
+  rateWarning,
   uploadProofs,
   type PaymentPayload,
   type ProofFile,
   type ServiceRequestDetail,
 } from "@/lib/api/service-requests";
 import { extractApiErrorMessage } from "@/lib/api-errors";
+import { useLastRates } from "@/lib/use-last-rates";
 import { cn } from "@/lib/utils";
 
 type Errors = Record<string, string>;
@@ -50,6 +53,10 @@ export function AddPaymentDialog({
   const [errors, setErrors] = useState<Errors>({});
   const [stage, setStage] = useState<"" | "checking" | "uploading" | "saving">("");
   const owed = request.balance_due;
+  const lastRates = useLastRates();
+  const rateCaution = foreign && !errors.rate ? rateWarning(currency, rate, lastRates) : "";
+  // One per payment: a retry after a lost response finds the payment already saved.
+  const clientToken = useRef<string>(newToken());
 
   function check(): Errors {
     const problems: Errors = {};
@@ -71,6 +78,7 @@ export function AddPaymentDialog({
     setErrors(problems);
     if (Object.keys(problems).length) return;
     const base = {
+      client_token: clientToken.current,
       amount: amount.replace(/,/g, "").trim(),
       currency: foreign ? currency : "",
       rate: foreign ? rate.replace(/,/g, "").trim() : null,
@@ -85,7 +93,9 @@ export function AddPaymentDialog({
       );
       setStage("saving");
       const payload: PaymentPayload = { ...base, ...proofFields(uploaded) };
-      onAdded(await addPayment(request.id, payload));
+      const saved = await addPayment(request.id, payload);
+      clientToken.current = newToken();
+      onAdded(saved);
     } catch (error) {
       const byField = fieldErrors(error);
       if (Object.keys(byField).length) setErrors(byField);
@@ -131,8 +141,13 @@ export function AddPaymentDialog({
                   inputMode="decimal"
                   onChange={(event) => setRate(event.target.value)}
                   aria-invalid={Boolean(errors.rate)}
-                  className={cn(errors.rate && "border-destructive")}
+                  className={cn(errors.rate && "border-destructive", rateCaution && "border-amber-500")}
                 />
+                {rateCaution ? (
+                  <p role="status" className="text-xs text-amber-800 dark:text-amber-200">
+                    {rateCaution}
+                  </p>
+                ) : null}
               </Field>
             </div>
           ) : null}

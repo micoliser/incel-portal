@@ -250,6 +250,9 @@ class ServiceRequest(TimeStampedModel):
     # Made by the form once and sent with every attempt, so a retry after a lost
     # response returns the request already made instead of making another.
     client_token = models.UUIDField(null=True, blank=True, editable=False)
+    # The form token of the last change saved (resubmit or edit), so a retry
+    # after a lost response gets the saved request back (audit 2026-12-09 L-7).
+    change_token = models.UUIDField(null=True, blank=True, editable=False)
 
     # The daily review (service_requests/review.py), separate from the status.
     review_status = models.CharField(
@@ -520,6 +523,14 @@ class RefundDetails(models.Model):
     payout_type = models.CharField(max_length=100, blank=True)
     payout_size = models.PositiveIntegerField(null=True, blank=True)
 
+    class Meta:
+        constraints = [
+            # One payout proof per file (audit 2026-12-09 L-2).
+            models.UniqueConstraint(
+                fields=['payout_key'], condition=~models.Q(payout_key=''), name='refund_unique_payout_key',
+            ),
+        ]
+
     def __str__(self):
         return f'Refund of {self.original.reference}'
 
@@ -651,6 +662,8 @@ class RequestPayment(CreatedAtModel):
     rate = models.DecimalField(max_digits=18, decimal_places=6, null=True, blank=True)
     foreign_amount = models.DecimalField(**MONEY, null=True, blank=True)
     evidence_key = models.CharField(max_length=500, unique=True)
+    # The form's token, so a retry after a lost response finds this payment (audit 2026-12-09 L-7).
+    client_token = models.UUIDField(null=True, blank=True, editable=False)
     evidence_name = models.CharField(max_length=255)
     evidence_type = models.CharField(max_length=100)
     evidence_size = models.PositiveIntegerField()
@@ -658,6 +671,12 @@ class RequestPayment(CreatedAtModel):
 
     class Meta:
         ordering = ['created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['request', 'client_token'], condition=models.Q(client_token__isnull=False),
+                name='request_payment_unique_client_token',
+            ),
+        ]
 
     def __str__(self):
         return f'{self.request.reference} payment {self.amount}'
@@ -712,3 +731,26 @@ class ExportPreset(TimeStampedModel):
 
     def __str__(self):
         return self.name
+
+
+class HeldChange(CreatedAtModel):
+    """A change to a transaction that went through, waiting for the two approvals
+    (an edit after review, or changes asked for by the reviewer, that takes a
+    credit client over its limit or leaves more owed on a part payment). Until
+    it is approved the transaction stands as it was, charge included; approved,
+    the change is checked again and applied; rejected, it is dropped
+    (audit 2026-12-09 H-2). While one is held the transaction's
+    `approval_stage` says which approval it waits for."""
+
+    request = models.OneToOneField(ServiceRequest, on_delete=models.CASCADE, related_name='held_change')
+    # The form as the submitter sent it, checked again by the same rules when approved.
+    data = models.JSONField()
+    # What it changes, as the history shows it: [[label, old, new], ...].
+    changes = models.JSONField(default=list)
+    # An edit after review (stage E), or changes the reviewer asked for.
+    after_review = models.BooleanField(default=False)
+    reason = models.CharField(max_length=300, blank=True, default='')
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='+')
+
+    def __str__(self):
+        return f'{self.request.reference} change awaiting approval'

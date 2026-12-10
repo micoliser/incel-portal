@@ -446,13 +446,37 @@ def check_people_prices(data, errors, field_errors, *, names_field, people_label
     return fx, zero
 
 
+# Control characters (other than tab, line feed and carriage return) that text
+# pasted from Word or a PDF can carry. A spreadsheet cannot hold them, so one
+# would break every export that includes it (audit 2026-12-09 M-2).
+CONTROL_CHARACTERS = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+
+
+def without_controls(value):
+    """The value with control characters removed from every string in it."""
+    if isinstance(value, str):
+        return CONTROL_CHARACTERS.sub('', value)
+    if isinstance(value, Mapping):
+        return {key: without_controls(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [without_controls(item) for item in value]
+    return value
+
+
+class PlainCharField(serializers.CharField):
+    """Typed text without control characters."""
+
+    def to_internal_value(self, data):
+        return super().to_internal_value(without_controls(data))
+
+
 def collect(serializer, data):
     """Run every field of the serializer, keeping what is valid and every error,
     so the checks that compare fields can still run and report at once."""
     values, errors = {}, {}
     for field in serializer._writable_fields:
         validate_method = getattr(serializer, f'validate_{field.field_name}', None)
-        primitive = field.get_value(data)
+        primitive = without_controls(field.get_value(data))
         try:
             value = field.run_validation(primitive)
             if validate_method is not None:
@@ -684,6 +708,9 @@ class RequestSerializer(serializers.Serializer):
         payment_type = data.get('payment_type')
         party_type = data.get('party_type')
         cash_client_id = data.pop('cash_client_id', None)
+        # A change keeps the request's own client even if it was made inactive
+        # since (as approving it does; audit 2026-12-09 L-9).
+        editing = self.context.get('editing')
         if cash_client_id and payment_type == ServiceRequest.PaymentType.CASH:
             if self.uses_discount and party_type == ServiceRequest.PartyType.AFFILIATE:
                 errors['cash_client_id'] = 'An affiliate is typed by name, not picked from the cash clients.'
@@ -691,7 +718,9 @@ class RequestSerializer(serializers.Serializer):
                 cash_client = CashClient.objects.filter(pk=cash_client_id).first()
                 if cash_client is None:
                     errors['cash_client_id'] = 'This cash client no longer exists. Pick another or type the name.'
-                elif cash_client.status != CashClient.Status.ACTIVE:
+                elif cash_client.status != CashClient.Status.ACTIVE and not (
+                    editing is not None and editing.cash_client_id == cash_client.pk
+                ):
                     errors['cash_client_id'] = f'{cash_client.name} is inactive. Pick another or type the name.'
                 else:
                     data['client_name'] = cash_client.name
@@ -701,7 +730,9 @@ class RequestSerializer(serializers.Serializer):
             client = CreditClient.objects.filter(pk=client_id).first() if client_id else None
             if client is None:
                 errors['client_id'] = 'Choose the credit client.'
-            elif client.status != CreditClient.Status.ACTIVE:
+            elif client.status != CreditClient.Status.ACTIVE and not (
+                editing is not None and editing.client_id == client.pk
+            ):
                 errors['client_id'] = f'{client.name} is inactive and cannot take requests on credit.'
             else:
                 data['client_name'] = client.name
@@ -858,6 +889,7 @@ class PaymentSerializer(serializers.Serializer):
     evidence = EvidenceSerializer(required=False, allow_null=True)
     evidence_files = evidence_files_field()
     check_only = serializers.BooleanField(required=False, default=False)
+    client_token = serializers.UUIDField(required=False, allow_null=True)
 
     def to_internal_value(self, data):
         if not isinstance(data, Mapping):

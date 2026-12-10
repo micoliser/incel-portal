@@ -404,6 +404,13 @@ under each. A few things to know:
   the two rates.
 - One currency has one rate on a transaction: a second section in the same
   currency uses the rate already given.
+- If a rate is more than 25% above or below the last rate used for that
+  currency, the form shows the last rate in amber and asks you to check
+  yours (15,000 typed for 1,500 makes every Naira figure ten times too big).
+  It is only a warning: a correct rate can still be saved.
+- With a price per person, each person's Naira amount is rounded to the kobo
+  and the Naira total is their sum, so it can differ by a few kobo from the
+  foreign total × the rate.
 - A credit client is always priced in its own currency, and its credit is
   charged the selling price as typed.
 - The client may pay in another currency than the prices. The amount received
@@ -445,11 +452,19 @@ something (for example a PNR already used), you are taken back to that step.
   submitter can click "Ask to edit"
   and say what needs to change and why. The head of Operations sees "Edit
   requested" on the request (the requests list can also be filtered by it)
-  and clicks "Grant edit" or "Decline" (with a reason). If it is granted, the
-  submitter clicks "Make the changes" and changes it once, in the same form,
-  checked like a new request; a credit amount is charged again and may need
-  both approvals again. It then goes back to the head of Operations for
-  review. Tourism Accounts and everyone told about the transaction are told.
+  and clicks "Grant edit" or "Decline" (with a reason). Nobody grants their
+  own: when the head of Operations asks to edit their own transaction, the
+  Tourism manager decides. If it is granted, the submitter clicks "Make the
+  changes" and changes it once, in the same form, checked like a new
+  request; a credit amount is charged again. It then goes back to the head
+  of Operations for review.
+- **A change that needs approval:** if a change takes a credit client over
+  its limit, or leaves more owed on a part payment, it waits for the first
+  approval and the ED's. Until then the transaction stays exactly as it was,
+  including the client's balance, and its page shows the change waiting. If
+  the change is approved it is applied and the transaction is reviewed
+  again. If it is rejected, nothing changes, and a granted edit can still be
+  used for a different change. Tourism Accounts and everyone told about the transaction are told.
   The export marks it "Edited after review" and shows the figures as they
   are now. Every step and every change is in the request's history.
 - **Part payments (cash):** if the client paid less than the selling price,
@@ -466,8 +481,10 @@ something (for example a PNR already used), you are taken back to that step.
   "Add payment". It then goes back to the head of Operations for review, and
   Tourism Accounts is told. Repeat for each payment until it is paid; more
   than the selling price is labelled "Overpaid".
-- **Monday reminder:** every Monday at 9am, everyone told about a transaction
-  that still owes money gets one list of them, in the portal and by email.
+- **Monday reminder:** every Monday at 9am, a list of the cash transactions
+  that still owe money goes out in the portal and by email: each submitter
+  gets their own, and the head of Operations, Tourism Accounts and Internal
+  Control get all of them.
 - **Refunds:** Refund is one of the services in "New request" (search for
   the transaction by reference, PNR or client), or click "Request a refund"
   on the transaction, which opens the same steps with it picked. The steps:
@@ -499,11 +516,12 @@ something (for example a PNR already used), you are taken back to that step.
     the proof (up to 5 files). A refund's supporting documents can also be
     up to 5 files.
   - The transaction shows "Partly refunded" or "Refunded" and lists its
-    refunds. A transaction with a refund cannot be voided, and an approved
-    refund cannot be cancelled.
+    refunds. A transaction with a refund cannot be voided or cancelled, and
+    an approved refund cannot be cancelled. A change that leaves less paid
+    than was refunded is refused.
 - **Comments:** anyone who can see a request can comment on it in the Activity
   panel, at any time. The submitter and
-  earlier commenters are told in the portal.
+  earlier commenters who can still open the request are told in the portal.
 - **Overpaid:** when a client paid more than the selling price, the request is
   labelled "Overpaid" with the extra amount. It is a label only.
 

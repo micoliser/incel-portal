@@ -40,8 +40,10 @@ class _CleanedField(serializers.Field):
         super().__init__(**kwargs)
 
     def to_internal_value(self, data):
+        from service_requests.validation import without_controls
+
         try:
-            return self.rule(data)
+            return self.rule(without_controls(data))
         except FieldError as error:
             raise serializers.ValidationError(str(error))
 

@@ -25,6 +25,9 @@ but submit or approve only if an audience names them, so the approvals stay
 with the people they belong to. Nobody approves their own request (services.py).
 Whoever submitted a request always sees it, even after leaving its audiences.
 """
+import contextvars
+from contextlib import contextmanager
+
 
 from django.contrib.auth import get_user_model
 from django.db.models import Q
@@ -79,9 +82,36 @@ def users_for(service, *purposes):
     return User.objects.filter(condition, is_active=True).distinct()
 
 
+# Inside `remembered()`: each person's involvement, worked out once (audit 2026-12-09 L-10).
+_remembered = contextvars.ContextVar('service_request_involvement', default=None)
+
+
+@contextmanager
+def remembered():
+    """Work out each person's involvement once for the block (one detail's
+    allowed actions ask a dozen questions). Nothing outlives the block."""
+    token = _remembered.set({})
+    try:
+        yield
+    finally:
+        _remembered.reset(token)
+
+
 def involvement(user):
     """Every (service, purpose) whose audiences name this user, worked out in a
-    few queries instead of one or two per question.
+    few queries instead of one or two per question (once per `remembered()` block).
+    """
+    memo = _remembered.get()
+    key = getattr(user, 'pk', None)
+    if memo is not None and key is not None:
+        if key not in memo:
+            memo[key] = _involvement(user)
+        return memo[key]
+    return _involvement(user)
+
+
+def _involvement(user):
+    """Every (service, purpose) whose audiences name this user.
 
     This is the in-memory twin of `_condition` (which `users_for` uses to find
     recipients): the two must always agree, and a test checks that they do.

@@ -350,6 +350,17 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
   package: PackageDetails | null;
   components: PackageComponent[];
   client_id: string | null;
+  /**
+   * A change to this transaction waiting for the two approvals, or null. Until it is
+   * approved the transaction stands as it was; rejected, the change is dropped.
+   */
+  held_change?: {
+    changes: [string, string, string][];
+    reason: string;
+    after_review: boolean;
+    created_at: string;
+    created_by: UserSummary | null;
+  } | null;
   /** A cash request's client picked from the cash client list, or null for a typed name. */
   cash_client?: { id: string; name: string; status: "active" | "inactive" } | null;
   cost_price: string;
@@ -835,6 +846,8 @@ export type PaymentPayload = {
   evidence: Evidence | null;
   evidence_files?: Evidence[];
   check_only?: boolean;
+  /** One per payment form, so a retry after a lost response finds the payment it saved. */
+  client_token?: string;
 };
 
 /** Checks a later payment without saving it (before its proof is uploaded). */
@@ -1012,4 +1025,45 @@ export function parseAmount(value: string | null | undefined): number | null {
   if (!text) return null;
   const number = Number(text);
   return Number.isFinite(number) ? number : null;
+}
+
+/** The last rate to Naira used for each foreign currency (a transaction or a later payment). */
+export type LastRates = Record<string, { rate: string; at: string }>;
+
+let lastRatesRequest: Promise<LastRates> | null = null;
+
+/**
+ * The last rates, fetched once per page load (an error gives none, so the
+ * forms never block on it).
+ */
+export function fetchLastRates(): Promise<LastRates> {
+  lastRatesRequest ??= apiClient
+    .get<{ rates: LastRates }>("/service-requests/last-rates")
+    .then((response) => response.data.rates)
+    .catch(() => {
+      lastRatesRequest = null;
+      return {};
+    });
+  return lastRatesRequest;
+}
+
+/** How far from the last rate a typed rate may be before the form warns. */
+export const RATE_WARNING_SPREAD = 0.25;
+
+/**
+ * A soft warning when a typed rate is far from the last rate used for that
+ * currency (a typo such as 15,000 for 1,500 multiplies every Naira figure).
+ * Never blocks; "" when the rate looks right or there is nothing to compare.
+ */
+export function rateWarning(currency: string, typed: string, rates: LastRates): string {
+  const last = currency ? rates[currency] : undefined;
+  const value = Number(typed.replace(/,/g, ""));
+  const previous = last ? Number(last.rate) : NaN;
+  if (!last || !typed.trim() || !Number.isFinite(value) || value <= 0 || !Number.isFinite(previous) || previous <= 0) {
+    return "";
+  }
+  if (Math.abs(value - previous) / previous <= RATE_WARNING_SPREAD) return "";
+  const shown = previous.toLocaleString("en-NG", { maximumFractionDigits: 6 });
+  const day = new Date(last.at).toLocaleDateString("en-NG", { day: "numeric", month: "short", year: "numeric" });
+  return `The last ${currency} rate used was ₦${shown} (${day}). Check this rate before you go on.`;
 }

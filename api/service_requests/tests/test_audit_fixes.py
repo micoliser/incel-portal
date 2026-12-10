@@ -267,6 +267,18 @@ class SetupCheckTests(RequestTestBase):
         call_command('check_service_requests_setup', stdout=out)
         self.assertIn('the unit is inactive', out.getvalue())
 
+    # Audit 2026-12-09 L-3: the deploy check warns when no unit is set to manage cash clients.
+    def test_l3_warns_without_a_cash_client_unit(self):
+        out = io.StringIO()
+        call_command('check_service_requests_setup', stdout=out)
+        self.assertIn('Cash clients: no active unit is set to manage them', out.getvalue())
+        self.accounts.cash_client_access = Unit.CreditClientAccess.MANAGE
+        self.accounts.save()
+        out = io.StringIO()
+        call_command('check_service_requests_setup', stdout=out)
+        self.assertNotIn('no active unit is set to manage them', out.getvalue())
+        self.assertIn('Members manage', out.getvalue())
+
 
 class HostileInputTests(RequestTestBase):
     """L-1 to L-3: odd numbers and payloads get a field error, never a 500."""

@@ -7,7 +7,8 @@ from decimal import Decimal
 
 from applications.models import AuditLog
 from notifications.models import Notification
-from service_requests.models import RequestEvent, ReviewDay
+from service_requests.models import RequestEvent, ReviewDay, TicketDetails
+from service_requests.tests.test_api import BASE
 from service_requests.tests.test_export import ExportTestBase
 from service_requests.tests.test_review import PAST, ReviewTestBase
 
@@ -138,17 +139,48 @@ class EditingTests(EditTestBase):
         self.assertTrue(self.get(reviewed['id'], self.agent)['allowed']['request_edit'])
 
     def test_an_edit_over_the_limit_needs_the_approvals_again(self):
+        # Held for the approvals: the transaction stands as reviewed, charge included (audit 2026-12-09 H-2).
         reviewed = self.reviewed(self.credit_ticket(selling_price='100000', cost_price='90000'))
         self.ask(reviewed['id'])
         self.grant(reviewed['id'])
         response = self.post(
             f'{reviewed["id"]}/resubmit', self.credit_ticket(selling_price='900000', cost_price='800000'), user=self.agent,
         )
-        self.assertEqual((response.data['status'], response.data['review_status']), ('pending_approval', ''))
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.data
+        self.assertEqual((data['status'], data['review_status'], data['approval_stage']), ('submitted', 'reviewed', 'first'))
+        self.assertEqual(data['selling_price'], '100000.00')
+        self.assertIn('Selling price', [label for label, _old, _new in data['held_change']['changes']])
+        self.client_ngn.refresh_from_db()
+        self.assertEqual(self.client_ngn.credit_utilization, Decimal('300000.00'))  # the old charge stays
+        self.assertFalse(data['allowed']['resubmit'])  # one change at a time
+        self.as_user(self.manager)
+        queue = self.client.get(BASE, {'awaiting_me': 'true'}).data['results']
+        self.assertIn(reviewed['id'], [str(row['id']) for row in queue])
         self.post(f'{reviewed["id"]}/approve', user=self.manager)
         response = self.post(f'{reviewed["id"]}/approve', user=self.ed)
-        self.assertEqual((response.data['review_status'], response.data['review_day']), ('awaiting', str(PAST)))
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.data
+        self.assertEqual((data['review_status'], data['review_day'], data['approval_stage']), ('awaiting', str(PAST), ''))
+        self.assertEqual((data['selling_price'], data['held_change'], data['edit_status']), ('900000.00', None, ''))
+        self.client_ngn.refresh_from_db()
+        self.assertEqual(self.client_ngn.credit_utilization, Decimal('1100000.00'))  # approved over the limit
         self.assertEqual(self.post(f'{reviewed["id"]}/review', user=self.ops_head).status_code, 200)
+
+    def test_rejecting_a_held_edit_keeps_the_transaction(self):
+        reviewed = self.reviewed(self.credit_ticket(selling_price='100000', cost_price='90000'))
+        self.ask(reviewed['id'])
+        self.grant(reviewed['id'])
+        self.post(f'{reviewed["id"]}/resubmit', self.credit_ticket(selling_price='900000', cost_price='800000'), user=self.agent)
+        response = self.post(f'{reviewed["id"]}/reject', {'reason': 'Too much'}, user=self.manager)
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.data
+        self.assertEqual((data['status'], data['review_status'], data['approval_stage']), ('submitted', 'reviewed', ''))
+        self.assertEqual((data['selling_price'], data['held_change'], data['edit_status']), ('100000.00', None, 'granted'))
+        self.client_ngn.refresh_from_db()
+        self.assertEqual(self.client_ngn.credit_utilization, Decimal('300000.00'))
+        self.assertIsNotNone(TicketDetails.objects.get(request_id=reviewed['id']).active_pnr)  # its PNR is kept
+        self.assertTrue(self.get(reviewed['id'], self.agent)['allowed']['resubmit'])  # a different change can still be made
 
 
 class ExportTests(ExportTestBase):

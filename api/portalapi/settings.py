@@ -108,6 +108,11 @@ ASGI_APPLICATION = 'portalapi.asgi.application'
 # Check if running tests
 IS_TESTING = 'test' in sys.argv and 'pytest' not in sys.modules
 
+# Tests create many users: a fast hasher cuts the suite's time (audit 2026-12-09
+# I-4). Test runs only; real passwords keep the default hashers.
+if IS_TESTING:
+    PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
+
 # The built-in fallbacks for the signing key and the database password are
 # public, so they are only acceptable for local development and tests. Anywhere
 # else a missing value must stop the process: tokens signed with a known key

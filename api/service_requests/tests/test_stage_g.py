@@ -164,7 +164,7 @@ class FlowTests(RefundTestBase):
         self.assertFalse(detail['allowed']['approve'])
         # Hidden from the ED until Internal Control recommends it.
         self.assertEqual(self.post(f'{refund["id"]}/approve', user=self.ed).status_code, 404)
-        self.assertEqual(self.post(f'{refund["id"]}/approve', user=self.sales_head).status_code, 403)
+        self.assertEqual(self.post(f'{refund["id"]}/approve', user=self.sales_head).status_code, 409)  # moved on (L-6)
         self.assertIn('ctl@example.com', self.told('service_request_refund_to_check'))
         self.as_user(self.controller)
         self.assertIn(refund['id'], [row['id'] for row in self.client.get(BASE, {'awaiting_me': 'true'}).data['results']])

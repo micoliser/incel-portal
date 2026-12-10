@@ -15,7 +15,7 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { apiClient } from "@/lib/api-client";
+import { useMe } from "@/lib/use-me";
 import { CURRENCIES, fetchClients, formatMoney, isNegative, type CreditClient } from "@/lib/api/clients";
 import { hasNextPage } from "@/lib/api/types";
 import { extractApiErrorMessage } from "@/lib/api-errors";
@@ -25,7 +25,7 @@ const COLUMNS = 8;
 
 export default function ClientsPage() {
   const router = useRouter();
-  const [canManage, setCanManage] = useState(false);
+  const canManage = Boolean(useMe()?.can_manage_clients);
   const [clients, setClients] = useState<CreditClient[]>([]);
   const [count, setCount] = useState(0);
   const [page, setPage] = useState(1);
@@ -40,13 +40,6 @@ export default function ClientsPage() {
   const [editing, setEditing] = useState<CreditClient | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const sentinel = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    apiClient
-      .get<{ can_manage_clients?: boolean }>("/me")
-      .then((response) => setCanManage(Boolean(response.data.can_manage_clients)))
-      .catch(() => setCanManage(false));
-  }, []);
 
   // A new search, filter or reload starts again from the first page.
   useEffect(() => {

@@ -840,15 +840,19 @@ export default function RequestDetailPage() {
     }
     const ok =
       reasonFor === "reject"
-        ? await act("reject", () => rejectRequest(request.id, reason.trim()), "Request rejected.")
+        ? await act(
+            "reject",
+            () => rejectRequest(request.id, reason.trim()),
+            request.held_change ? "Change rejected. The transaction stays as it was." : "Request rejected.",
+          )
         : reasonFor === "change"
           ? await act("change", () => requestChange(request.id, reason.trim()), "Sent back to the submitter for changes.")
           : reasonFor === "void"
             ? await act("void", () => voidRequest(request.id, reason.trim()), "Transaction voided.")
             : reasonFor === "edit"
-              ? await act("edit", () => requestEdit(request.id, reason.trim()), "Asked the head of Operations.")
+              ? await act("edit", () => requestEdit(request.id, reason.trim()), "Asked. You are told when it is granted or declined.")
               : reasonFor === "payment"
-                ? await act("payment", () => requestPayment(request.id, reason.trim()), "Asked the head of Operations.")
+                ? await act("payment", () => requestPayment(request.id, reason.trim()), "Asked. You are told when it is granted or declined.")
               : reasonFor === "decline_edit"
                 ? await act("decline_edit", () => declineEdit(request.id, reason.trim()), "Edit declined.")
               : reasonFor === "recommend"
@@ -1158,6 +1162,50 @@ export default function RequestDetailPage() {
         </div>
       ) : null}
 
+      {request.held_change ? (
+        <div className="flex flex-col gap-4 rounded-xl border border-amber-500/40 bg-amber-500/[0.07] p-5 md:flex-row md:items-start md:justify-between">
+          <div className="min-w-0">
+            <p className="font-semibold text-foreground">
+              {request.approval_stage === "first"
+                ? "A change waiting for the first approval"
+                : "A change waiting for the ED's final approval"}
+            </p>
+            <p className="mt-1 text-sm text-foreground/80">
+              {request.held_change.created_by?.full_name ?? "The submitter"} changed this transaction.{" "}
+              {request.held_change.reason} Until the change is approved, the transaction stays as it was
+              {request.payment_type === "credit" ? ", and so does the client's balance" : ""}. If it is rejected,
+              nothing changes.
+            </p>
+            {request.held_change.changes.length ? (
+              <ul className="mt-2 space-y-1 text-xs text-muted-foreground">
+                {request.held_change.changes.map(([label, before, after]) => (
+                  <li key={label} className="break-words">
+                    <span className="font-medium text-foreground">{label}</span>: {before || "(empty)"} →{" "}
+                    <span className="text-foreground">{after || "(empty)"}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+          {allowed.approve ? (
+            <div className="flex gap-2 shrink-0">
+              <Button variant="outline" onClick={() => setReasonFor("reject")} disabled={busy !== null}>
+                <ShieldX className="mr-1.5 size-4" />
+                Reject the change
+              </Button>
+              <Button
+                onClick={() => setConfirmApprove(true)}
+                disabled={busy !== null}
+                className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
+              >
+                <ShieldCheck className="mr-1.5 size-4" />
+                {request.approval_stage === "first" ? "Give first approval" : "Give final approval"}
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {pending && !refund ? (
         <div className="flex flex-col gap-4 rounded-xl border border-amber-500/40 bg-amber-500/[0.07] p-5 md:flex-row md:items-center md:justify-between">
           <div>
@@ -1219,7 +1267,7 @@ export default function RequestDetailPage() {
             ) : null}
             <p className="mt-2 text-sm text-foreground/80">
               {!allowed.decide_edit
-                ? "The head of Operations grants or declines it."
+                ? "The head of Operations grants or declines it (the Tourism manager, for their own)."
                 : asking === "payment"
                   ? `${owed ? `${formatMoney(owed.amount, owed.currency)} is still owed. ` : ""}Granting lets them add one payment with its proof. It then comes back to you for review.`
                   : "Granting allows one round of changes, checked like a new request. It then comes back to you for review."}
@@ -1596,7 +1644,9 @@ export default function RequestDetailPage() {
           <DialogHeader>
             <DialogTitle>
               {reasonFor === "reject"
-                ? "Reject this request"
+                ? request.held_change
+                  ? "Reject this change"
+                  : "Reject this request"
                 : reasonFor === "change"
                   ? "Ask for changes"
                   : reasonFor === "void"
@@ -1617,15 +1667,17 @@ export default function RequestDetailPage() {
             </DialogTitle>
             <DialogDescription>
               {reasonFor === "reject"
-                ? "The submitter and everyone involved are told why. The client's balance does not change."
+                ? request.held_change
+                  ? "The change is dropped and the transaction stays as it was. The submitter is told why."
+                  : "The submitter and everyone involved are told why. The client's balance does not change."
                 : reasonFor === "change"
                   ? "The submitter is told what to change. Once they resubmit it, it comes back for review."
                   : reasonFor === "edit"
-                    ? `Say what needs to change and why. The head of Operations grants or declines it. A grant allows one round of changes, then it is reviewed again, and Tourism Accounts and everyone told about it hear of the change.`
+                    ? `Say what needs to change and why. The head of Operations grants or declines it (the Tourism manager, for their own). A grant allows one round of changes, then it is reviewed again, and Tourism Accounts and everyone told about it hear of the change.`
                   : reasonFor === "decline_edit"
                     ? "The submitter is told why. They can ask again."
                   : reasonFor === "payment"
-                    ? `${owed ? `${formatMoney(owed.amount, owed.currency)} is still owed. ` : ""}The head of Operations grants it, then you add the payment with its proof. A note is optional.`
+                    ? `${owed ? `${formatMoney(owed.amount, owed.currency)} is still owed. ` : ""}The head of Operations (the Tourism manager, for their own) grants it, then you add the payment with its proof. A note is optional.`
                   : reasonFor === "recommend"
                     ? `Say what you checked. The ED sees the refund of ${refundAmount} only now, with your comment, and approves or rejects it.`
                   : reasonFor === "send_back"
@@ -1663,7 +1715,9 @@ export default function RequestDetailPage() {
             <Button onClick={submitReason} disabled={busy !== null} className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
               {busy ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : null}
               {reasonFor === "reject"
-                ? "Reject request"
+                ? request.held_change
+                  ? "Reject change"
+                  : "Reject request"
                 : reasonFor === "change"
                   ? "Send back"
                   : reasonFor === "void"
@@ -1720,7 +1774,13 @@ export default function RequestDetailPage() {
           <DialogHeader>
             <DialogTitle>{request.approval_stage === "first" ? "Give the first approval?" : "Give the final approval?"}</DialogTitle>
             <DialogDescription>
-              {refund
+              {request.held_change
+                ? request.approval_stage === "first"
+                  ? "The change then goes to the ED for the final approval."
+                  : `The change is then applied${
+                      request.payment_type === "credit" ? " and the client's balance updated" : ""
+                    }, and the transaction is reviewed again. Everyone involved is told.`
+                : refund
                 ? request.approval_stage === "first"
                   ? "Internal Control then checks it and recommends it to the ED, or sends it back."
                   : refund.method === "credit_note"

@@ -2,7 +2,8 @@
 
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { FOREIGN_CURRENCIES } from "@/lib/api/service-requests";
+import { FOREIGN_CURRENCIES, rateWarning } from "@/lib/api/service-requests";
+import { useLastRates } from "@/lib/use-last-rates";
 import { cn } from "@/lib/utils";
 
 import type { Fx } from "./model";
@@ -31,6 +32,8 @@ type Props = {
 export function CurrencyFields({ id, fx, fixed, currency, rate, onCurrency, onRate, currencyError, rateError, rateHint }: Props) {
   const code = fixed || currency;
   const rateLabel = `Rate (₦ per ${code || "unit"})`;
+  const lastRates = useLastRates();
+  const warning = fx?.locked || rateError ? "" : rateWarning(code, rate, lastRates);
   return (
     <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
       <Field id={`${id}_currency`} label="Currency" required error={currencyError}>
@@ -68,8 +71,13 @@ export function CurrencyFields({ id, fx, fixed, currency, rate, onCurrency, onRa
             onChange={(event) => onRate(event.target.value)}
             aria-invalid={Boolean(rateError)}
             aria-describedby={rateError ? `${id}_rate-error` : undefined}
-            className={cn(rateError && "border-destructive")}
+            className={cn(rateError && "border-destructive", warning && "border-amber-500")}
           />
+          {warning ? (
+            <p role="status" className="text-xs text-amber-800 dark:text-amber-200">
+              {warning}
+            </p>
+          ) : null}
         </Field>
       )}
     </div>

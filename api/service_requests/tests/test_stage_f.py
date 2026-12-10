@@ -11,7 +11,7 @@ from django.utils import timezone
 from applications.models import AuditLog
 from notifications.models import Notification
 from service_requests import payments
-from service_requests.models import RequestEvent, RequestPayment, ReviewDay, ServiceRequest
+from service_requests.models import Audience, RequestEvent, RequestPayment, ReviewDay, ServiceRequest
 from service_requests.services import remind_unpaid_balances
 from service_requests.tests.test_export import ExportTestBase
 from service_requests.tests.test_review import PAST, ReviewTestBase
@@ -101,7 +101,10 @@ class SubmittingTests(PartPaymentTestBase):
         self.assertEqual((same.data['status'], same.data['review_status']), ('approved', 'awaiting'))  # less owed: no approval
         self.post(f'{created["id"]}/request-change', {'reason': 'Again'}, user=self.ops_head)
         more = self.post(f'{created["id"]}/resubmit', self.part_paid(paid='50000'), user=self.agent)
-        self.assertEqual((more.data['status'], more.data['approval_stage']), ('pending_approval', 'first'))
+        # Held: the transaction stays as it was until the change is approved (audit 2026-12-09 H-2).
+        self.assertEqual((more.data['status'], more.data['approval_stage']), ('approved', 'first'))
+        self.assertEqual(more.data['amount_paid'], '120000.00')
+        self.assertIsNotNone(more.data['held_change'])
         self.assertIn('More is now owed', RequestEvent.objects.filter(request_id=created['id'], action='sent_for_approval').first().note)
 
 
@@ -214,6 +217,8 @@ class ReminderTests(PartPaymentTestBase):
         self.submit(self.ticket(pnr='FULL02', evidence=self.evidence(key='f2.pdf')))  # paid
         Notification.objects.all().delete()
         mail.outbox.clear()
+        # Internal Control: those who recommend refunds.
+        Audience.objects.create(service='refund', purpose='recommend', kind='unit_members', unit=self.tic)
 
         told = remind_unpaid_balances()
         notices = Notification.objects.filter(notification_type='service_request_unpaid_balances')
@@ -222,8 +227,11 @@ class ReminderTests(PartPaymentTestBase):
         self.assertIn(first['reference'], mine.body)
         self.assertIn(second['reference'], mine.body)
         self.assertIn('₦149,300.00 owed by AFRIWINGS (not paid)', mine.body)
-        self.assertTrue({'ctl@example.com', 'head@example.com', 'tm@example.com', 'saleshead@example.com'}
-                        <= set(notices.values_list('recipient__username', flat=True)))
+        # The submitters, the head of Operations, Tourism Accounts and Internal Control (decided 2026-12-10).
+        self.assertEqual(
+            set(notices.values_list('recipient__username', flat=True)),
+            {'agent@example.com', 'head@example.com', 'acc@example.com', 'ctl@example.com'},
+        )
         self.assertEqual(sum(1 for message in mail.outbox if 'agent@example.com' in message.to), 1)
 
     def test_nothing_owed_nothing_sent(self):

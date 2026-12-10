@@ -189,6 +189,10 @@ test.describe("service requests for a submitter", () => {
 
   test("prices a ticket in USD from a USD discount, paid in Naira", async ({ page }) => {
     await fakeStorage(page);
+    // The last USD rate used, so the rate warning has something to compare with.
+    await page.route("**/service-requests/last-rates", (route) =>
+      route.fulfill({ json: { rates: { USD: { rate: "1500", at: "2026-12-09T09:00:00+01:00" } } } }),
+    );
     await start(page, "Cash");
     const body = main(page);
     await field(body, "Client name").fill("AFRIWINGS");
@@ -206,7 +210,11 @@ test.describe("service requests for a submitter", () => {
     await body.getByRole("switch", { name: "Airline commission" }).click();
     await body.getByRole("switch", { name: "Discount in another currency" }).click();
     await choose(page, page.locator("#ticket-discount_currency"), "USD");
+    // A rate far from the last one is flagged, never blocked (audit I-2).
+    await page.locator("#ticket-discount_rate").fill("15000");
+    await expect(body.getByText("The last USD rate used was ₦1,500")).toBeVisible();
     await page.locator("#ticket-discount_rate").fill("1500");
+    await expect(body.getByText("The last USD rate used was ₦1,500")).toHaveCount(0);
     await field(body, "Published fare").fill("1000");
     await field(body, "Net commission").fill("100");
     await field(body, "Commission given").fill("40");
@@ -557,7 +565,7 @@ test.describe("editing a reviewed transaction", () => {
     await ask.getByRole("textbox", { name: "Reason" }).fill("The vendor charged less than booked.");
     await ask.getByRole("button", { name: "Ask" }).click();
     await expect(body.getByText("Edit requested", { exact: true }).first()).toBeVisible();
-    await expect(body.getByText("The head of Operations grants or declines it.")).toBeVisible();
+    await expect(body.getByText("The head of Operations grants or declines it (the Tourism manager, for their own).")).toBeVisible();
 
     // The head of Operations finds it with the filter, and declines with a reason.
     await reviewer.goto("/service-requests/requests");
@@ -657,7 +665,7 @@ test.describe("part payments", () => {
     const ask = page.getByRole("dialog", { name: "Ask to add a payment" });
     await ask.getByRole("textbox", { name: "Note (optional)" }).fill("The client transferred the rest today.");
     await ask.getByRole("button", { name: "Ask" }).click();
-    await expectToast(page, "Asked the head of Operations.");
+    await expectToast(page, "Asked. You are told when it is granted or declined.");
     await supervisor.reload();
     await expect(main(supervisor).getByText(`${USERS.peer.name} asked to add a payment to this transaction`)).toBeVisible();
     await main(supervisor).getByRole("button", { name: "Grant payment" }).click();

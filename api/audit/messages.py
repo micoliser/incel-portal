@@ -269,6 +269,11 @@ def build_message(action, metadata, target_type='', target_id=''):
         what = 'reviewed all' if action == 'SERVICE_REQUESTS_DAY_REVIEWED' else 'closed the day with'
         return f'Service requests of {day}: {what} {count} transaction{"" if count == 1 else "s"}.'
 
+    if action.startswith('SERVICE_REQUESTS_EXPORT_PRESET_'):
+        name = _clean_text(payload.get('name'), fallback='an export preset')
+        what = {'SAVED': 'Saved', 'CHANGED': 'Changed', 'DELETED': 'Deleted'}.get(action.rsplit('_', 1)[-1], 'Changed')
+        return f'{what} the export preset "{name}".'
+
     if action == 'SERVICE_REQUESTS_EXPORTED':
         start = _clean_text(payload.get('start'), fallback='a day')
         end = _clean_text(payload.get('end'), fallback=start)
@@ -302,6 +307,10 @@ def build_message(action, metadata, target_type='', target_id=''):
             'SERVICE_REQUEST_REFUND_RECOMMENDED': 'was recommended to the ED by Internal Control',
             'SERVICE_REQUEST_REFUND_SENT_BACK': 'was sent back by Internal Control',
             'SERVICE_REQUEST_REFUND_PAID_OUT': 'was paid out',
+            'SERVICE_REQUEST_REFUND_STATUS_CHANGED': (
+                'is now ' + _humanize_token(payload.get('refund_status') or 'not refunded').lower()
+                + (f' (by {payload.get("refund_reference")})' if payload.get('refund_reference') else '')
+            ),
         }.get(action, 'changed')
         message = f'{reference} {verb}: {_clean_text(payload.get("title"), fallback="")}'.rstrip(': ') + '.'
         moved = payload.get('utilization')

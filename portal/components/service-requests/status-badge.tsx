@@ -52,7 +52,10 @@ export function RequestStatusBadge({
         ? "Pending first approval"
         : status === "pending_approval" && stage === "recommend"
           ? "With Internal Control"
-          : STATUS_LABELS[status];
+          : (status === "submitted" || status === "approved") && (stage === "first" || stage === "final")
+            ? // A change to a transaction that went through, held for approval.
+              `${STATUS_LABELS[status]} · change to approve`
+            : STATUS_LABELS[status];
   return <Badge variant={VARIANTS[status]}>{label}</Badge>;
 }
 

@@ -5,11 +5,13 @@ balance is read and changed, so two requests cannot both spend the same
 balance.
 """
 
+import json
 import logging
 from decimal import Decimal
 
 from django.conf import settings
-from django.db import IntegrityError, transaction
+from django.core.serializers.json import DjangoJSONEncoder
+from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
@@ -35,6 +37,7 @@ from .models import (
     ApprovalDecision,
     Audience,
     EvidenceFile,
+    HeldChange,
     ReferenceCounter,
     RequestEvent,
     RequestPayment,
@@ -215,6 +218,23 @@ def check_files(evidence, extras, check):
     return checked[0], (checked[1:] if extras is not None else None)
 
 
+def recheck_files(files, *, user=None, own=None, message=EVIDENCE_IN_USE):
+    """Inside the transaction that saves them: lock each file's key, then check
+    again that nothing took it since it was checked (two saves at the same moment
+    would otherwise both pass; audit 2026-12-09 L-2). The same rules as the check:
+    `user` and `own` as for `_in_use`."""
+    keys = sorted({item['object_key'] for item in files if item})
+    if not keys:
+        return
+    if connection.vendor == 'postgresql':
+        with connection.cursor() as cursor:
+            for key in keys:  # always in the same order, so two saves cannot wait on each other
+                cursor.execute('SELECT pg_advisory_xact_lock(hashtext(%s))', [f'service-request-file:{key}'])
+    for key in keys:
+        if _in_use(key, user=user, own=own):
+            raise ValidationError({'evidence': [message]})
+
+
 def save_extra_files(service_request, kind, extras, payment=None):
     """Keep the second to fifth files (None: leave the ones kept as they are)."""
     if extras is None:
@@ -351,6 +371,7 @@ def create_request(service, data, *, user, names, request=None):
 
     try:
         with transaction.atomic():
+            recheck_files([evidence, *(extras or [])], user=user)
             fields = dict(
                 service=service,
                 reference=next_reference(service),
@@ -472,8 +493,11 @@ def _locked(service_request):
 
 
 def can_decide(user, service_request):
-    """Whether this user may approve or reject the request at its current stage."""
-    if service_request.status != Status.PENDING_APPROVAL or service_request.submitted_by_id == user.pk:
+    """Whether this user may approve or reject the request (or a change to it
+    held for approval) at its current stage."""
+    if service_request.submitted_by_id == user.pk:
+        return False
+    if service_request.status != Status.PENDING_APPROVAL and not _holds_change(service_request):
         return False
     return access.can_approve(user, service_request.approval_stage, service_request.service)
 
@@ -481,8 +505,7 @@ def can_decide(user, service_request):
 def approve(service_request, *, user, request=None):
     with transaction.atomic():
         service_request = _locked(service_request)
-        if not can_decide(user, service_request):
-            raise PermissionDenied(_decide_refusal(service_request, user))
+        _check_can_decide(user, service_request)
         stage = service_request.approval_stage
         ApprovalDecision.objects.create(
             request=service_request, stage=stage, decision=ApprovalDecision.Decision.APPROVED, decided_by=user,
@@ -499,6 +522,8 @@ def approve(service_request, *, user, request=None):
             notify(service_request, 'refund_first_approved' if is_refund else 'first_approved', actor=user)
             return service_request
 
+        if _holds_change(service_request):
+            return _approve_change(service_request, user, request)
         service_request.status = Status.APPROVED
         service_request.approval_stage = ServiceRequest.ApprovalStage.NONE
         moved = None
@@ -524,12 +549,13 @@ def approve(service_request, *, user, request=None):
 def reject(service_request, *, user, reason, request=None):
     with transaction.atomic():
         service_request = _locked(service_request)
-        if not can_decide(user, service_request):
-            raise PermissionDenied(_decide_refusal(service_request, user))
+        _check_can_decide(user, service_request)
         ApprovalDecision.objects.create(
             request=service_request, stage=service_request.approval_stage,
             decision=ApprovalDecision.Decision.REJECTED, decided_by=user, reason=reason,
         )
+        if _holds_change(service_request):
+            return _reject_change(service_request, user, reason, request)
         service_request.status = Status.REJECTED
         service_request.approval_stage = ServiceRequest.ApprovalStage.NONE
         service_request.closed_reason = reason
@@ -541,8 +567,101 @@ def reject(service_request, *, user, reason, request=None):
         return service_request
 
 
+def _approve_change(service_request, user, request):
+    """The final approval of a held change: checked again, then applied (charged
+    even over the limit, as it is approved) and back in the review."""
+    held = HeldChange.objects.select_for_update().get(request=service_request)
+    data, names = _validated_change(service_request, held)
+    service_request.approval_stage = ServiceRequest.ApprovalStage.NONE
+    try:
+        changes, moves = _apply_change(
+            service_request, data, user=held.created_by, names=names, editing=held.after_review, approved_by=user,
+        )
+    except ValidationError as error:
+        raise Conflict(
+            f'This change can no longer be saved as it was made: {_first_message(error.detail)} '
+            'Reject it so the submitter can make it again.'
+        )
+    after_review = held.after_review
+    held.delete()
+    RequestEvent.objects.create(
+        request=service_request, actor=user, action=RequestEvent.Action.APPROVED, changes=changes,
+        note='The change was approved and applied. The transaction is reviewed again.',
+    )
+    _audit(
+        service_request, AuditAction.SERVICE_REQUEST_APPROVED, request, user, stage='final', change=True,
+        utilization=moves[-1] if moves else None, changes=changes,
+        **({'given_back': moves[0]} if len(moves) > 1 else {}),
+    )
+    if after_review:
+        ReviewDay.objects.filter(day=service_request.review_day).update(reviewed_notice_at=None)
+    notify(service_request, 'change_approved', actor=user)
+    if after_review:
+        notify(service_request, 'edited_after_review', actor=user)
+    return service_request
+
+
+def _reject_change(service_request, user, reason, request):
+    """A held change rejected: dropped. The transaction stays as it was; an edit
+    granted after review stays granted, so a different change can be made."""
+    HeldChange.objects.filter(request=service_request).delete()
+    service_request.approval_stage = ServiceRequest.ApprovalStage.NONE
+    service_request.save(update_fields=['approval_stage', 'updated_at'])
+    RequestEvent.objects.create(
+        request=service_request, actor=user, action=RequestEvent.Action.REJECTED,
+        note=f'The change was rejected: {reason} The transaction stays as it was.',
+    )
+    _audit(service_request, AuditAction.SERVICE_REQUEST_REJECTED, request, user, change=True, reason=reason)
+    notify(service_request, 'change_rejected', actor=user, note=reason)
+    return service_request
+
+
+def _first_message(detail):
+    """The first message in a DRF error detail, however nested."""
+    while isinstance(detail, dict | list) and detail:
+        detail = next(iter(detail.values())) if isinstance(detail, dict) else detail[0]
+    return str(detail) if detail else ''
+
+
+def _drop_held_change(service_request):
+    """A transaction closed while a change waited for approval: the change goes too."""
+    if _holds_change(service_request):
+        HeldChange.objects.filter(request=service_request).delete()
+
+
+def _check_can_decide(user, service_request):
+    """Raise when this user cannot approve or reject now: 409 when the request
+    moved on (decided already, or past the stage this user decides: a double
+    click, or someone else was first), 403 when it is about who they are
+    (audit 2026-12-09 L-6)."""
+    if can_decide(user, service_request):
+        return
+    message = _decide_refusal(service_request, user)
+    if service_request.submitted_by_id != user.pk and _moved_on(user, service_request):
+        raise Conflict(message)
+    raise PermissionDenied(message)
+
+
+STAGE_ORDER = ['first', 'recommend', 'final']
+
+
+def _moved_on(user, service_request):
+    """Whether the request is no longer waiting, or is past a stage this user decides."""
+    if service_request.status != Status.PENDING_APPROVAL and not _holds_change(service_request):
+        return True
+    stage = service_request.approval_stage
+    if stage not in STAGE_ORDER:
+        return False
+    return any(
+        access.can_approve(user, earlier, service_request.service)
+        for earlier in STAGE_ORDER[:STAGE_ORDER.index(stage)] if earlier != 'recommend'
+    ) or (
+        service_request.service == Service.REFUND and stage == 'final' and access.can_recommend(user)
+    )
+
+
 def _decide_refusal(service_request, user):
-    if service_request.status != Status.PENDING_APPROVAL:
+    if service_request.status != Status.PENDING_APPROVAL and not _holds_change(service_request):
         return 'This request is not waiting for approval.'
     if service_request.submitted_by_id == user.pk:
         return 'You cannot approve or reject your own request.'
@@ -565,6 +684,8 @@ def can_cancel(user, service_request):
         and service_request.status in ServiceRequest.OPEN_STATUSES
         and service_request.review_status != ServiceRequest.ReviewStatus.REVIEWED
         and service_request.reviewed_at is None
+        # Its money would go back twice: once now, once by the refund (audit 2026-12-09 H-1).
+        and not refunds.live_refunds(service_request).exists()
     )
 
 
@@ -574,6 +695,8 @@ def can_resubmit(user, service_request):
     if service_request.service == Service.REFUND:
         return refunds.can_change(user, service_request)
     if service_request.submitted_by_id != user.pk or service_request.status not in ServiceRequest.THROUGH_STATUSES:
+        return False
+    if _holds_change(service_request):
         return False
     if service_request.edit_status == ServiceRequest.EditStatus.GRANTED:
         return service_request.edit_kind == ServiceRequest.EditKind.EDIT
@@ -594,6 +717,9 @@ def cancel(service_request, *, user, reason, request=None):
                 'This transaction has been reviewed, so it can no longer be cancelled. '
                 'Ask to edit it if it needs to change.'
             )
+        if refunds.live_refunds(service_request).exists():
+            raise Conflict('This transaction has a refund request. Cancel the refund before cancelling it.')
+        _drop_held_change(service_request)
         moved = None
         if service_request.utilization_applied:
             moved = _move_utilization(
@@ -646,6 +772,7 @@ def void(service_request, *, user, reason, request=None):
             )
         if refunds.live_refunds(service_request).exists():
             raise Conflict('This transaction has a refund request. Cancel the refund before voiding it.')
+        _drop_held_change(service_request)
         moved = None
         if service_request.utilization_applied:
             moved = _move_utilization(
@@ -695,6 +822,9 @@ def comment(service_request, *, user, text, request=None):
     User = type(user)
     preview = text if len(text) <= 140 else f'{text[:139]}…'
     for person in User.objects.filter(pk__in=people, is_active=True):
+        # Only those who can still open it (an earlier commenter may have moved on; audit 2026-12-09 I-5).
+        if not ServiceRequest.objects.filter(access.visible_condition(person), pk=service_request.pk).exists():
+            continue
         create_notification(
             recipient=person, actor=user, notification_type='service_request_commented',
             title=service_request.title, body=f'{display_name(user)} commented on {service_request.reference}: {preview}',
@@ -862,19 +992,32 @@ def changes_between(before, after):
     return [[label, old.get(label, ''), new.get(label, '')] for label in labels if old.get(label, '') != new.get(label, '')]
 
 
-def resubmit(service_request, data, *, user, names, request=None):
-    """Save the submitter's changes after the reviewer asked for them, and send
-    it back for review.
+class _NeedsApproval(Exception):
+    """Raised inside `_apply_change` to roll the change back and hold it instead."""
+
+    def __init__(self, changes, note):
+        super().__init__(note)
+        self.changes = changes
+        self.note = note
+
+
+def resubmit(service_request, data, *, user, names, raw=None, request=None):
+    """Save the submitter's changes after the reviewer asked for them, or an
+    edit after review, and send it back for review.
 
     Everything can change except the service, cash or credit, and the credit
     client. If the amount charged to a credit client changes, the old amount is
-    given back and the new one charged; if the new one takes the client over
-    its limit, it needs the two approvals again (and is charged when approved).
+    given back and the new one charged. A change that takes the client over its
+    limit (or, cash, leaves more owed than was approved) is not applied: it is
+    held for the two approvals and the transaction stands as it was until then
+    (see `HeldChange`). `raw`: the form as sent, kept with a held change.
     """
     with transaction.atomic():
         service_request = _locked(service_request)
         if service_request.submitted_by_id != user.pk:
             raise PermissionDenied('Only the person who submitted this request can change it.')
+        if _holds_change(service_request):
+            raise Conflict('A change to this transaction is already waiting for approval.')
         if not can_resubmit(user, service_request):
             raise Conflict(
                 'This request can be changed only after the reviewer asks for changes, '
@@ -883,83 +1026,19 @@ def resubmit(service_request, data, *, user, names, request=None):
         # An edit after review (stage E): one round, then it is reviewed again.
         editing = service_request.edit_status == ServiceRequest.EditStatus.GRANTED
         _check_unchangeable(service_request, data)
-
-        service = service_request.service
-        before = snapshot(service_request)
-        owed_before = payments.owed_in_naira(service_request)
-        evidence, extras = check_files(
-            data.get('evidence'), data.get('extra_evidence'), lambda item: _check_evidence(item, user, service_request),
-        )
-        save_extra_files(service_request, EvidenceFile.Kind.EVIDENCE, extras)
-        if evidence and evidence['object_key'] != service_request.evidence_key:
-            service_request.evidence_key = evidence['object_key']
-            service_request.evidence_name = evidence['file_name'][:255]
-            service_request.evidence_type = evidence['content_type']
-            service_request.evidence_size = evidence['size']
-
-        service_request.title = request_title(service, data['client_name'], names, data['selling_price'])
-        service_request.party_type = data['party_type']
-        service_request.client_name = data['client_name']
-        service_request.participant_prices = data.get('participant_prices')
-        for field in ('selling_price', 'cost_price', 'revenue'):
-            setattr(service_request, field, data[field])
-        for field in ('amount_paid', *REQUEST_CURRENCY_FIELDS):
-            setattr(service_request, field, data.get(field))
-        service_request.part_payment_reason = data.get('part_payment_reason') or ''
-        if service_request.payment_type == ServiceRequest.PaymentType.CASH:
-            service_request.cash_client_id = _pk(data.get('cash_client'))
-            service_request.relationship_manager_id = _pk(data.get('relationship_manager'))
-            service_request.referrer_id = _pk(data.get('referrer'))
-
-        # The service's own fields: replaced as a whole, PNRs included.
-        _free_pnr(service_request)
-        DETAILS_MODEL[service].objects.filter(request=service_request).delete()
-        PackageComponent.objects.filter(request=service_request).delete()
+        if data.get('client_token'):
+            service_request.change_token = data['client_token']
+            service_request.save(update_fields=['change_token'])
         try:
             with transaction.atomic():
-                _save_details(service, service_request, data)
-        except IntegrityError:
-            raise ValidationError(_pnr_errors(service, data) or {'pnr': ['Another request already uses this PNR.']})
+                changes, moves = _apply_change(service_request, data, user=user, names=names, editing=editing)
+        except _NeedsApproval as held:
+            return _hold_change(service_request.pk, raw, held, user=user, editing=editing, request=request)
 
-        moves = []
-        pending = False
-        if service_request.payment_type == ServiceRequest.PaymentType.CREDIT:
-            pending, moves = _recharge(service_request, data, user)
-        elif data.get('part_paid') and payments.owed_in_naira(service_request) > owed_before:
-            # A part payment that now leaves more owed than was approved (or a
-            # new one) needs the two approvals again.
-            pending = True
-            service_request.status = Status.PENDING_APPROVAL
-            service_request.approval_stage = ServiceRequest.ApprovalStage.FIRST
-        payments.refresh_balance(service_request, save=False)
-
-        Review = ServiceRequest.ReviewStatus
-        service_request.review_status = Review.NONE if pending else Review.AWAITING
-        service_request.review_note = ''
-        if editing:
-            service_request.edit_status = ServiceRequest.EditStatus.NONE
-            service_request.edit_kind = ServiceRequest.EditKind.NONE
-            service_request.edit_reason = ''
-            service_request.edited_after_review = True
-        service_request.save()
-
-        fresh = ServiceRequest.objects.select_related(
-            'relationship_manager', 'referrer', *DETAILS_RELATION.values(),
-        ).prefetch_related('components').get(pk=service_request.pk)
-        changes = changes_between(before, snapshot(fresh))
         RequestEvent.objects.create(
             request=service_request, actor=user, changes=changes,
             action=RequestEvent.Action.EDITED if editing else RequestEvent.Action.RESUBMITTED,
         )
-        if pending:
-            RequestEvent.objects.create(
-                request=service_request, actor=user, action=RequestEvent.Action.SENT_FOR_APPROVAL,
-                note=(
-                    'The changed amount takes the client over its credit limit: it needs approval again.'
-                    if service_request.payment_type == ServiceRequest.PaymentType.CREDIT
-                    else 'More is now owed than was approved: the part payment needs approval again.'
-                ),
-            )
         _audit(
             service_request,
             AuditAction.SERVICE_REQUEST_EDITED if editing else AuditAction.SERVICE_REQUEST_RESUBMITTED,
@@ -969,11 +1048,151 @@ def resubmit(service_request, data, *, user, names, request=None):
         if editing:
             # Accounts may already have been told the day was done: they will be told again.
             ReviewDay.objects.filter(day=service_request.review_day).update(reviewed_notice_at=None)
-        notify(service_request, 'approval_needed' if pending else ('edited' if editing else 'resubmitted'), actor=user)
+        notify(service_request, 'edited' if editing else 'resubmitted', actor=user)
         if editing:
             # A reviewed transaction changed: Accounts, and everyone told when it went through, hear of it.
             notify(service_request, 'edited_after_review', actor=user)
         return service_request
+
+
+def _apply_change(service_request, data, *, user, names, editing, approved_by=None):
+    """Apply a checked change to the locked request and save it, back in the
+    review. Raises _NeedsApproval when it needs the two approvals (never when
+    `approved_by` is given: it was approved). Returns (changes, utilization moves)."""
+    service = service_request.service
+    mover = approved_by or user
+    before = snapshot(service_request)
+    owed_before = payments.owed_in_naira(service_request)
+    evidence, extras = check_files(
+        data.get('evidence'), data.get('extra_evidence'), lambda item: _check_evidence(item, user, service_request),
+    )
+    recheck_files([evidence, *(extras or [])], user=user, own=service_request)
+    save_extra_files(service_request, EvidenceFile.Kind.EVIDENCE, extras)
+    if evidence and evidence['object_key'] != service_request.evidence_key:
+        service_request.evidence_key = evidence['object_key']
+        service_request.evidence_name = evidence['file_name'][:255]
+        service_request.evidence_type = evidence['content_type']
+        service_request.evidence_size = evidence['size']
+
+    service_request.title = request_title(service, data['client_name'], names, data['selling_price'])
+    service_request.party_type = data['party_type']
+    service_request.client_name = data['client_name']
+    service_request.participant_prices = data.get('participant_prices')
+    for field in ('selling_price', 'cost_price', 'revenue'):
+        setattr(service_request, field, data[field])
+    for field in ('amount_paid', *REQUEST_CURRENCY_FIELDS):
+        setattr(service_request, field, data.get(field))
+    service_request.part_payment_reason = data.get('part_payment_reason') or ''
+    if service_request.payment_type == ServiceRequest.PaymentType.CASH:
+        service_request.cash_client_id = _pk(data.get('cash_client'))
+        service_request.relationship_manager_id = _pk(data.get('relationship_manager'))
+        service_request.referrer_id = _pk(data.get('referrer'))
+
+    # The service's own fields: replaced as a whole, PNRs included.
+    _free_pnr(service_request)
+    DETAILS_MODEL[service].objects.filter(request=service_request).delete()
+    PackageComponent.objects.filter(request=service_request).delete()
+    try:
+        with transaction.atomic():
+            _save_details(service, service_request, data)
+    except IntegrityError:
+        raise ValidationError(_pnr_errors(service, data) or {'pnr': ['Another request already uses this PNR.']})
+
+    # Refunds already made must still fit in what the client paid (audit 2026-12-09 M-1).
+    if service_request.status in ServiceRequest.THROUGH_STATUSES and refunds.live_refunds(service_request).exists():
+        figures = refunds.standing(service_request)
+        if figures['refunded'] > figures['paid']:
+            raise ValidationError({'selling_price': [
+                f"{refunds.label(figures['refunded'], figures['currency'])} has already been refunded or is being "
+                f"refunded, more than this change leaves paid ({refunds.label(figures['paid'], figures['currency'])})."
+            ]})
+
+    def changes_now():
+        fresh = ServiceRequest.objects.select_related(
+            'relationship_manager', 'referrer', *DETAILS_RELATION.values(),
+        ).prefetch_related('components').get(pk=service_request.pk)
+        return changes_between(before, snapshot(fresh))
+
+    moves = []
+    if service_request.payment_type == ServiceRequest.PaymentType.CREDIT:
+        pending, moves = _recharge(service_request, data, mover, approved=approved_by is not None)
+        if pending:
+            service_request.save()
+            raise _NeedsApproval(changes_now(), 'The changed amount takes the client over its credit limit.')
+    elif (
+        approved_by is None and data.get('part_paid')
+        and payments.owed_in_naira(service_request) > owed_before
+    ):
+        service_request.save()
+        raise _NeedsApproval(changes_now(), 'More is now owed than was approved on this part payment.')
+    payments.refresh_balance(service_request, save=False)
+
+    service_request.review_status = ServiceRequest.ReviewStatus.AWAITING
+    service_request.review_note = ''
+    if editing:
+        service_request.edit_status = ServiceRequest.EditStatus.NONE
+        service_request.edit_kind = ServiceRequest.EditKind.NONE
+        service_request.edit_reason = ''
+        service_request.edited_after_review = True
+    service_request.save()
+    return changes_now(), moves
+
+
+def _holds_change(service_request):
+    """A change to this transaction is waiting for approval."""
+    return (
+        service_request.status in ServiceRequest.THROUGH_STATUSES
+        and service_request.approval_stage != ServiceRequest.ApprovalStage.NONE
+    )
+
+
+def _storable(raw):
+    """The form as sent, as JSON, without what only matters on the first try."""
+    data = json.loads(json.dumps(dict(raw or {}), cls=DjangoJSONEncoder))
+    for key in ('check_only', 'client_token'):
+        data.pop(key, None)
+    return data
+
+
+def _hold_change(pk, raw, held, *, user, editing, request=None):
+    """The change was rolled back: keep it for the two approvals. The transaction
+    stays as it was (its charge, PNRs, review and exports) until then."""
+    service_request = ServiceRequest.objects.select_for_update().get(pk=pk)
+    HeldChange.objects.create(
+        request=service_request, data=_storable(raw), changes=held.changes, after_review=editing,
+        reason=held.note, created_by=user,
+    )
+    service_request.approval_stage = ServiceRequest.ApprovalStage.FIRST
+    service_request.save(update_fields=['approval_stage', 'updated_at'])
+    RequestEvent.objects.create(
+        request=service_request, actor=user, action=RequestEvent.Action.SENT_FOR_APPROVAL, changes=held.changes,
+        note=f'{held.note} The change needs approval; until then the transaction stays as it was.',
+    )
+    _audit(
+        service_request,
+        AuditAction.SERVICE_REQUEST_EDITED if editing else AuditAction.SERVICE_REQUEST_RESUBMITTED,
+        request, user, changes=held.changes, held_for_approval=True,
+    )
+    notify(service_request, 'change_approval_needed', actor=user, note=held.note)
+    return service_request
+
+
+def _validated_change(service_request, held):
+    """The held form, checked again by the same rules as when it was made."""
+    from .validation import SERIALIZERS
+
+    serializer = SERIALIZERS[service_request.service](data=held.data, context={'editing': service_request})
+    if not serializer.is_valid():
+        raise Conflict(
+            'This change can no longer be saved as it was made (something it relies on has changed since). '
+            'Reject it so the submitter can make it again.'
+        )
+    data = serializer.validated_data
+    _check_unchangeable(service_request, data)
+    if service_request.service == Service.TICKET:
+        check_pnr_free(data['pnr'], editing=service_request)
+    names = data.get(serializer.names_field, []) if serializer.names_field else []
+    return data, names
 
 
 # Edit after review (stage E), and adding a later payment (stage F) ------------
@@ -1036,13 +1255,37 @@ def can_add_payment(user, service_request):
     )
 
 
+def edit_deciders(service_request):
+    """Who grants or declines an edit or a payment asked for: the reviewers (the
+    head of Operations). When the reviewer asked, nobody decides their own: the
+    line manager of their department (the Tourism manager) does, or the final
+    approvers (the ED) if it has none (audit 2026-12-09 M-3)."""
+    submitter = service_request.submitted_by
+    service = service_request.service
+    if not access.can_review(submitter, service):
+        return [person for person in access.users_for(service, Audience.Purpose.REVIEW) if person.is_active]
+    profile = getattr(submitter, 'staff_profile', None)
+    department = profile.department if profile else None
+    manager = department.line_manager if department and department.is_active else None
+    if manager is not None and manager.is_active and manager.pk != submitter.pk:
+        return [manager]
+    return [
+        person for person in access.users_for(service, Audience.Purpose.FINAL_APPROVAL)
+        if person.is_active and person.pk != submitter.pk
+    ]
+
+
 def can_decide_edit(user, service_request):
-    """The reviewer (head of Operations) grants or declines what was asked."""
-    return (
-        service_request.edit_status == ServiceRequest.EditStatus.REQUESTED
-        and service_request.status in ServiceRequest.THROUGH_STATUSES
-        and access.can_review(user, service_request.service)
-    )
+    """Whether this user grants or declines what was asked (see `edit_deciders`)."""
+    if (
+        service_request.edit_status != ServiceRequest.EditStatus.REQUESTED
+        or service_request.status not in ServiceRequest.THROUGH_STATUSES
+        or service_request.submitted_by_id == user.pk
+    ):
+        return False
+    if not access.can_review(service_request.submitted_by, service_request.service):
+        return access.can_review(user, service_request.service)
+    return any(person.pk == user.pk for person in edit_deciders(service_request))
 
 
 def request_edit(service_request, *, user, reason, request=None):
@@ -1078,7 +1321,7 @@ def _ask(service_request, *, user, kind, reason, request=None):
 def _ask_refusal(service_request, kind):
     asked = 'An edit' if service_request.edit_kind == Kind.EDIT else 'A payment'
     if service_request.edit_status == ServiceRequest.EditStatus.REQUESTED:
-        return f'{asked} has already been asked for. The head of Operations grants or declines it.'
+        return f'{asked} has already been asked for. {_deciders_label(service_request)} grants or declines it.'
     if service_request.edit_status == ServiceRequest.EditStatus.GRANTED:
         return f'{asked} has already been granted: make it first.'
     if service_request.status not in ServiceRequest.THROUGH_STATUSES:
@@ -1088,6 +1331,13 @@ def _ask_refusal(service_request, kind):
             return 'An edit can be asked for once the transaction is reviewed. Until then the reviewer asks for changes.'
         return 'A payment can be added once the transaction is reviewed.'
     return 'Nothing is owed on this transaction.'
+
+
+def _deciders_label(service_request):
+    if not access.can_review(service_request.submitted_by, service_request.service):
+        return 'The head of Operations'
+    names = [display_name(person) for person in edit_deciders(service_request)]
+    return ', '.join(names) if names else 'Another approver'
 
 
 def grant_edit(service_request, *, user, request=None):
@@ -1101,10 +1351,17 @@ def decline_edit(service_request, *, user, reason, request=None):
 def _decide_edit(service_request, *, user, grant, reason='', request=None):
     with transaction.atomic():
         service_request = _locked(service_request)
-        if not access.can_review(user, service_request.service):
-            raise PermissionDenied('Only the head of Operations grants or declines this.')
-        if not can_decide_edit(user, service_request):
+        if service_request.submitted_by_id == user.pk:
+            raise PermissionDenied(
+                'You cannot grant or decline what you asked for yourself. '
+                f'{_deciders_label(service_request)} decides it.'
+            )
+        if service_request.edit_status != ServiceRequest.EditStatus.REQUESTED or (
+            service_request.status not in ServiceRequest.THROUGH_STATUSES
+        ):
             raise Conflict('Nothing is waiting to be granted or declined on this transaction.')
+        if not can_decide_edit(user, service_request):
+            raise PermissionDenied(f'Only {_deciders_label(service_request).lower()} grants or declines this.')
         kind = service_request.edit_kind or Kind.EDIT
         if grant:
             service_request.edit_status = ServiceRequest.EditStatus.GRANTED
@@ -1132,6 +1389,7 @@ def add_payment(service_request, data, *, user, request=None):
             raise PermissionDenied('Only the person who submitted this transaction can add a payment.')
         if not can_add_payment(user, service_request):
             raise Conflict('A payment can be added once the head of Operations grants it.')
+        recheck_files([evidence, *extras])
         try:
             with transaction.atomic():
                 payment = RequestPayment.objects.create(
@@ -1139,6 +1397,9 @@ def add_payment(service_request, data, *, user, request=None):
                     rate=data.get('rate'), foreign_amount=data.get('foreign_amount'),
                     evidence_key=evidence['object_key'], evidence_name=evidence['file_name'][:255],
                     evidence_type=evidence['content_type'], evidence_size=evidence['size'], recorded_by=user,
+                    # A token already used here (a form kept open for a second payment) is not kept again.
+                    client_token=None if service_request.payments.filter(client_token=data.get('client_token')).exists()
+                    else data.get('client_token'),
                 )
                 save_extra_files(service_request, EvidenceFile.Kind.PAYMENT, extras, payment=payment)
         except IntegrityError:
@@ -1180,12 +1441,21 @@ def _balance_text(service_request):
 
 
 def remind_unpaid_balances():
-    """Mondays at 9am: each person told about cash transactions that still owe
-    something gets one list of them (in the portal and by email; stage F)."""
+    """Mondays at 9am: one list (in the portal and by email; stage F) of the
+    cash transactions that still owe something, to each submitter (their own),
+    the service's reviewers (the head of Operations), Tourism Accounts and
+    Internal Control (every one). Decided 2026-12-10 (audit I-5): no longer the
+    stakeholders, approvers or ED."""
+    office = set(review.accounts()) | set(access.users_for(Service.REFUND, Audience.Purpose.RECOMMEND))
+    reviewers = {}
     owed = {}
     for service_request in payments.unpaid().select_related('submitted_by').order_by('created_at'):
-        for person in recipients(service_request, 'approved'):
-            owed.setdefault(person, []).append(service_request)
+        service = service_request.service
+        if service not in reviewers:
+            reviewers[service] = set(access.users_for(service, Audience.Purpose.REVIEW))
+        for person in {service_request.submitted_by} | reviewers[service] | office:
+            if person.is_active:
+                owed.setdefault(person, []).append(service_request)
     for person, items in owed.items():
         count = len(items)
         rows = [
@@ -1216,6 +1486,30 @@ def remind_unpaid_balances():
     return len(owed)
 
 
+def last_rates():
+    """The last rate to Naira used for each foreign currency, on a transaction
+    or a later payment that was not cancelled, rejected or voided:
+    {currency: (rate, when)}. The forms warn when a typed rate is far from it
+    (a typo such as 15,000 for 1,500; audit 2026-12-09 I-2)."""
+    from .validation import FOREIGN_CURRENCIES
+
+    live = ServiceRequest.objects.exclude(status__in=CLOSED)
+    found = {}
+    for currency in FOREIGN_CURRENCIES:
+        candidates = [
+            live.filter(pricing_currency=currency, pricing_rate__isnull=False)
+            .order_by('-created_at').values_list('pricing_rate', 'created_at').first(),
+            live.filter(payment_currency=currency, payment_rate__isnull=False)
+            .order_by('-created_at').values_list('payment_rate', 'created_at').first(),
+            RequestPayment.objects.filter(currency=currency, rate__isnull=False)
+            .order_by('-created_at').values_list('rate', 'created_at').first(),
+        ]
+        candidates = [item for item in candidates if item]
+        if candidates:
+            found[currency] = max(candidates, key=lambda item: item[1])
+    return found
+
+
 def _owed_label(service_request):
     due, currency = service_request.balance_due, service_request.balance_currency
     if due is None:  # credit
@@ -1238,9 +1532,10 @@ def _check_unchangeable(service_request, data):
         raise ValidationError({'client_id': ['The credit client cannot be changed. Cancel the request and start a new one.']})
 
 
-def _recharge(service_request, data, user):
-    """A changed credit amount: give the old one back and charge the new one,
-    or send it for approval if the client cannot cover it. Returns (pending, moves)."""
+def _recharge(service_request, data, user, *, approved=False):
+    """A changed credit amount: give the old one back and charge the new one.
+    Returns (pending, moves): pending when the client cannot cover it and it was
+    not approved (the caller then rolls it all back and holds the change)."""
     client = CreditClient.objects.select_for_update().get(pk=service_request.client_id)
     if client.currency != service_request.requested_currency:
         raise Conflict(
@@ -1262,9 +1557,7 @@ def _recharge(service_request, data, user):
     service_request.requested_amount = requested
     service_request.credit_limit_at_submit = client.credit_limit
     service_request.utilization_at_submit = client.credit_utilization
-    if client.available_balance - requested < 0:
-        service_request.status = Status.PENDING_APPROVAL
-        service_request.approval_stage = ServiceRequest.ApprovalStage.FIRST
+    if client.available_balance - requested < 0 and not approved:
         return True, moves
     moves.append(_move_utilization(
         client.pk, requested, currency=client.currency, user=user, note=f'{reference} changed: {requested:.2f} charged',
@@ -1354,6 +1647,10 @@ EVENTS = {
     'payment_granted': ('Payment granted', 'service_request_payment_decided'),
     'payment_declined': ('Payment declined', 'service_request_payment_decided'),
     'payment_added': ('Payment added', 'service_request_payment_added'),
+    # A change held for approval (audit 2026-12-09 H-2).
+    'change_approval_needed': ('Change to approve', 'service_request_approval_needed'),
+    'change_approved': ('Change approved', 'service_request_approved'),
+    'change_rejected': ('Change rejected', 'service_request_rejected'),
     # Refunds (stage G).
     'refund_submitted': ('Refund to approve', 'service_request_approval_needed'),
     'refund_resubmitted': ('Changed refund to approve', 'service_request_approval_needed'),
@@ -1374,7 +1671,9 @@ def recipients(service_request, event):
     if service == Service.REFUND:
         return refunds.recipients(service_request, event)
     stakeholders = set(access.users_for(service, Audience.Purpose.NOTIFY))
-    went_through_approval = service_request.decisions.exists() or event in ('approval_needed', 'first_approved')
+    went_through_approval = service_request.decisions.exists() or event in (
+        'approval_needed', 'first_approved', 'change_approval_needed',
+    )
     approvers = set()
     if event == 'approval_needed' or went_through_approval:
         approvers = set(access.users_for(service, Audience.Purpose.FIRST_APPROVAL))
@@ -1383,7 +1682,9 @@ def recipients(service_request, event):
 
     if event == 'changes_requested':
         return [person for person in submitter if person.is_active]
-    if event in ('resubmitted', 'edit_requested', 'edited', 'payment_requested'):
+    if event in ('edit_requested', 'payment_requested'):
+        return edit_deciders(service_request)
+    if event in ('resubmitted', 'edited'):
         return [person for person in access.users_for(service, Audience.Purpose.REVIEW) if person.is_active]
     if event in ('edit_granted', 'edit_declined', 'payment_granted', 'payment_declined'):
         return [person for person in submitter if person.is_active]
@@ -1395,9 +1696,13 @@ def recipients(service_request, event):
         # Tourism Accounts, and everyone told when it went through (the reviewers already were).
         people = stakeholders | approvers | (final_approvers if went_through_approval else set()) | set(review.accounts())
         return [person for person in people if person.is_active]
+    if event in ('change_approved', 'change_rejected'):
+        reviewers = set(access.users_for(service, Audience.Purpose.REVIEW))
+        people = submitter | approvers | final_approvers | reviewers
+        return [person for person in people if person.is_active]
     if event == 'submitted':
         people = stakeholders
-    elif event == 'approval_needed':
+    elif event in ('approval_needed', 'change_approval_needed'):
         people = stakeholders | approvers
     elif event == 'first_approved':
         people = submitter | final_approvers
@@ -1449,6 +1754,14 @@ def _message(service_request, event, actor, note=''):
         'payment_added': (
             f'{who} added a payment of {note} to {service_request.reference}. {_balance_text(service_request)} '
             'It needs reviewing again.'
+        ),
+        'change_approval_needed': (
+            f'{who} changed {service_request.reference}. {note} The change needs your approval; '
+            'until then the transaction stays as it was.'
+        ),
+        'change_approved': f'{who} approved the change to {service_request.reference}. It is reviewed again.',
+        'change_rejected': (
+            f'{who} rejected the change to {service_request.reference}: {note} The transaction stays as it was.'
         ),
         'edited_after_review': (
             f'{who} edited {service_request.reference} of {day} after its review. '

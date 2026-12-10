@@ -305,7 +305,7 @@ class CreditTests(RequestTestBase):
         self.assertEqual(self.client.get(f'{BASE}/awaiting-count').data['count'], 1)
         response = self.client.post(f'{url}/approve')
         self.assertEqual(response.data['approval_stage'], 'final')
-        self.assertEqual(self.client.post(f'{url}/approve').status_code, 403)  # not a final approver
+        self.assertEqual(self.client.post(f'{url}/approve').status_code, 409)  # moved on past the first stage (L-6)
 
         self.as_user(self.ed)
         self.assertEqual(self.client.get(BASE, {'awaiting_me': 'true'}).data['count'], 1)

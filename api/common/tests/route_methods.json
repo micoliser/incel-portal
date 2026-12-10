@@ -782,6 +782,12 @@
       "post"
     ]
   },
+  "api/v1/service-requests/last-rates": {
+    "name": "service-request-last-rates",
+    "methods": [
+      "get"
+    ]
+  },
   "api/v1/service-requests/other-services": {
     "name": "service-request-other-services",
     "methods": [

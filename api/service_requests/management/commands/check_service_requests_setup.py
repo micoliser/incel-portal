@@ -109,6 +109,19 @@ class Command(BaseCommand):
         if not providers.exists():
             warnings.append('Credit clients: no active unit provides relationship managers, so none can be picked.')
 
+        # Cash clients (2026-12-09; migration organization/0010 sets Accounts and Operations).
+        self.stdout.write(self.style.MIGRATE_HEADING('\nCash clients'))
+        cash_units = Unit.objects.filter(is_active=True).exclude(cash_client_access='').select_related('department')
+        for unit in cash_units:
+            where = f'{unit.department.code}/{unit.code}' if unit.department_id else unit.code
+            self.stdout.write(f'  unit {where}: {unit.get_cash_client_access_display()}')
+        self.stdout.write('  and whoever manages or views credit clients')
+        if not cash_units.filter(cash_client_access__in=['manage', 'supervisor_manages']).exists():
+            warnings.append(
+                'Cash clients: no active unit is set to manage them, so only credit client managers can add them '
+                '(Tourism Accounts and Operations should: set "Cash client access" on the unit in Django admin).'
+            )
+
         if warnings:
             self.stdout.write(self.style.WARNING('\nWarnings:'))
             for warning in warnings:

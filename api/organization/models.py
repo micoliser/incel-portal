@@ -45,7 +45,7 @@ class Department(TimeStampedModel):
         default=False, help_text='Support requests that are not IT are routed to this department.',
     )
     manager_views_credit_clients = models.BooleanField(
-        default=False, help_text="The department's line manager may view credit clients.",
+        default=False, db_default=False, help_text="The department's line manager may view credit clients.",
     )
 
     class Meta:
@@ -77,7 +77,8 @@ class Unit(TimeStampedModel):
     # Who may see or manage credit clients (clients app). Managing means adding,
     # editing and importing clients and changing their limits.
     credit_client_access = models.CharField(
-        max_length=20, choices=CreditClientAccess.choices, default=CreditClientAccess.NONE, blank=True,
+        max_length=20, choices=CreditClientAccess.choices, default=CreditClientAccess.NONE,
+        db_default=CreditClientAccess.NONE, blank=True,
     )
     # The same for cash clients (2026-12-09), with the same choices. Whoever can
     # see or manage credit clients can also see or manage cash clients.

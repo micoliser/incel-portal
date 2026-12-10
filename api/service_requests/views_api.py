@@ -2,6 +2,7 @@ from datetime import date
 from uuid import UUID, uuid4
 
 from django.conf import settings
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Q, TextField
 from django.db.models.functions import Cast
 from django.http import HttpResponse
@@ -65,7 +66,9 @@ def awaiting(user):
         condition |= Q(service=Service.REFUND, approval_stage='recommend')
     if not condition:
         return ServiceRequest.objects.none()
-    return ServiceRequest.objects.filter(condition, status=ServiceRequest.Status.PENDING_APPROVAL).exclude(submitted_by=user)
+    # A transaction that went through can wait for approval of a change to it (HeldChange).
+    waiting = (ServiceRequest.Status.PENDING_APPROVAL, *ServiceRequest.THROUGH_STATUSES)
+    return ServiceRequest.objects.filter(condition, status__in=waiting).exclude(submitted_by=user)
 
 
 DETAILS = ('ticket', 'visa', 'hotel', 'other_service', 'package', 'refund')
@@ -88,11 +91,11 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         if self.action != 'list':
             # Opening or acting on a request ignores the list's filters.
             return visible.select_related('submitted_by', 'client', *PEOPLE, *DETAILS, 'refund__original').prefetch_related(
-                'decisions__decided_by', 'components',
+                'decisions__decided_by', 'components', 'refund__original__payments',
             )
         params = self.request.query_params
         queryset = visible & awaiting(self.request.user) if bool_param(params, 'awaiting_me') else visible
-        queryset = queryset.select_related('submitted_by', *DETAILS)
+        queryset = queryset.select_related('submitted_by', *DETAILS, 'refund__original')  # L-10
         search = (params.get('search') or '').strip()
         if search:
             # Every passenger, applicant, guest and beneficiary, not only the first
@@ -156,7 +159,7 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
 
     def _detail(self, obj):
         obj = ServiceRequest.objects.select_related(
-            'submitted_by', 'client', 'cash_client', *PEOPLE, *DETAILS, 'refund__original', 'refund__paid_out_by',
+            'submitted_by', 'client', 'cash_client', 'held_change__created_by', *PEOPLE, *DETAILS, 'refund__original', 'refund__paid_out_by',
         ).prefetch_related(
             'decisions__decided_by', 'components', 'payments__recorded_by', 'refunds__request',
         ).get(pk=obj.pk)
@@ -295,6 +298,12 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         obj = self.get_object()
         if obj.submitted_by_id != request.user.pk:
             raise PermissionDenied('Only the person who submitted this request can change it.')
+        # A retry of a change already saved (its response was lost): what was saved,
+        # unless a new change is open, which the same form may then make (L-7).
+        token = _token(request.data.get('client_token'))
+        changeable = refunds.can_change if obj.service == Service.REFUND else services.can_resubmit
+        if token and obj.change_token == token and not changeable(request.user, obj):
+            return Response({'ok': True}) if request.data.get('check_only') is True else self._detail(obj)
         if obj.service == Service.REFUND:
             if not refunds.can_change(request.user, obj):
                 raise Conflict('A refund can be changed only after Internal Control sends it back.')
@@ -317,7 +326,9 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         if data.get('check_only'):
             return Response({'ok': True})
         names = data.get(serializer.names_field, []) if serializer.names_field else []
-        return self._detail(services.resubmit(obj, data, user=request.user, names=names, request=request))
+        return self._detail(
+            services.resubmit(obj, data, user=request.user, names=names, raw=request.data, request=request)
+        )
 
     @action(detail=True, methods=['post'])
     def review(self, request, pk=None):
@@ -372,6 +383,10 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         obj = self.get_object()
         if obj.submitted_by_id != request.user.pk:
             raise PermissionDenied('Only the person who submitted this transaction can add a payment.')
+        # A retry of a payment already saved (its response was lost): the request as it is now (L-7).
+        token = _token(request.data.get('client_token'))
+        if token and not services.can_add_payment(request.user, obj) and obj.payments.filter(client_token=token).exists():
+            return Response({'ok': True}) if request.data.get('check_only') is True else self._detail(obj)
         if not services.can_add_payment(request.user, obj):
             raise Conflict('A payment can be added once the head of Operations grants it.')
         serializer = PaymentSerializer(data=request.data)
@@ -448,6 +463,17 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         if not url:
             raise ServiceUnavailable('The file cannot be opened right now. Please try again.')
         return Response({'url': url})
+
+    @action(detail=False, methods=['get'], url_path='last-rates', url_name='last-rates')
+    def last_rates(self, request):
+        """The last rate used for each foreign currency, for the forms' soft
+        warning on a rate far from it (audit 2026-12-09 I-2)."""
+        if not access.can_submit(request.user):
+            raise PermissionDenied('Only Tourism / Operations submit service requests.')
+        return Response({'rates': {
+            currency: {'rate': f'{rate.normalize():f}', 'at': when.isoformat()}
+            for currency, (rate, when) in services.last_rates().items()
+        }})
 
     @action(detail=False, methods=['get'], url_path='awaiting-count')
     def awaiting_count(self, request):
@@ -578,8 +604,26 @@ class ExportPresetsView(APIView):
     def post(self, request):
         body = ExportPresetSerializer(data=request.data, context=self.context(request))
         body.is_valid(raise_exception=True)
-        preset = body.save(created_by=request.user)
+        preset = _save_preset(body, created_by=request.user)
+        _log_preset(request, AuditAction.SERVICE_REQUESTS_EXPORT_PRESET_SAVED, preset)
         return Response(ExportPresetSerializer(preset, context=self.context(request)).data, status=201)
+
+
+def _save_preset(body, **extra):
+    """Saved, or the name's message when someone saved the same name a moment
+    earlier (the database caught it, not the check; audit 2026-12-09 L-10)."""
+    try:
+        with transaction.atomic():
+            return body.save(**extra)
+    except IntegrityError:
+        raise ValidationError({'name': ['A preset with this name already exists.']})
+
+
+def _log_preset(request, action, preset):
+    log_audit(
+        action=action, request=request, actor_user=request.user, target_type='service_request_export_preset',
+        target_id=str(preset.pk), metadata={'name': preset.name, 'sheets': preset.sheets, 'fields': preset.fields},
+    )
 
 
 class ExportPresetView(APIView):
@@ -603,10 +647,14 @@ class ExportPresetView(APIView):
         preset = self.preset(request, pk)
         body = ExportPresetSerializer(preset, data=request.data, partial=True, context=self.context(request))
         body.is_valid(raise_exception=True)
-        return Response(ExportPresetSerializer(body.save(), context=self.context(request)).data)
+        preset = _save_preset(body)
+        _log_preset(request, AuditAction.SERVICE_REQUESTS_EXPORT_PRESET_CHANGED, preset)
+        return Response(ExportPresetSerializer(preset, context=self.context(request)).data)
 
     def delete(self, request, pk):
-        self.preset(request, pk).delete()
+        preset = self.preset(request, pk)
+        _log_preset(request, AuditAction.SERVICE_REQUESTS_EXPORT_PRESET_DELETED, preset)
+        preset.delete()
         return Response(status=204)
 
 

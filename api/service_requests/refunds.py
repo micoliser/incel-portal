@@ -333,6 +333,11 @@ def _locked(pk):
 def _recheck(original, data, editing=None):
     """The cap and the credit note, again under the original's lock, so two
     refunds made at once cannot both take the same money."""
+    if original.status not in ServiceRequest.THROUGH_STATUSES:
+        raise Conflict(
+            f'{original.reference} is now {original.get_status_display().lower()}: '
+            'only a transaction that went through can be refunded.'
+        )
     figures = standing(original, exclude=editing)
     asked = in_basis(data['amount'], original, figures['currency'])
     if asked > figures['refundable']:
@@ -399,9 +404,10 @@ def create(data, *, user, request=None):
 
 
 def _create(data, evidence, *, user, request, next_reference, notify, audit):
-    from .services import save_extra_files
+    from .services import recheck_files, save_extra_files
 
     with transaction.atomic():
+        recheck_files([evidence, *(data.get('extra_evidence') or [])], user=user)
         original = _locked(data['original'].pk)
         _recheck(original, data)
         refund = ServiceRequest(
@@ -458,7 +464,9 @@ def can_change(user, refund):
 def resubmit(refund, data, *, user, request=None):
     """The booker's changes after Internal Control sent it back: checked again,
     then it starts over at the first approval."""
-    from .services import _audit, _check_evidence, changes_between, check_files, notify, save_extra_files, snapshot
+    from .services import (
+        _audit, _check_evidence, changes_between, check_files, notify, recheck_files, save_extra_files, snapshot,
+    )
 
     with transaction.atomic():
         refund = _locked(refund.pk)
@@ -466,6 +474,9 @@ def resubmit(refund, data, *, user, request=None):
             raise PermissionDenied('Only the person who made this refund request can change it.')
         if not can_change(user, refund):
             raise Conflict('A refund can be changed only after Internal Control sends it back.')
+        if data.get('client_token'):
+            refund.change_token = data['client_token']
+            refund.save(update_fields=['change_token'])
         details = RefundDetails.objects.get(request=refund)
         original = _locked(details.original_id)
         _recheck(original, data, editing=refund)
@@ -473,6 +484,7 @@ def resubmit(refund, data, *, user, request=None):
         evidence, extras = check_files(
             data['evidence'], data.get('extra_evidence'), lambda item: _check_evidence(item, user, refund),
         )
+        recheck_files([evidence, *(extras or [])], user=user, own=refund)
         save_extra_files(refund, EvidenceFile.Kind.EVIDENCE, extras)
         if evidence['object_key'] != refund.evidence_key:
             refund.evidence_key = evidence['object_key']
@@ -583,6 +595,19 @@ def approved(refund, user):
 
     details = RefundDetails.objects.select_for_update().get(request=refund)
     original = _locked(details.original_id)
+    # The original may have changed since the refund was made (audit 2026-12-09 H-1, M-1).
+    if original.status not in ServiceRequest.THROUGH_STATUSES:
+        raise Conflict(
+            f'{original.reference} is now {original.get_status_display().lower()}, so it cannot be refunded. '
+            'Reject this refund.'
+        )
+    typed_amount = refund.foreign_selling_price if refund.foreign_selling_price is not None else refund.selling_price
+    figures = standing(original, exclude=refund)
+    if in_basis(typed_amount, original, figures['currency']) > figures['refundable']:
+        raise Conflict(
+            f"At most {label(figures['refundable'], figures['currency'])} of {original.reference} can now be refunded "
+            '(it was changed or refunded since). Reject this refund and make it again.'
+        )
     moved = None
     if details.method == Method.CREDIT_NOTE:
         client = CreditClient.objects.select_for_update().get(pk=original.client_id)
@@ -598,12 +623,16 @@ def approved(refund, user):
     else:
         details.payout_status = Payout.AWAITING
     details.save(update_fields=['credit_restored', 'payout_status'])
-    refresh_original(original, newly_approved=refund)
+    refresh_original(original, newly_approved=refund, user=user)
     return moved
 
 
-def refresh_original(original, newly_approved=None):
-    """The original's refund status, from its approved refunds against what was paid."""
+def refresh_original(original, newly_approved=None, user=None):
+    """The original's refund status, from its approved refunds against what was
+    paid. A change is an event and an audit entry (audit 2026-12-09 I-5)."""
+    from .services import _audit
+
+    before = original.refund_status
     amount, currency = paid(original)
     done = ServiceRequest.objects.filter(refund__original=original, status__in=ServiceRequest.THROUGH_STATUSES)
     if newly_approved is not None:
@@ -615,6 +644,11 @@ def refresh_original(original, newly_approved=None):
     if original.refund_status != status:
         original.refund_status = status
         original.save(update_fields=['refund_status', 'updated_at'])
+        _audit(
+            original, AuditAction.SERVICE_REQUEST_REFUND_STATUS_CHANGED, None, user,
+            refund_status_before=before, refund_status=status,
+            refund_reference=newly_approved.reference if newly_approved is not None else None,
+        )
     if newly_approved is not None:
         RequestEvent.objects.create(
             request=original, actor=None, action=RequestEvent.Action.REFUND_APPROVED,
@@ -654,7 +688,7 @@ class PayoutSerializer(serializers.Serializer):
 
 def pay_out(refund, evidence, *, user, request=None, extras=None):
     """Tourism Accounts marks a transfer paid out, with the proof (up to five files)."""
-    from .services import _audit, check_files, check_new_proof, file_names, notify, save_extra_files
+    from .services import _audit, check_files, check_new_proof, file_names, notify, recheck_files, save_extra_files
 
     if not access.can_pay_out(user):
         raise PermissionDenied('Only Tourism Accounts marks refunds paid out.')
@@ -668,6 +702,7 @@ def pay_out(refund, evidence, *, user, request=None, extras=None):
         refund.refund = details
         if not can_pay_out(user, refund):
             raise Conflict('This refund is not waiting to be paid out.')
+        recheck_files([evidence, *extras], message='This file is already the proof for something else.')
         details.payout_status = Payout.PAID_OUT
         details.paid_out_at = timezone.now()
         details.paid_out_by = user
@@ -675,7 +710,11 @@ def pay_out(refund, evidence, *, user, request=None, extras=None):
         details.payout_name = evidence['file_name'][:255]
         details.payout_type = evidence['content_type']
         details.payout_size = evidence['size']
-        details.save()
+        try:
+            with transaction.atomic():
+                details.save()
+        except IntegrityError:
+            raise ValidationError({'evidence': ['This file is already the proof for something else.']})
         save_extra_files(refund, EvidenceFile.Kind.PAYOUT, extras)
         RequestEvent.objects.create(
             request=refund, actor=user, action=RequestEvent.Action.PAID_OUT,

@@ -13,7 +13,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { apiClient } from "@/lib/api-client";
+import { useMe } from "@/lib/use-me";
 import { fetchClient, fetchClientHistory, formatMoney, isNegative, type CreditClient } from "@/lib/api/clients";
 import { extractApiErrorMessage } from "@/lib/api-errors";
 import { cn } from "@/lib/utils";
@@ -31,17 +31,10 @@ export default function ClientDetailPage() {
   const { id } = useParams<{ id: string }>();
   const [client, setClient] = useState<CreditClient | null>(null);
   const [error, setError] = useState("");
-  const [canManage, setCanManage] = useState(false);
+  const canManage = Boolean(useMe()?.can_manage_clients);
   const [editOpen, setEditOpen] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const loadHistory = useCallback((page: number) => fetchClientHistory(id, page), [id]);
-
-  useEffect(() => {
-    apiClient
-      .get<{ can_manage_clients?: boolean }>("/me")
-      .then((response) => setCanManage(Boolean(response.data.can_manage_clients)))
-      .catch(() => setCanManage(false));
-  }, []);
 
   useEffect(() => {
     let cancelled = false;

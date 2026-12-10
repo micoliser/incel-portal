@@ -1,8 +1,10 @@
+from django.core.exceptions import ObjectDoesNotExist
 from rest_framework import serializers
 
 from common.serializers import UserSummarySerializer
 
 from . import access, export, refunds, review, services
+from .validation import PlainCharField
 from .models import (
     ApprovalDecision,
     EvidenceFile,
@@ -294,6 +296,8 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
     client_id = serializers.UUIDField(read_only=True)
     # The cash client picked on a cash request (2026-12-09), or null.
     cash_client = serializers.SerializerMethodField()
+    # A change waiting for approval while the transaction stands as it was (audit 2026-12-09 H-2), or null.
+    held_change = serializers.SerializerMethodField()
     cost_price = serializers.SerializerMethodField()
     revenue = serializers.SerializerMethodField()
     pricing_rate = RateField()
@@ -317,7 +321,7 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
     class Meta(ServiceRequestListSerializer.Meta):
         fields = ServiceRequestListSerializer.Meta.fields + [
             'ticket', 'visa', 'hotel', 'other_service', 'package', 'components', 'client_id', 'cash_client',
-            'cost_price', 'revenue',
+            'held_change', 'cost_price', 'revenue',
             'pricing_currency', 'pricing_rate', 'foreign_selling_price', 'foreign_cost_price', 'foreign_revenue',
             'participant_prices',
             'amount_paid', 'payment_currency', 'payment_rate', 'foreign_amount_paid', 'evidence', 'evidence_files', 'credit', 'decisions', 'closed_reason', 'completed_at', 'created_from',
@@ -325,6 +329,16 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
             'edit_reason', 'edit_kind', 'part_payment_reason', 'payments', 'refund', 'refunds',
         ]
         read_only_fields = fields
+
+    def get_held_change(self, obj):
+        try:
+            held = obj.held_change
+        except ObjectDoesNotExist:
+            return None
+        return {
+            'changes': held.changes, 'reason': held.reason, 'after_review': held.after_review,
+            'created_at': held.created_at, 'created_by': UserSummarySerializer(held.created_by).data,
+        }
 
     def get_cash_client(self, obj):
         client = obj.cash_client
@@ -409,7 +423,10 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
 
     def get_allowed(self, obj):
         """What the signed-in user may do with this request now."""
-        user = self.context['request'].user
+        with access.remembered():  # each person's involvement worked out once (L-10)
+            return self._allowed(obj, self.context['request'].user)
+
+    def _allowed(self, obj, user):
         mine = obj.submitted_by_id == user.pk
         decide = services.can_decide(user, obj)
         involved = access.involvement(user)
@@ -459,15 +476,15 @@ class ReviewAllSerializer(serializers.Serializer):
 
 
 class ReasonSerializer(serializers.Serializer):
-    reason = serializers.CharField(max_length=1000, trim_whitespace=True)
+    reason = PlainCharField(max_length=1000, trim_whitespace=True)
 
 
 class NoteSerializer(serializers.Serializer):
-    note = serializers.CharField(max_length=1000, trim_whitespace=True, required=False, allow_blank=True)
+    note = PlainCharField(max_length=1000, trim_whitespace=True, required=False, allow_blank=True)
 
 
 class CommentSerializer(serializers.Serializer):
-    text = serializers.CharField(max_length=2000, trim_whitespace=True)
+    text = PlainCharField(max_length=2000, trim_whitespace=True)
 
 
 class EvidenceUploadSerializer(serializers.Serializer):
