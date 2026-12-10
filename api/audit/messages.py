@@ -263,6 +263,24 @@ def build_message(action, metadata, target_type='', target_id=''):
         returned_by = _clean_text(payload.get('returned_by_user'), fallback='a user')
         return f'Admin marked {item_name} as returned by {returned_by}.'
 
+    if action in ('SERVICE_REQUESTS_DAY_REVIEWED', 'SERVICE_REQUESTS_DAY_CLOSED'):
+        day = _clean_text(payload.get('day'), fallback='a day')
+        count = payload.get('count')
+        what = 'reviewed all' if action == 'SERVICE_REQUESTS_DAY_REVIEWED' else 'closed the day with'
+        return f'Service requests of {day}: {what} {count} transaction{"" if count == 1 else "s"}.'
+
+    if action.startswith('SERVICE_REQUESTS_EXPORT_PRESET_'):
+        name = _clean_text(payload.get('name'), fallback='an export preset')
+        what = {'SAVED': 'Saved', 'CHANGED': 'Changed', 'DELETED': 'Deleted'}.get(action.rsplit('_', 1)[-1], 'Changed')
+        return f'{what} the export preset "{name}".'
+
+    if action == 'SERVICE_REQUESTS_EXPORTED':
+        start = _clean_text(payload.get('start'), fallback='a day')
+        end = _clean_text(payload.get('end'), fallback=start)
+        count = payload.get('count')
+        days = start if start == end else f'{start} to {end}'
+        return f'Exported {count} reviewed service request transaction{"" if count == 1 else "s"} of {days}.'
+
     if action.startswith('SERVICE_REQUEST_'):
         reference = _clean_text(payload.get('reference'), fallback='A service request')
         verb = {
@@ -271,6 +289,28 @@ def build_message(action, metadata, target_type='', target_id=''):
             'SERVICE_REQUEST_REJECTED': 'was rejected',
             'SERVICE_REQUEST_COMPLETED': 'was marked completed',
             'SERVICE_REQUEST_CANCELLED': 'was cancelled',
+            'SERVICE_REQUEST_REVIEWED': 'was reviewed',
+            'SERVICE_REQUEST_CHANGES_REQUESTED': (
+                'was reopened for changes' if payload.get('reopened') else 'was sent back for changes'
+            ),
+            'SERVICE_REQUEST_RESUBMITTED': 'was changed and resubmitted',
+            'SERVICE_REQUEST_VOIDED': 'was voided',
+            'SERVICE_REQUEST_COMMENTED': 'was commented on',
+            'SERVICE_REQUEST_EDIT_REQUESTED': 'had an edit requested',
+            'SERVICE_REQUEST_EDIT_GRANTED': 'had an edit granted',
+            'SERVICE_REQUEST_EDIT_DECLINED': 'had an edit declined',
+            'SERVICE_REQUEST_EDITED': 'was edited after review',
+            'SERVICE_REQUEST_PAYMENT_REQUESTED': 'had a later payment asked for',
+            'SERVICE_REQUEST_PAYMENT_GRANTED': 'had a later payment granted',
+            'SERVICE_REQUEST_PAYMENT_DECLINED': 'had a later payment declined',
+            'SERVICE_REQUEST_PAYMENT_ADDED': 'had a payment added',
+            'SERVICE_REQUEST_REFUND_RECOMMENDED': 'was recommended to the ED by Internal Control',
+            'SERVICE_REQUEST_REFUND_SENT_BACK': 'was sent back by Internal Control',
+            'SERVICE_REQUEST_REFUND_PAID_OUT': 'was paid out',
+            'SERVICE_REQUEST_REFUND_STATUS_CHANGED': (
+                'is now ' + _humanize_token(payload.get('refund_status') or 'not refunded').lower()
+                + (f' (by {payload.get("refund_reference")})' if payload.get('refund_reference') else '')
+            ),
         }.get(action, 'changed')
         message = f'{reference} {verb}: {_clean_text(payload.get("title"), fallback="")}'.rstrip(': ') + '.'
         moved = payload.get('utilization')
@@ -281,18 +321,21 @@ def build_message(action, metadata, target_type='', target_id=''):
             )
         return message
 
-    if action == 'CREDIT_CLIENT_CREATED':
-        return f'Credit client added: {_clean_text(payload.get("name"), fallback="a client")}.'
+    if action in ('CREDIT_CLIENT_CREATED', 'CASH_CLIENT_CREATED'):
+        kind = 'Cash' if action.startswith('CASH') else 'Credit'
+        return f'{kind} client added: {_clean_text(payload.get("name"), fallback="a client")}.'
 
-    if action == 'CREDIT_CLIENT_UPDATED':
+    if action in ('CREDIT_CLIENT_UPDATED', 'CASH_CLIENT_UPDATED'):
+        kind = 'Cash' if action.startswith('CASH') else 'Credit'
         changes = payload.get('changes') or {}
         fields = ', '.join(_humanize_token(field).lower() for field in changes) if isinstance(changes, dict) else ''
         name = _clean_text(payload.get('name'), fallback='a client')
-        return f'Credit client {name} updated' + (f' ({fields}).' if fields else '.')
+        return f'{kind} client {name} updated' + (f' ({fields}).' if fields else '.')
 
-    if action == 'CREDIT_CLIENTS_IMPORTED':
+    if action in ('CREDIT_CLIENTS_IMPORTED', 'CASH_CLIENTS_IMPORTED'):
+        kind = 'Cash' if action.startswith('CASH') else 'Credit'
         return (
-            f'Credit clients imported from {_clean_text(payload.get("file_name"), fallback="a file")}: '
+            f'{kind} clients imported from {_clean_text(payload.get("file_name"), fallback="a file")}: '
             f'{_clean_text(payload.get("created"), "0")} added, {_clean_text(payload.get("updated"), "0")} updated, '
             f'{_clean_text(payload.get("rejected"), "0")} rejected.'
         )

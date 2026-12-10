@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Briefcase, ClipboardCheck, ClipboardList, type LucideIcon } from "lucide-react";
+import { Briefcase, CalendarCheck2, ClipboardCheck, ClipboardList, type LucideIcon } from "lucide-react";
 
 import { fetchAwaitingCount } from "@/lib/api/service-requests";
 import { useMe, type Me } from "@/lib/use-me";
@@ -22,7 +22,8 @@ const TABS: Tab[] = [
     shown: (me) => Boolean(me.can_approve_requests),
     badge: true,
   },
-  { href: "/service-requests/clients", label: "Clients", icon: Briefcase, shown: (me) => Boolean(me.can_view_clients) },
+  { href: "/service-requests/review", label: "Daily review", icon: CalendarCheck2, shown: (me) => Boolean(me.can_see_review) },
+  { href: "/service-requests/clients", label: "Clients", icon: Briefcase, shown: (me) => Boolean(me.can_view_clients || me.can_view_cash_clients) },
 ];
 
 /**

@@ -9,6 +9,8 @@ export type Me = {
   id: number;
   can_view_clients?: boolean;
   can_manage_clients?: boolean;
+  can_view_cash_clients?: boolean;
+  can_manage_cash_clients?: boolean;
   can_view_requests?: boolean;
   can_submit_requests?: boolean;
   can_approve_requests?: boolean;
@@ -16,6 +18,10 @@ export type Me = {
   request_services?: string[];
   /** The services the user may submit. */
   submit_services?: string[];
+  /** The daily review page: reviewers, Tourism Accounts and executives. */
+  can_see_review?: boolean;
+  can_review_requests?: boolean;
+  can_export_requests?: boolean;
 };
 
 /** GET /me once per page; null until it has loaded (or if it fails). */

@@ -170,7 +170,7 @@ test.describe("adding and editing credit clients", () => {
     // Required fields are checked before anything is sent.
     await dialog.getByRole("button", { name: "Add client" }).click();
     await expect(dialog.getByText("Name is required.")).toBeVisible();
-    await expect(dialog.getByText("TIN is required.")).toBeVisible();
+    await expect(dialog.getByText("TIN is required.")).toHaveCount(0); // optional
     await expect(dialog.getByText("Contact person is required.")).toBeVisible();
     await expect(dialog.getByText("Phone is required.")).toBeVisible();
     await expect(dialog.getByText("Email is required.")).toBeVisible();
@@ -252,6 +252,54 @@ test.describe("adding and editing credit clients", () => {
   });
 });
 
+/** Picks a member of staff in a relationship manager or referrer picker. */
+async function pickPerson(page: Page, scope: Locator, label: string, name: string) {
+  await scope.getByRole("combobox", { name: new RegExp(`^${label}`) }).click();
+  await page.getByPlaceholder("Search users...").fill(name.split(" ")[0]);
+  await page.getByRole("option", { name: new RegExp(name) }).click();
+  // The list closes before the next picker opens.
+  await expect(page.getByPlaceholder("Search users...")).toHaveCount(0);
+}
+
+test.describe("a client's relationship manager and referrer", () => {
+  test.use({ role: "warehouse" });
+
+  test("are optional, picked from staff, shown and recorded; TIN can be left out", async ({ page }) => {
+    const name = unique("E2E People");
+    await page.goto("/service-requests/clients");
+    await main(page).getByRole("button", { name: "Add client" }).click();
+    let dialog = clientDialog(page);
+    await field(dialog, "Name").fill(name);
+    await fillContact(dialog);
+    await field(dialog, "Credit limit").fill("100000");
+    await field(dialog, "Credit days").fill("30");
+    // Only Sales (Warehouse in e2e) can be relationship managers; anyone on the staff can refer.
+    await dialog.getByRole("combobox", { name: /^Relationship manager/ }).click();
+    await page.getByPlaceholder("Search users...").fill("Mary");
+    await expect(page.getByText("No user found.")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await pickPerson(page, dialog, "Relationship manager", USERS.warehouse.name);
+    await pickPerson(page, dialog, "Referrer", USERS.manager.name);
+    await dialog.getByRole("button", { name: "Add client" }).click();
+    await expectToast(page, "Client added.");
+
+    await openClient(page, name);
+    const body = main(page);
+    await expect(body.getByText("No TIN")).toBeVisible();
+    const detail = (label: string) => body.getByText(label, { exact: true }).locator("..");
+    await expect(detail("Relationship manager")).toContainText(USERS.warehouse.name);
+    await expect(detail("Referrer")).toContainText(USERS.manager.name);
+
+    await body.getByRole("button", { name: "Edit client" }).click();
+    dialog = clientDialog(page);
+    await dialog.getByRole("button", { name: "Clear referrer" }).click();
+    await dialog.getByRole("button", { name: "Save changes" }).click();
+    await expectToast(page, "Client updated.");
+    const edit = body.getByRole("listitem").filter({ hasText: `${USERS.warehouse.name} edited it` });
+    await expect(edit).toContainText(`Referrer: ${USERS.manager.email} → (empty)`);
+  });
+});
+
 test.describe("importing credit clients", () => {
   test.use({ role: "warehouse" });
 
@@ -268,7 +316,7 @@ test.describe("importing credit clients", () => {
     const alert = main(page).getByRole("alert");
     await expect(alert).toContainText("This file can't be imported yet");
     await expect(alert).toContainText(
-      "Required columns are missing: TIN, Contact Person, Phone, Email, Credit Limit, Credit Days.",
+      "Required columns are missing: Contact Person, Phone, Email, Credit Limit, Credit Days.",
     );
     await expect(main(page).getByRole("button", { name: "Confirm import" })).toHaveCount(0);
   });

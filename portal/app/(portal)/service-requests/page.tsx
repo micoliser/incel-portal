@@ -11,7 +11,13 @@ export default function ServiceRequestsPage() {
   const me = useMe();
   useEffect(() => {
     if (!me) return;
-    router.replace(me.can_view_requests ? "/service-requests/requests" : "/service-requests/clients");
+    router.replace(
+      me.can_view_requests
+        ? "/service-requests/requests"
+        : me.can_view_clients
+          ? "/service-requests/clients"
+          : "/service-requests/clients/cash",
+    );
   }, [me, router]);
   return null;
 }

@@ -108,6 +108,11 @@ ASGI_APPLICATION = 'portalapi.asgi.application'
 # Check if running tests
 IS_TESTING = 'test' in sys.argv and 'pytest' not in sys.modules
 
+# Tests create many users: a fast hasher cuts the suite's time (audit 2026-12-09
+# I-4). Test runs only; real passwords keep the default hashers.
+if IS_TESTING:
+    PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
+
 # The built-in fallbacks for the signing key and the database password are
 # public, so they are only acceptable for local development and tests. Anywhere
 # else a missing value must stop the process: tokens signed with a known key
@@ -369,6 +374,20 @@ CELERY_BEAT_SCHEDULE = {
     'auto-close-support-requests': {
         'task': 'support.auto_close_resolved_requests',
         'schedule': crontab(hour=1, minute=0),  # Daily at 01:00
+    },
+    # The daily review of service requests (service_requests/review.py).
+    'remind-service-request-reviewers': {
+        'task': 'service_requests.remind_reviewers',
+        'schedule': crontab(hour=17, minute=0),  # Daily at 17:00
+    },
+    'tell-accounts-of-reviewed-days': {
+        'task': 'service_requests.tell_accounts_of_reviewed_days',
+        'schedule': crontab(hour=0, minute=10),  # Daily at 00:10
+    },
+    # Part payments (stage F): unpaid balances, to everyone told about them.
+    'remind-service-request-unpaid-balances': {
+        'task': 'service_requests.remind_unpaid_balances',
+        'schedule': crontab(hour=9, minute=0, day_of_week=1),  # Mondays at 09:00
     },
 }
 

@@ -4,15 +4,15 @@ import { Check } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 
-import { type Step, type StepId } from "./model";
-
-type Props = {
+type Props<T extends string> = {
   /** The steps, named for the service (the third step differs). */
-  steps: Step[];
-  current: StepId;
+  steps: Array<{ id: T; label: string; short: string }>;
+  current: T;
   /** The furthest step reached; any step up to it can be revisited. */
   reached: number;
-  onGo: (step: StepId) => void;
+  /** Steps shown as done but not reachable (they cannot be changed). */
+  locked?: T[];
+  onGo: (step: T) => void;
 };
 
 /**
@@ -20,7 +20,7 @@ type Props = {
  * go back to any of them; later ones are shown but not reachable yet. On a
  * phone it collapses to "Step 3 of 6" and a progress bar.
  */
-export function Stepper({ steps: STEPS, current, reached, onGo }: Props) {
+export function Stepper<T extends string>({ steps: STEPS, current, reached, locked, onGo }: Props<T>) {
   const index = STEPS.findIndex((step) => step.id === current);
   return (
     <nav aria-label="Request steps">
@@ -39,7 +39,7 @@ export function Stepper({ steps: STEPS, current, reached, onGo }: Props) {
         {STEPS.map((step, i) => {
           const done = i < index;
           const active = i === index;
-          const reachable = i <= reached && !active;
+          const reachable = i <= reached && !active && !locked?.includes(step.id);
           return (
             <li key={step.id} className={cn("flex items-center", i < STEPS.length - 1 && "flex-1")}>
               <button

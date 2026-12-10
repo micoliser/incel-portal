@@ -4,13 +4,30 @@
 - view: may see every request of that service (so does everyone in its other
   purposes; executives with global access see every service);
 - notify: told of every request;
-- first_approval / final_approval: approve over-limit credit requests.
+- first_approval / final_approval: approve over-limit credit requests, part
+  payments and refunds;
+- recommend (refunds only): Internal Control checks a refund after its first
+  approval and recommends it to the ED, or sends it back. The ED does not see
+  a refund until then (`visible_condition`);
+- review: reviews each day's transactions (the head of Operations), and sees
+  every request of the service;
+- view_reviewed: sees only requests that have been reviewed (Tourism Accounts);
+- close_day (`Purpose.ACCOUNTS`): Tourism Accounts. Pays out refund
+  transfers, is told when a reviewed transaction changes, and likewise sees
+  only reviewed requests. (It closed days until closing was removed on
+  2026-12-08; the stored value stayed.)
+- export: downloads the reviewed transactions as a workbook (export.py), and
+  likewise sees only reviewed requests unless another purpose shows it more
+  (Tourism Accounts and Internal Control).
 
 Only active people count, and only through active units, departments and roles. Superusers and executives can view every request
 but submit or approve only if an audience names them, so the approvals stay
 with the people they belong to. Nobody approves their own request (services.py).
 Whoever submitted a request always sees it, even after leaving its audiences.
 """
+import contextvars
+from contextlib import contextmanager
+
 
 from django.contrib.auth import get_user_model
 from django.db.models import Q
@@ -65,9 +82,36 @@ def users_for(service, *purposes):
     return User.objects.filter(condition, is_active=True).distinct()
 
 
+# Inside `remembered()`: each person's involvement, worked out once (audit 2026-12-09 L-10).
+_remembered = contextvars.ContextVar('service_request_involvement', default=None)
+
+
+@contextmanager
+def remembered():
+    """Work out each person's involvement once for the block (one detail's
+    allowed actions ask a dozen questions). Nothing outlives the block."""
+    token = _remembered.set({})
+    try:
+        yield
+    finally:
+        _remembered.reset(token)
+
+
 def involvement(user):
     """Every (service, purpose) whose audiences name this user, worked out in a
-    few queries instead of one or two per question.
+    few queries instead of one or two per question (once per `remembered()` block).
+    """
+    memo = _remembered.get()
+    key = getattr(user, 'pk', None)
+    if memo is not None and key is not None:
+        if key not in memo:
+            memo[key] = _involvement(user)
+        return memo[key]
+    return _involvement(user)
+
+
+def _involvement(user):
+    """Every (service, purpose) whose audiences name this user.
 
     This is the in-memory twin of `_condition` (which `users_for` uses to find
     recipients): the two must always agree, and a test checks that they do.
@@ -115,8 +159,11 @@ def can_submit(user, service=None, *, involved=None):
 
 
 def can_approve(user, stage=None, service=None, *, involved=None):
-    """At one stage or either, for one service or (no service given) any of them."""
+    """At one stage or either, for one service or (no service given) any of
+    them. A refund's recommendation is not an approval (`can_recommend`)."""
     involved = involvement(user) if involved is None else involved
+    if stage == 'recommend':
+        return False
     purposes = {
         'first': [Audience.Purpose.FIRST_APPROVAL],
         'final': [Audience.Purpose.FINAL_APPROVAL],
@@ -125,13 +172,48 @@ def can_approve(user, stage=None, service=None, *, involved=None):
     return any(has_purpose(user, each, *purposes, involved=involved) for each in services)
 
 
+def can_recommend(user, *, involved=None):
+    """Internal Control: recommends refunds to the ED, or sends them back."""
+    return has_purpose(user, Service.REFUND, Audience.Purpose.RECOMMEND, involved=involved)
+
+
+def can_pay_out(user, *, involved=None):
+    """Tourism Accounts: marks refund transfers paid out."""
+    return has_purpose(user, Service.REFUND, Audience.Purpose.ACCOUNTS, involved=involved)
+
+
+# Purposes that show only reviewed requests; every other purpose shows them all.
+REVIEWED_ONLY = (Audience.Purpose.VIEW_REVIEWED, Audience.Purpose.ACCOUNTS, Audience.Purpose.EXPORT)
+FULL_VIEW = tuple(purpose for purpose in Audience.Purpose.values if purpose not in REVIEWED_ONLY)
+
+
 def viewable_services(user, *, involved=None):
-    """The services whose requests this user sees: all of them for executives,
-    otherwise those whose audiences (any purpose) name them."""
+    """The services whose requests this user sees, in full or reviewed only: all
+    of them for executives, otherwise those whose audiences (any purpose) name them."""
     if has_global_access(user):
         return list(Service.values)
     involved = involvement(user) if involved is None else involved
     return [service for service in Service.values if has_purpose(user, service, *Audience.Purpose.values, involved=involved)]
+
+
+def fully_viewable_services(user, *, involved=None):
+    """The services whose every request this user sees, reviewed or not."""
+    if has_global_access(user):
+        return list(Service.values)
+    involved = involvement(user) if involved is None else involved
+    return [service for service in Service.values if has_purpose(user, service, *FULL_VIEW, involved=involved)]
+
+
+def reviewable_services(user, *, involved=None):
+    involved = involvement(user) if involved is None else involved
+    return [service for service in Service.values if has_purpose(user, service, Audience.Purpose.REVIEW, involved=involved)]
+
+
+def can_review(user, service=None, *, involved=None):
+    """For one service, or (no service given) any of them."""
+    involved = involvement(user) if involved is None else involved
+    services = [service] if service else Service.values
+    return any(has_purpose(user, each, Audience.Purpose.REVIEW, involved=involved) for each in services)
 
 
 def submittable_services(user, *, involved=None):
@@ -139,10 +221,45 @@ def submittable_services(user, *, involved=None):
     return [service for service in Service.values if has_purpose(user, service, Audience.Purpose.SUBMIT, involved=involved)]
 
 
-def visible_condition(user, services=None):
-    """A filter on ServiceRequest: the user's services, plus anything they submitted."""
-    services = viewable_services(user) if services is None else services
-    return Q(service__in=services) | Q(submitted_by=user)
+def can_see_review(user, *, involved=None):
+    """The daily review page: reviewers, Tourism Accounts, exporters and executives."""
+    if has_global_access(user):
+        return True
+    involved = involvement(user) if involved is None else involved
+    purposes = (Audience.Purpose.REVIEW, *REVIEWED_ONLY)
+    return any(has_purpose(user, each, *purposes, involved=involved) for each in Service.values)
+
+
+def visible_condition(user, *, involved=None):
+    """A filter on ServiceRequest: every request of the services the user sees in
+    full, reviewed requests of those they see reviewed only, and anything they
+    submitted. A request edited after its review stays visible."""
+    involved = involvement(user) if involved is None else involved
+    full = fully_viewable_services(user, involved=involved)
+    reviewed_only = [service for service in viewable_services(user, involved=involved) if service not in full]
+    condition = Q(pk__in=[])
+    if Service.REFUND in full and not _sees_refunds_early(user, involved):
+        # The ED (and anyone else outside the refund roles) sees a refund once
+        # Internal Control has recommended it (stage G).
+        from .models import ApprovalDecision
+
+        full = [service for service in full if service != Service.REFUND]
+        condition = Q(service=Service.REFUND, pk__in=ApprovalDecision.objects.filter(stage='recommend').values('request_id'))
+    condition |= Q(service__in=full) | Q(submitted_by=user)
+    if reviewed_only:
+        condition |= Q(service__in=reviewed_only, reviewed_at__isnull=False)
+    return condition
+
+
+def _sees_refunds_early(user, involved):
+    """Who sees refunds before Internal Control recommends them: those who
+    submit, first-approve, recommend, review or view them. Not those who only
+    give the final approval or are told of them (the ED), nor executives
+    outside these audiences."""
+    early = [purpose for purpose in FULL_VIEW if purpose not in (
+        Audience.Purpose.FINAL_APPROVAL, Audience.Purpose.NOTIFY,
+    )]
+    return has_purpose(user, Service.REFUND, *early, involved=involved)
 
 
 def can_view_requests(user, *, involved=None):

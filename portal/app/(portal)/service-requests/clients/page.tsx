@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { Briefcase, FileUp, Pencil, Plus, RotateCcw, Search, X } from "lucide-react";
 
 import { ClientFormDialog } from "@/components/clients/client-form-dialog";
+import { ClientKindSwitch } from "@/components/clients/client-kind-switch";
 import { InfiniteScrollLoader } from "@/components/infinite-scroll-loader";
 import { PageErrorCard } from "@/components/page-error-card";
 import { Badge } from "@/components/ui/badge";
@@ -14,7 +15,7 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { apiClient } from "@/lib/api-client";
+import { useMe } from "@/lib/use-me";
 import { CURRENCIES, fetchClients, formatMoney, isNegative, type CreditClient } from "@/lib/api/clients";
 import { hasNextPage } from "@/lib/api/types";
 import { extractApiErrorMessage } from "@/lib/api-errors";
@@ -24,7 +25,7 @@ const COLUMNS = 8;
 
 export default function ClientsPage() {
   const router = useRouter();
-  const [canManage, setCanManage] = useState(false);
+  const canManage = Boolean(useMe()?.can_manage_clients);
   const [clients, setClients] = useState<CreditClient[]>([]);
   const [count, setCount] = useState(0);
   const [page, setPage] = useState(1);
@@ -39,13 +40,6 @@ export default function ClientsPage() {
   const [editing, setEditing] = useState<CreditClient | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const sentinel = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    apiClient
-      .get<{ can_manage_clients?: boolean }>("/me")
-      .then((response) => setCanManage(Boolean(response.data.can_manage_clients)))
-      .catch(() => setCanManage(false));
-  }, []);
 
   // A new search, filter or reload starts again from the first page.
   useEffect(() => {
@@ -123,12 +117,15 @@ export default function ClientsPage() {
 
   return (
     <div className="space-y-6 max-w-full">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-foreground">Credit clients</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Clients who take services on credit, their limits and what they have left to use.
-          </p>
+      <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
+        <div className="space-y-3">
+          <ClientKindSwitch current="credit" />
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight text-foreground">Credit clients</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Clients who take services on credit, their limits and what they have left to use.
+            </p>
+          </div>
         </div>
         {canManage ? (
           <div className="flex flex-wrap items-center gap-2.5">
@@ -289,7 +286,7 @@ export default function ClientsPage() {
                           </span>
                         ) : null}
                       </td>
-                      <td className="px-4 py-3.5 font-mono text-xs whitespace-nowrap">{client.tin}</td>
+                      <td className="px-4 py-3.5 font-mono text-xs whitespace-nowrap">{client.tin || "—"}</td>
                       <td className="px-4 py-3.5 text-right tabular-nums whitespace-nowrap">
                         {formatMoney(client.credit_limit, client.currency)}
                       </td>

@@ -151,7 +151,11 @@ Every action name is a constant in `audit/actions.py`
 `applications.audit*` modules forward to these for one release; import from
 `audit` in new code. Share
 tokens and passwords are never logged. Failed sign-in and failed reset rows
-are deleted after `AUDIT_AUTH_FAILURE_RETENTION_DAYS` (90).
+are deleted after `AUDIT_AUTH_FAILURE_RETENTION_DAYS` (90); nothing else is
+ever deleted. The log is read-only everywhere: the API only lists and reads
+entries, and Django admin cannot add, change or delete one, superusers
+included (`AuditLogAdmin`, 2026-12-10). Deactivate a user rather than delete
+them: deleting a user empties `actor_user` on their entries.
 
 ### 3.5 Code conventions
 
@@ -288,8 +292,9 @@ minute.
 | Global access (executive) | `has_global_access`: superuser, or an active role with `has_global_access=True` (ED, MD) |
 | Manager | leads a department (`line_manager`), unit (`supervisor`) or team (`team_lead`); `tasks/hierarchy.py` |
 | Asset management | member of a department with `manages_inventory=True` (`inventory.permissions.can_manage_inventory`) |
-| Credit clients | `clients.permissions`: **manage** = superuser, a member of a unit with `credit_client_access=manage` (Tourism Accounts), or the supervisor of a unit with `supervisor_manages` (Tourism / Operations); **view** = anyone who manages, global access, members of a unit with any `credit_client_access` (Operations, Tourism Internal Control), or the line manager of a department with `manager_views_credit_clients` (Tourism). Set in Django admin on the unit or department; migration `organization/0006` set them by the production codes |
-| Service requests | `service_requests.access`: `Audience` rows per service (Django admin) name who **submits**, **views**, is **notified**, gives the **first approval** and the **final approval**: members of a unit, a unit's supervisor, a department's line manager, or a role. A person sees the requests of the services whose audiences name them (`viewable_services`; any other request is 404 everywhere: list, detail, history, evidence, actions, suggestions), plus every request they submitted. Global access sees every service. `/me` returns `request_services` and `submit_services`. Migration `service_requests/0002` set the agreed ticket audiences by the production codes and prints any it could not find; `manage.py check_service_requests_setup` (run after every deploy and audience edit) fails if a service has nobody active to submit, first-approve or final-approve |
+| Credit clients | `clients.permissions`: **manage** = superuser, a member of a unit with `credit_client_access=manage` (Tourism Accounts), or the supervisor of a unit with `supervisor_manages` (Tourism / Operations); **view** = anyone who manages, global access, members of a unit with any `credit_client_access` (Operations, Tourism Internal Control), or the line manager of a department with `manager_views_credit_clients` (Tourism), or the supervisor of a unit with `supervisor_views` (its members get nothing; TOURISM/sales, so the head of Sales views clients, migration `organization/0012`, 2026-12-10). Set in Django admin on the unit or department; migration `organization/0006` set them by the production codes |
+| Cash clients | `clients.permissions`: **manage** = anyone who manages credit clients, a member of a unit with `cash_client_access=manage`, or the supervisor of a unit with `supervisor_manages`; **view** = anyone who views credit clients, anyone who manages cash clients, or a member of a unit with any `cash_client_access`; **search** (GET only, to pick one on a request) = viewers and anyone who can submit a service request. Migration `organization/0010` sets `manage` on TRADING/tourism-accounts and TOURISM/operations (every member) and prints "NOT FOUND" if a unit is missing. Migration `organization/0011` gives `credit_client_access` and `manager_views_credit_clients` a database default (audit 2026-12-09 L-4). `/me` returns `can_view_cash_clients` and `can_manage_cash_clients` |
+| Service requests | `service_requests.access`: `Audience` rows per service (Django admin) name who **submits**, **views**, is **notified**, gives the **first approval** and the **final approval**, **reviews** the day's transactions, **views reviewed only**, is **Tourism Accounts** (`close_day`: pays out refunds) and **exports** the reviewed transactions (the last three see only reviewed transactions of the service, plus their own, unless another purpose shows them more), and (refunds) **recommends** them: members of a unit, a unit's supervisor, a department's line manager, or a role. A person sees the requests of the services whose audiences name them (`viewable_services`; any other request is 404 everywhere: list, detail, history, evidence, actions, suggestions), plus every request they submitted. Global access sees every service. `/me` returns `request_services` and `submit_services`. Migration `service_requests/0002` set the agreed ticket audiences by the production codes and prints any it could not find; `0029` (2026-12-10, the Sales-to-Operations workflow) adds `notify` for TRADING/tourism-accounts members and the TOURISM/sales supervisor (head of Sales) on every service, so both are told of every submission and see every request; `manage.py check_service_requests_setup` (run after every deploy and audience edit) fails if a service has nobody active to submit, first-approve, final-approve or review (and, for refunds, recommend or pay out), and warns when no unit is set to manage cash clients. `/me` also returns `can_see_review`, `can_review_requests` and `can_export_requests` |
 | Managing another user | `can_manage_user`: administrators may manage ordinary staff; superusers and executives can only be managed by a superuser |
 
 A deactivated role confers nothing.
@@ -552,28 +557,60 @@ All paths are under `/api/v1`. Generated from the URL configuration on
 | Methods | Path | Notes |
 |---|---|---|
 | GET, POST | `/clients` | `search` (name, TIN, contact, email), `status`, `currency`; POST managers only |
-| GET, PATCH | `/clients/{pk}` | no DELETE: set `status` to `inactive` |
+| GET, PATCH | `/clients/{pk}` | no DELETE: set `status` to `inactive`; write `relationship_manager_id`, `referrer_id` (user id or null) |
+| GET | `/clients/people` | `kind` (`relationship_manager` or `referrer`), `search`: staff who can be picked; client viewers and anyone involved in a service |
 | GET | `/clients/{pk}/history` | every change: who, when, created/edited/imported, `{field: [old, new]}` |
 | GET | `/clients/imports` | confirmed imports with counts |
 | GET | `/clients/imports/template` | .xlsx with the expected headers (managers) |
 | POST | `/clients/imports/preview` | multipart `file`; checks only, saves nothing (managers) |
 | POST | `/clients/imports/confirm` | multipart `file`, `confirmed=true`, `decisions` JSON `{group id: "reject" or row number}`; 409 when errors or decisions are missing |
 
+### Cash clients
+
+The same shapes as credit clients, without the credit fields.
+
+| Methods | Path | Notes |
+|---|---|---|
+| GET, POST | `/cash-clients` | `search` (name, TIN, contact, email, phone), `status`; GET for anyone who can search, POST managers only |
+| GET, PATCH | `/cash-clients/{pk}` | no DELETE: set `status` to `inactive`; write `relationship_manager_id`, `referrer_id` |
+| GET | `/cash-clients/{pk}/history` | as for credit clients |
+| GET | `/cash-clients/imports` | confirmed imports (managers) |
+| GET | `/cash-clients/imports/template` | `cash-clients-template.xlsx` (managers) |
+| POST | `/cash-clients/imports/preview` | as for credit clients (managers) |
+| POST | `/cash-clients/imports/confirm` | as for credit clients (managers) |
+
 ### Service requests
 
 | Methods | Path | Notes |
 |---|---|---|
-| GET | `/service-requests` | `search` (reference, client, title, PNR, any passenger, applicant or guest), `service`, `status`, `payment_type`, `mine`, `awaiting_me` |
+| GET | `/service-requests` | `search` (reference, client, title, PNR, any passenger, applicant or guest), `service`, `status`, `payment_type`, `mine`, `awaiting_me`, `relationship_manager_id`, `referrer_id`, `review_status` (awaiting, reviewed, changes_requested), `review_day` (YYYY-MM-DD; the day's transactions, without cancelled, rejected or voided ones). `edit_status` (requested, granted), `payment_status` (not_paid, partially_paid, paid, or unpaid for the first two), `refund_status` (partly_refunded, refunded). Each row has `excess_received` (`{amount, currency}` or null), `edit_status`, `edited_after_review`, `payment_status` and `balance_due` (`{amount, currency}`, negative is the excess) |
 | POST | `/service-requests/tickets` | the ticket form; 400 lists every field problem at once; `confirm_zero_revenue` when revenue is 0; `check_only` checks without saving |
 | POST | `/service-requests/visas`, `/hotels`, `/other-services` | the same as tickets, with each service's own fields; no discount, always a client |
 | POST | `/service-requests/travel-packages` | travellers, travel dates, package name, primary vendor, `components` (each a `kind` with that service's fields and its prices); errors on a component come back under `components.<n>` |
-| GET | `/service-requests/{pk}` | includes `allowed` (approve, reject, complete, cancel, copy) for the signed-in user |
+| GET | `/service-requests/{pk}` | includes `allowed` (approve, reject, cancel, void, copy, review, request_change, resubmit, request_edit, decide_edit, request_payment, add_payment, refund, recommend, send_back, pay_out), `refund` (a refund's details and its original) and `refunds` (a transaction's refunds), `edit_reason`, `edit_kind`, `part_payment_reason` and `payments` for the signed-in user, the review mark, note and day |
 | POST | `/service-requests/{pk}/approve` | first-stage approver or ED, never the submitter |
 | POST | `/service-requests/{pk}/reject` | `{reason}` |
-| POST | `/service-requests/{pk}/complete` | submitter only, from submitted or approved |
-| POST | `/service-requests/{pk}/cancel` | submitter only, `{reason}`, any open status |
+| POST | `/service-requests/{pk}/cancel` | submitter only, `{reason}`, any open status, never once it has been reviewed (`reviewed_at` set, edits included) |
+| POST | `/service-requests/{pk}/void` | submitter only, `{reason}`: submitted or approved, on the Lagos day it was submitted, reviewed or not; 409 otherwise |
+| POST | `/service-requests/{pk}/request-edit` | submitter, `{reason}`: a reviewed transaction with no edit asked for or granted |
+| POST | `/service-requests/{pk}/request-payment` | submitter, optional `{note}`: a reviewed cash transaction that still owes money, nothing else asked for or granted |
+| POST | `/service-requests/{pk}/payments` | submitter, once a payment is granted: `{amount, currency, rate, evidence}` (`check_only` checks without saving); the amount in Naira or the currency with its own rate |
+| POST | `/service-requests/{pk}/grant-edit` | reviewer, while an edit or a payment is asked for |
+| POST | `/service-requests/{pk}/decline-edit` | reviewer, `{reason}`, while an edit or a payment is asked for |
+| POST | `/service-requests/{pk}/comments` | anyone who can see it, `{text}` (1 to 2,000 characters, trimmed), any status; 201 with the `commented` event |
+| POST | `/service-requests/{pk}/review` | reviewer: marks it reviewed (awaiting review) |
+| POST | `/service-requests/{pk}/request-change` | reviewer, `{reason}`: awaiting review only (a reviewed one changes through an edit after review) |
+| POST | `/service-requests/{pk}/resubmit` | submitter, after changes were asked for or an edit was granted: the whole service form again (`check_only` checks); service, cash or credit and the credit client cannot change |
+| POST | `/service-requests/refunds` | Operations: the refund form (`original_id`, `payee_name`, `payment_purpose`, `amount`, `vendor_refund`, `cancellation_charge`, `service_charge`, `reason`, `client_approval`, `method`, `bank_name`, `account_number`, `account_name`, `evidence`, `client_token`); `check_only` checks without saving |
+| GET | `/service-requests/{pk}/refund-info` | Operations: what a refund of the transaction starts from (paid, refunded, refundable, `refusal`, the client's balance); `editing` (a refund's id) leaves that refund's own amount out |
+| POST | `/service-requests/{pk}/recommend` | Internal Control, `{note}` (required): recommends the refund to the ED |
+| POST | `/service-requests/{pk}/send-back` | Internal Control, `{reason}`: back to the submitter for changes |
+| POST | `/service-requests/{pk}/pay-out` | Tourism Accounts, `{evidence}` (`check_only` checks): an approved refund transfer is paid out |
+| GET | `/service-requests/review-days` | days with transactions, newest first, with counts and `can_review_all`; `day` for one |
+| POST | `/service-requests/review-days/{day}/review` | `{count}`: marks the day's awaiting transactions (of the reviewer's services) reviewed; 409 if the count has changed |
+| GET | `/service-requests/export` | exporters: `start`, optional `end` (YYYY-MM-DD, at most a year (366 days), not after today); an .xlsx of the reviewed transactions of their export services; audit-logged |
 | GET | `/service-requests/{pk}/history` | paginated events |
-| GET | `/service-requests/{pk}/evidence` | `{url}`: short-lived link to the payment evidence |
+| GET | `/service-requests/{pk}/evidence` | `{url}`: short-lived link to the payment evidence (a refund's supporting document); `payment` (id) for a later payment's, `payout=true` for a refund's proof of payout; `file` (1 to 5, default 1) for one of several files |
 | GET | `/service-requests/awaiting-count` | requests waiting for the user's approval |
 | POST | `/service-requests/evidence-upload-url` | submitters; `{file_name, content_type, size}`; images and PDF, 5 MB |
 
@@ -748,25 +785,36 @@ allowlist).
 - The portal shows them under Service Requests (`/service-requests/clients`),
   the one sidebar section for the whole service request feature; requests and
   approvals will be further tabs there.
-- Fields: name (unique, ignoring case), TIN (unique; 8 to 15 digits, optional
-  `-` and 4 digits; spaces removed), contact person, phone (7 to 15 digits) and
+- Fields: name (unique, ignoring case), TIN (optional since 2026-12-07; when
+  given, unique and 8 to 15 digits, optional `-` and 4 digits; spaces
+  removed; stored as `''` when blank), relationship manager and referrer
+  (optional, see below), contact person, phone (7 to 15 digits) and
   email (all three required), address, credit limit (> 0, 2 decimals), credit days (whole, 0 to
   3650), credit utilization (>= 0), currency (NGN, USD, AED, GBP, EUR), status
   (active/inactive), notes. The rules live in `clients/validation.py` and are
   shared by the form and the import.
+- Relationship manager and referrer (`clients/people.py`), both optional user
+  links. A relationship manager is an active member or the supervisor of a
+  unit with "Provides relationship managers" ticked in Django admin
+  (`Unit.provides_relationship_managers`; migration `organization/0008` ticks
+  TOURISM/sales and prints "NOT FOUND" if it is missing). A referrer is any
+  active member of staff. The history records them by email.
 - Available balance is never stored: credit limit minus credit utilization. It
   may be negative (utilization above the limit), which later makes requests
   need approval. Repayments are not recorded yet.
 - Import (`clients/importer.py`): .xlsx (first sheet) or UTF-8 .csv, at most
   5 MB, 5000 rows. An .xlsx is refused before it is read if it unpacks to
   more than 50 MB or 500 entries; only the first 101 columns are read. Headers match ignoring case, extra spaces, underscores and
-  hyphens. In order: (1) a missing required column (Name, TIN, Contact
-  Person, Phone, Email, Credit Limit, Credit Days) or a repeated column rejects the file; (2) any field error
+  hyphens. In order: (1) a missing required column (Name, Contact
+  Person, Phone, Email, Credit Limit, Credit Days) or a repeated column rejects the file
+  (TIN, Relationship Manager and Referrer are optional; the two people are
+  given by email and must be allowed for that role); (2) any field error
   rejects it, listed by row and column; (3) only then the review: unrecognised
   columns (not imported), missing Status/Currency/Credit Utilization (new
   clients get Active/NGN/0, updated clients keep theirs), an Available Balance
   column (ignored), clients over their limit, and duplicates. Rows sharing a
-  name or TIN with each other or with an existing client form one group; the
+  name or TIN with each other or with an existing client form one group (a
+  blank TIN matches nothing, so clients without one match by name only); the
   uploader picks one row to import (or update the existing client with), or
   rejects the group. A row matching two different existing clients is an
   error. Confirming re-checks the same file and saves everything or nothing.
@@ -787,6 +835,37 @@ allowlist).
 - Every create, edit and import is in the client's history and the audit log
   (`CREDIT_CLIENT_CREATED`, `CREDIT_CLIENT_UPDATED`, `CREDIT_CLIENTS_IMPORTED`).
 
+### 8.6c Cash clients
+
+- Added 2026-12-09 (`CashClient`, `CashClientChange`, `CashClientImport`;
+  migration `clients/0004_cash_clients`; `Unit.cash_client_access`,
+  migrations `organization/0009` and `0010`). The portal shows them at
+  `/service-requests/clients/cash`, with a Credit/Cash switch for whoever
+  sees both lists.
+- Fields: the credit client's without credit limit, credit days, credit
+  utilization and currency. Only the name is required. Name is unique among
+  cash clients ignoring case (`cash_client_name_unique_ci`); TIN, when given,
+  is unique among cash clients (`cash_client_tin_unique`). The same company
+  can be both a credit and a cash client. Contact person, phone and email are
+  optional but checked by the credit client rules when given
+  (`validation.CASH_CLEANERS`).
+- Import: the same importer with `importer.CASH` (`importer.Kind`): only
+  Name is a required column; there are no currency, utilization or
+  over-limit notices; duplicates match cash clients only.
+- History and audit as for credit clients (`CASH_CLIENT_CREATED`,
+  `CASH_CLIENT_UPDATED`, `CASH_CLIENTS_IMPORTED`).
+- On a request: `ServiceRequest.cash_client` (nullable, PROTECT; migration
+  `service_requests/0025_cash_client`). The form takes an optional
+  `cash_client_id` on a cash request for a client (not an affiliate; ignored
+  on credit). It must exist and be active; its name becomes the request's
+  `client_name`. Without it the typed name is used, as before. The
+  relationship manager and referrer are what the form sends (the portal
+  fills them from the client, and they can be changed). The detail returns
+  `cash_client` (`{id, name, status}` or null); the audit metadata has
+  `cash_client_id`. The export's request sheets and Transactions have a
+  "Cash client on file" column (Yes/No on cash requests, blank on credit),
+  and Client TIN falls back to the cash client's TIN.
+
 ### 8.6b Service requests
 
 - Replaces the emailed approval templates. Built: ticket and affiliate ticket
@@ -794,52 +873,127 @@ allowlist).
   service (`SVC-`). Each has exactly the fields of its Excel template
   (`VisaDetails`, `HotelDetails`, `OtherServiceDetails`); the last three have
   no discount section and no affiliate version, and work like tickets in every
-  other way. Hotels also have an optional room type. Not built yet: refund,
-  part payment.
+  other way. Hotels also have an optional room type. Refunds (`RFD-`) and
+  part payments are described below.
 - Travel package (`PKG-`): its own fields (travellers, travel dates, package
   name, primary vendor; `PackageDetails`) and any number of components
   (`PackageComponent`: a flight, hotel, visa or other service), each checked
   by the same field rules as the standalone service (`*Fields` classes in
   `validation.py`) with its own selling and cost price. The package's prices
   are the components' sums; the revenue rules apply to the total only. One
-  other currency for the whole package: its currency and rate are set once,
-  each component gives its amount (amount x rate must cover its own selling
-  price), and a credit client billed in that currency is charged the sum.
+  pricing currency for the whole package (set once, with its rate): every
+  component's prices are typed in it, and a credit client billed in it is
+  charged the total. Each flight's discount may be in its own currency.
   In the portal, components are filled in from the package (travellers,
   dates, primary vendor) until those fields are changed by hand.
+- Per-person prices (2026-12-09; migration `service_requests/0021`). Every
+  service is priced per person: passengers, applicants, guests, and for other
+  services the new optional `beneficiaries` list ("People" in the portal;
+  `OtherServiceDetails.beneficiaries`). The form sends `participant_prices`,
+  one object per name in order, with the fields a whole booking had
+  (`selling_price`, `cost_price`, or for a ticket's discount `published_fare`,
+  `net_commission`, `commission_given`), each checked by the same rules
+  (`check_people_prices` in `validation.py`). The request's `selling_price`,
+  `cost_price`, `revenue`, discount amounts and their `foreign_*` amounts are
+  the sums, so credit, payments, review, refunds and exports are unchanged.
+  The saved `participant_prices` JSON (on `ServiceRequest` and
+  `PackageComponent`) holds each person's Naira and typed amounts as text.
+  Each person's Naira amount is rounded to the kobo and the Naira total is
+  their sum, so it can differ by a few kobo from (foreign total × rate); the
+  credit charge uses the typed foreign total, so balances are unaffected.
+  Negative revenue is refused per person; zero is confirmed once
+  (`confirm_zero_revenue`), the message naming the people. Package
+  components send their own `participant_prices`; revenue is checked on the
+  package total only. Backward compatible: a form without
+  `participant_prices` is priced as a whole as before, and its
+  `participant_prices` is null (also on every request made before). The
+  portal always sends it. Errors come back as
+  `participant_prices: {"<n>": {"<field>": [...]}}` (nested under the
+  component for packages). The export has a People sheet (one row per
+  person), and the change history and emails list each person's prices.
 - PNRs are held in `PnrClaim` (one row per PNR, for a ticket or a package
   flight), so no two live requests share one; cancelling or rejecting frees it.
 - After `migrate` on a deploy, run `python manage.py check_service_requests_setup`
   (`--people` lists names). It exits with an error if any service has nobody
-  active who can submit, give the first approval or give the final approval,
+  active who can submit, give the first approval, give the final approval,
+  review the day's transactions, or (refunds) recommend or pay them out,
   or no unit can manage credit clients, and warns about audiences naming an
   inactive unit, department or role, or a unit or department with nobody in
   charge. Fix gaps in Django admin; no redeploy is needed.
 - Each service has its own `Audience` rows; migration `service_requests/0004`
   copied the ticket audiences to the three new services.
-- A request starts with **cash or credit**. Cash: client name typed, amount
-  paid (at least the selling price) and payment evidence (image or PDF, 5 MB)
-  required. Credit: an active credit client is chosen; no evidence.
+- A request starts with **cash or credit**. Cash: a cash client picked from the
+  list or a name typed, the amount paid and payment evidence (image or PDF,
+  5 MB). Less than the selling price is a part payment (below), which needs a
+  reason and both approvals. Credit: an active credit client is chosen; no
+  evidence.
 - Pricing (`service_requests/validation.py`): revenue = selling − cost, never
   typed; negative is refused, zero must be confirmed. The optional discount
-  section (required for affiliates) sets cost = published fare − commission
-  given and balance commission = net commission − commission given
-  (`ticket_costs`, the formula Tourism confirmed). Errors when commission given
+  section (required for affiliates) sets cost = published fare − net
+  commission and balance commission = net commission − commission given
+  (`ticket_costs`; changed from "− commission given" after the team review of
+  2026-12-07, for new requests only; the portal's `costFromDiscount` in
+  `wizard/model.ts` must match). It applies to tickets, affiliate tickets and
+  package flights. Errors when commission given
   > net commission or net commission > published fare.
-- Another currency: optional for cash (both amount and rate, or neither);
-  required for a credit client billed in another currency, whose balance is
-  charged the foreign amount. Amount × rate must cover the selling price.
+- Relationship manager and referrer (`ServiceRequest.relationship_manager`,
+  `.referrer`, both optional): a cash request takes the ones picked on the
+  form (`relationship_manager_id`, `referrer_id`, the same rules as on
+  clients); a credit request copies its client's when it is saved, under the
+  client lock, ignoring anything the form sent. The copy does not follow
+  later changes to the client. Both are on the request page, in the audit
+  metadata, and filter the requests list.
+- Currencies (team review of 2026-12-07; `validation.py`, migration
+  `service_requests/0014`). Three sections each have a currency ("" for
+  Naira) and a rate typed on the transaction: the ticket discount
+  (`discount_currency`, `discount_rate`), the pricing (`pricing_currency`,
+  `pricing_rate`) and the cash payment (`payment_currency`, `payment_rate`).
+  The form sends each section's amounts in its currency; the API saves the
+  Naira amounts (amount × rate, rounded half to even) in the usual fields and
+  the typed ones in `foreign_*` fields, so review, totals and exports stay in
+  Naira. Rules:
+  - one currency has one rate on a transaction (a second section in the same
+    currency must use the same rate; the portal locks it);
+  - the discount's cost becomes the cost price in the pricing currency: the
+    same amount in the same currency, otherwise cost × discount rate ÷
+    pricing rate (`between`; the portal's `between` in `wizard/model.ts`
+    must match);
+  - revenue is checked in the pricing currency and in Naira (negative in
+    either is refused, zero in either must be confirmed);
+  - a credit client is always priced in its own currency (Naira clients in
+    Naira), and its balance is charged the selling price as typed;
+  - amount received ≥ selling price: as typed when the payment and the pricing
+    share a currency, otherwise in Naira.
+  In the portal the pricing currency follows the discount's until it is set
+  by hand. In the database the old `foreign_currency`, `exchange_rate` and
+  `foreign_amount` columns hold the pricing currency, rate and selling price
+  (renamed in the model only). Currencies: NGN, USD, AED, GBP, EUR.
 - Payment evidence is uploaded only when the request is submitted: the portal
   first sends the form with `check_only` (the file described, no key), then
   uploads the file to `SERVICE_REQUEST_EVIDENCE_S3_PREFIX/<user id>/`
   (`development/service-request-evidence` locally), then saves the request.
   A form with mistakes or one that is abandoned leaves nothing in storage.
   One evidence file belongs to at most one live request (a database
-  constraint; cancelled and rejected requests give it up). A copy of the
+  constraint; cancelled, rejected and voided requests give it up). A copy of the
   user's own closed request reuses its file with the size and type recorded
   then.
-- PNR: 5 to 8 letters and digits, unique among requests that are not cancelled
-  or rejected (`TicketDetails.active_pnr`). Route: `LOS-ABV` style codes.
+- Several proof files (2026-12-09; migration `service_requests/0022`). Every
+  upload (a request's payment evidence, a refund's supporting documents, a
+  later payment's proof, a refund's payout proof) takes up to 5 images or
+  PDFs of 5 MB each. Forms may send `evidence_files` (1 to 5 `Evidence`
+  objects) instead of `evidence`; the first is kept in the owner's own
+  columns (`evidence_*`, `payout_*`, so `evidence` and `payout_name` stay the
+  first file), the others in `EvidenceFile` (kind, position 2 to 5). A form
+  sending only `evidence` works as before; on a change it leaves the other
+  files as they are. Responses add `evidence_files` (request, later payment)
+  and `payout_files` (refund). Each file is checked as before; a problem
+  names its file, and the same file twice is refused. A file is proof in one
+  place only (checked in code for files 2 to 5). History, emails and exports
+  list every file name. In the portal: `EvidenceDrop` and the `ProofFile`
+  helpers in `lib/api/service-requests.ts` (upload on submit, one by one,
+  each kept so a retry does not upload it again).
+- PNR: 5 to 8 letters and digits, unique among requests that are not cancelled,
+  rejected or voided (`TicketDetails.active_pnr`). Route: `LOS-ABV` style codes.
 - Credit: the client row is locked; within the balance the request is
   **Submitted** and the utilization rises at once. Over it, **Pending
   approval**: first stage (any first-stage approver), then the final stage
@@ -850,27 +1004,307 @@ allowlist).
   cancelling is refused (409). Submitting re-checks under the lock that the
   client is still active and in the same currency. A give-back larger than the
   utilization stops at 0 and the client's history notes the shortfall.
-- Audit entries for submit, approve, reject, complete and cancel record the
+- Audit entries for submit, approve, reject, cancel and resubmit record the
   service, payment type, client, prices, the requested amount and currency
   (credit) and, when the action moved it, the client's utilization before and
   after.
-- The wizard warns (does not block) when amount × rate is over 1.5 × the
-  selling price: a likely typo in the amount, which for a credit client billed
-  in that currency is what is charged.
+- Foreign prices are typed in their currency with a rate; the Naira figures are
+  worked out from the rate. The wizard and the payment dialog warn (do not
+  block) when a rate is more than 25% from the last rate used for that
+  currency (`rateWarning`, `RATE_WARNING_SPREAD` in
+  `portal/lib/api/service-requests.ts`). `GET /service-requests/last-rates`
+  (anyone who submits) returns `{"rates": {currency: {rate, at}}}`: the
+  latest pricing or payment rate on a transaction not cancelled, rejected or
+  voided, or on a later payment (`services.last_rates`; audit 2026-12-09 I-2).
 - The form sends a `client_token` (one UUID per form, the same on every
   attempt). If this user already has a request with that token, the endpoint
   returns it (200) instead of checking or creating another, so a retry after
   a lost response never charges twice. Unique per (submitter, token).
-- Only the submitter marks it **Completed** (the ticket is issued) or
-  **Cancelled** (reason required, any open status; a credit request's amount
-  goes back). No editing after submitting: a cancelled or rejected request can
-  be copied into a new one (`created_from`), evidence included.
+  A change (`resubmit`, ticket and refund forms) and a later payment
+  (`payments`) take the same optional `client_token`: a retry with the token
+  of the last change saved (`ServiceRequest.change_token`) or of a payment
+  already added (`RequestPayment.client_token`) returns the request as it is
+  (`{"ok": true}` for `check_only`), unless a new change or payment is open,
+  which the same form may then make (migration `0028`; audit 2026-12-09 L-7).
+- Approve and reject answer 409 when the request moved on (decided already, or
+  past the stage this user decides: a double click, or another approver was
+  first) and 403 only for who the user is (their own request, or not an
+  approver at this stage) (audit 2026-12-09 L-6).
+- A change keeps the request's own credit or cash client even if it was made
+  inactive since; a new request on an inactive client is refused (audit
+  2026-12-09 L-9).
+- Statuses: Submitted, Pending approval, Approved, Rejected, Cancelled, Voided
+  (`ServiceRequest.CLOSED_STATUSES` are the last three).
+  Submitting is the end of the request: there is no completion step (removed
+  at the team review of 2026-12-07; migration `0011` made completed requests
+  submitted). Only the submitter cancels (reason required, any open status,
+  never once it has been reviewed, even after an edit; a credit request's amount goes
+  back). A cancelled, rejected or voided request can be copied into a new one
+  (`created_from`), evidence included.
+- **Void** (team review of 2026-12-07; separate from Cancel): the submitter
+  undoes a transaction that went through (submitted or approved), any service,
+  only on the Lagos day it was **submitted** (`created_at`, not the approval
+  day), reviewed or not (`services.can_void`). A
+  reason is required. It frees the PNR and evidence, gives a credit amount
+  back (client history note "… voided"), leaves the day's review and its
+  totals, records a `voided` event and `SERVICE_REQUEST_VOIDED` audit entry,
+  and tells the stakeholders, the approvers (and final approvers) if it went
+  through approval, and the reviewers if it had a review day. After that day,
+  the way back is a refund. A transaction with a live refund cannot be voided.
+- **Edit after review** (team review of 2026-12-07, stage E): once a
+  transaction is reviewed, the submitter may ask to
+  edit it with a reason (`edit_status` requested; reviewers told). The
+  reviewer (head of Operations) grants or declines (reason required; the
+  submitter is told either way). Nobody decides their own request
+  (2026-12-09, audit M-3): when the submitter is a reviewer, the line
+  manager of their department (the Tourism manager) decides, or the final
+  approvers if it has none (`services.edit_deciders`; the same for a later
+  payment). A grant (`edit_status` granted) allows one round of changes
+  through `resubmit`, with every resubmission rule (checks, credit given back
+  and charged again, a held change when it needs approval, below). The change is an `edited` event with its field changes and a
+  `SERVICE_REQUEST_EDITED` audit entry; `edit_status` clears and it awaits
+  review again. Each step is an event and an audit entry. The reviewers are
+  told (`edited`), and Tourism Accounts plus everyone told when it went
+  through (`edited_after_review` notice); Accounts' "day reviewed" notice is
+  reset so it comes again. `edited_after_review` is set (the column is
+  still named `edited_after_close`; the export shows it as "Edited after review").
+  `ServiceRequest.still_open()` counts it as open while it can move.
+- **Part payments** (team review of 2026-12-07, stage F; `payments.py`),
+  cash only:
+  - At submission the amount received may be below the selling price, 0
+    included ("Not paid": no evidence then). A reason
+    (`part_payment_reason`) is required, and it goes for approval like an
+    over-limit credit request: a first-stage approver, then the ED. A change
+    (resubmit or edit) that leaves more owed, in Naira, than before needs
+    both approvals again.
+  - `payment_status` (Not paid, Partially paid, Paid) and `balance_due` /
+    `balance_currency` are kept by `payments.refresh_balance` on submit,
+    change and payment. Received = `amount_paid` plus the `RequestPayment`
+    rows. The balance is in the pricing currency when every payment was in
+    it (compared as typed), otherwise in Naira. A balance below 0 is the
+    excess received (`excess_received`, the overpayment label). Migration
+    `0017` filled these for existing cash requests (new columns only).
+  - Later payments follow the edit-after-review pattern (`edit_kind`
+    payment): once reviewed, the submitter asks (`request-payment`, optional
+    note); the reviewer grants or declines (with a reason); the submitter adds
+    one payment (`payments`) with its amount, currency and that day's rate
+    (a later payment may have its own rate) and proof (uploaded after the
+    check, used by nothing else). Each is a `RequestPayment`; the original
+    is never changed. It then awaits review again, and Accounts' "day
+    reviewed" notice is reset (it is not an edit). The reviewers and
+    Tourism Accounts are told. Events `payment_requested`, `payment_granted`,
+    `payment_declined`, `payment_added`; audit entries likewise.
+  - Mondays at 9am (`remind_unpaid_balances`), everyone told when such a
+    transaction was approved (submitter, stakeholders, approvers) gets one
+    in-app notice and one email listing the transactions they are told about
+    that still owe money (went through, not paid or partially paid).
+- **Refunds** (team review of 2026-12-07, stage G; `refunds.py`): a refund
+  is its own request (service `refund`, `RFD-`, details in `RefundDetails`)
+  linked to one transaction that went through (`RefundDetails.original`).
+  - Partial refunds are allowed. The one money check: all live refunds of a
+    transaction (not cancelled or rejected) together never exceed what the
+    client paid (cash: everything received; credit: what was charged),
+    compared as for the balance (in the pricing currency when the payments
+    were in it, otherwise in Naira; `refunds.standing`). The booker types the
+    vendor refund, cancellation charge and service charge as they are.
+  - The refund is in the original's pricing currency at its rate:
+    `foreign_selling_price` is the amount as typed, `selling_price` and
+    `cost_price` its Naira value; revenue is 0. `evidence_*` holds the
+    supporting document (required, uploaded after the check).
+  - Form: payee, payment purpose, amount, the three optional charges,
+    reason, client approval (yes/no), method and bank details. A cash client
+    is always refunded by transfer; a credit client chooses a credit note or
+    a transfer. A transfer needs the bank, a 10-digit account number and the
+    account name. A credit note cannot be more than the client owes now
+    (checked at submission and again at the ED's approval, 409 then).
+  - Approval: one first-stage approver (can reject), then Internal Control
+    (audience purpose `recommend`, stage `recommend`) recommends it to the ED
+    with a required comment or sends it back (`sent_back`, reason required),
+    then the ED (can reject). A refund sent back is changed by its submitter
+    through `resubmit` and starts again at the first approval. The ED and
+    others outside the refund roles see it, and are told of it, only once
+    Internal Control has recommended it (404 before).
+  - On the ED's approval: a credit note is taken off the client's
+    utilization at once (`credit_restored`). Either way it joins the day's
+    review like any transaction. A transfer is paid out only once the head
+    of Operations has reviewed it: Tourism Accounts (audience `close_day`, i.e.
+    `Purpose.ACCOUNTS`, for refunds) is told then (`refund_to_pay`, from `review.tell_accounts_to_pay`,
+    for one review or a whole day) and marks it **Paid out** with the proof
+    (`pay-out`, refused before the review; `payout_*` fields). An approved
+    refund cannot be cancelled, voided or sent back by the reviewer.
+  - Since 2026-12-09 (audit H-1, M-1): a transaction with a live refund
+    cannot be cancelled (as it cannot be voided). The ED's approval checks
+    again that the original still went through and that the refund still
+    fits in what was paid (409 otherwise). A change to the original
+    (`resubmit`) is refused (400 on `selling_price`) if it leaves less paid
+    than its live refunds.
+  - The original's `refund_status` is Partly refunded or Refunded (approved
+    refunds against what was paid), and its page lists its refunds.
+  - The export leaves refunds out of the Transactions sheet and its totals;
+    they have their own Refunds sheet, a Refunds section by method in the
+    summary, and Transactions has a "Refund status" column.
+  - Events `refund_requested` and `refund_approved` (on the original),
+    `recommended`, `sent_back`, `paid_out`; audit
+    `SERVICE_REQUEST_REFUND_RECOMMENDED`, `_SENT_BACK`, `_PAID_OUT`.
+    Notices `service_request_refund_to_check` (Internal Control),
+    `_refund_sent_back`, `_refund_to_pay` (Tourism Accounts),
+    `_refund_paid_out`.
+  - Migration `0019` copied the ticket audiences to refunds and added
+    `recommend` for the Tourism Internal Control unit
+    (`INTERNAL_CONTROL/tourism-internal-control`); `check_service_requests_setup`
+    requires `recommend` for refunds only.
+- **Comments**: anyone who can see a request adds one (`commented` event, the
+  text in `note`; audit `SERVICE_REQUEST_COMMENTED`), at any status. The submitter and earlier commenters are told in-app only
+  (no push or email), never the author, and only while they can still open
+  the request (audit 2026-12-09 I-5).
+- **Overpayment label**: `ServiceRequest.excess_received` is the cash received
+  above the selling price, in the pricing currency when paid in that same
+  foreign currency, otherwise in Naira; null for credit or when nothing
+  extra was paid. It is a label only (list, detail and export).
+- **Daily review** (`service_requests/review.py`), a mark kept apart from the
+  status (`review_status`: awaiting, reviewed, changes_requested):
+  - A request that goes through (submitted, or given its final approval)
+    becomes **Awaiting review** in that Lagos day (`review_day`). It keeps
+    its day through changes and re-approval; a rejected re-approval leaves it.
+  - The reviewer (audience `review`; the head of Operations) marks one
+    reviewed, or the whole day at once (`{count}` confirmed), including their
+    own requests. Reviewed requests cannot be cancelled by the submitter.
+  - **Ask for changes** (reason required) sends it back to the submitter
+    (in-app, push, email), only while it awaits review. A reviewed request
+    is locked: it changes only through an edit after review (above). The
+    reviewer's "Reopen for changes" was removed on 2026-12-08.
+  - The submitter changes it with the same form (`resubmit`), checked by every
+    rule again (the PNR may stay its own). Service, cash or credit and the
+    credit client cannot change; a credit request keeps the people it copied.
+    A changed credit amount gives the old one back and charges the new one.
+    A `resubmitted` event records each changed field as `[label, old, new]`,
+    then it is awaiting review again.
+  - **Held changes** (2026-12-09, audit H-2; `HeldChange`, migration
+    `0026_held_changes`): a change (after changes were asked for, or an edit
+    after review) that takes a credit client over its limit, or leaves more
+    owed on a part payment, is not applied. It is rolled back and kept as a
+    `HeldChange` (the form as sent, its `[label, old, new]` changes, the
+    reason). The transaction stays as it was (status, charge, PNRs, review,
+    exports); its `approval_stage` is set to first, which puts it in the
+    approvers' queue (`awaiting_me`), and a `sent_for_approval` event and
+    `change_approval_needed` notice go out. The detail returns
+    `held_change` (or null). The first approval moves it to final. The
+    final approval checks the form again by the same rules (409 if it no
+    longer passes) and applies it, charging even over the limit; it then
+    awaits review again (`change_approved`, and `edited_after_review` for
+    an edit). A rejection drops it and the transaction stays as it was; an
+    edit granted after review stays granted (`change_rejected`). Voiding or
+    cancelling drops a held change. Only one change is held at a time.
+  - Payment evidence, later payment proof and payout proof files are locked
+    by key and checked again inside the saving transaction, so two saves at
+    the same moment cannot use the same file; a payout key is also unique in
+    the database (`refund_unique_payout_key`, migration `0027`; audit
+    2026-12-09 L-2).
+  - The export's approval columns show the latest approval at each stage
+    (a change held for approval, or a refund sent back, is approved again;
+    audit 2026-12-09 L-5).
+  - When a refund's approval changes the original's `refund_status`, the
+    original gets an event and a `SERVICE_REQUEST_REFUND_STATUS_CHANGED` audit
+    entry (audit 2026-12-09 I-5).
+  - Tests use the MD5 password hasher (test runs only) to keep the suite
+    fast. `ConcurrencyTests` (PostgreSQL only) runs two approvals, and two
+    submissions with the same file, at the same moment. `UploadCheckTests`
+    turns `VERIFY_UPLOADS` on against a mocked storage (audit 2026-12-09 I-4).
+  - A detail's allowed actions work out each person's audiences once
+    (`access.remembered()`); the list selects each refund's original, and the
+    detail and the Refunds sheet prefetch the original's payments (audit
+    2026-12-09 L-10).
+  - Typed text loses control characters (other than tab and line breaks)
+    on every request, payment, refund, reason and comment form, and the
+    export leaves out any a spreadsheet cannot hold (2026-12-09, audit M-2).
+  - **No closing days** (removed 2026-12-08): the review is the lock.
+    Closing existed to stop changes after a day was done, but edits after
+    review made it redundant. The close endpoint, `can_close_days` and the
+    "Day closed" export columns are gone; `ReviewDay.closed_at`/`closed_by`
+    stay in the table for history only, and old `SERVICE_REQUESTS_DAY_CLOSED`
+    audit entries still read. The `close_day` audience value is kept and now
+    means Tourism Accounts (`Purpose.ACCOUNTS`: pays out refunds, told of
+    reviewed days and edits); migration `0020` is state only. A credit
+    client's currency can change once none of its requests can still move
+    (`ServiceRequest.still_open()`: open status and not reviewed, being
+    edited, or submitted today).
+  - Notices: the reviewers get each resubmission; Accounts gets one notice per
+    past day once it is fully reviewed (on the last review action, or the
+    nightly task), again after an edit or a later payment.
+  - **Export** (`service_requests/export.py`, audience `export`; migration
+    `0013` gave it to TRADING/tourism-accounts and
+    INTERNAL_CONTROL/tourism-internal-control members for every service,
+    `0019` copied the ticket audiences (export included) to refunds, `0023` added TOURISM/operations members for every
+    service and refunds; exporters also see the daily review page and the
+    reviewed requests of those services):
+    one day or up to a year (366 days; 31 until 2026-12-10), reviewed transactions only (a request sent back or
+    being edited leaves the file until it is reviewed again). Sheets:
+    **Tickets**, **Visas**, **Hotels**, **Other services** and **Travel
+    packages** (`service_columns(service)`, `service_lines`: one sheet per
+    exported service with only its own detail columns, discount columns on
+    Tickets only; `service_sections` labels the column groups): identity,
+    review and status, party (with client TIN and currency) and people,
+    every price, currency and rate, amount received, evidence file names,
+    the excess received with its currency, the payment status, why it was
+    part paid, later payments and the balance due, credit at submission and
+    amount charged, approvals, submitter and the times it was sent back; a
+    package's components are rows of their service's sheet
+    (`Line(request, component)`) under the package's (PKG-) reference, with
+    a "Package component" column ("Flight 1") and their own details and
+    prices, the request-only columns left empty), **People**, **Later
+    payments** (payments added in the days, on reviewed transactions, with
+    the status and balance now), **Voided**
+    (transactions voided in the range, with who voided them, when and why;
+    not in the totals; still every service's columns) and **Summary** (the
+    days, totals by service and by cash or credit, cash received, credit
+    charged per client, and how many transactions were left out as not
+    reviewed). Typed text is always written as text, never a formula.
+    Formatting (`_table`, `GROUPS`): header cells filled by column group
+    (the first column of each group is listed per sheet), wrapped and
+    frozen with the first column, widths fitted to the values (at most 45),
+    a filter on every column, money `#,##0.00` with negatives in red, rates
+    to as many decimals as they have (up to 6), dates `dd mmm yyyy`,
+    coloured tabs, A4 landscape one page wide with the header row repeated
+    (Summary portrait, no gridlines, Total lines bold). Row 1 is always the
+    header and row 2 the first item: nothing is added above or below. Each
+    export is audit-logged (`SERVICE_REQUESTS_EXPORTED`: range, count,
+    services, and the chosen sheets and fields). No payment method or bank
+    fields: requests do not record them.
+  - **Choosing sheets and fields** (2026-12-09): `GET
+    service-requests/export/choices` lists the exporter's sheets (keys such
+    as `tickets`, `summary`) and every field once (`field_key(header)`, e.g.
+    `pnr`, `selling_price_ngn`), in labelled groups, each with the sheets
+    that have it. `POST service-requests/export/custom` (`start`, `end`,
+    `sheets`, `fields`) returns the workbook with only those sheets, and on
+    each only those columns: a field is kept or left out on every sheet that
+    has it, Reference is always kept, kept columns keep their group's
+    colour. A POST because a long list of fields does not fit in a link. The
+    plain `GET service-requests/export` is unchanged (everything).
+  - **Presets** (`ExportPreset`, migration `0024`): a named choice of sheets
+    and fields, shared by every exporter. `GET/POST
+    service-requests/export/presets`, `PATCH/DELETE
+    service-requests/export/presets/<id>` (only whoever saved it: 403 for
+    anyone else). Names are unique whatever the case. Keys the exporter
+    cannot choose are refused when saving; the portal drops keys a preset
+    has that no longer exist (`presetChoice`). Saving, changing and deleting
+    one is audit-logged (`SERVICE_REQUESTS_EXPORT_PRESET_SAVED/CHANGED/DELETED`);
+    two saves of the same name at once give the name's 400, not a 500 (audit
+    2026-12-09 L-10).
+  - Migration `0011` marked the existing requests reviewed in their day and
+    added the `review` (TOURISM/operations supervisor) and `close_day`
+    (TRADING/tourism-accounts members) audiences for every service, turning
+    Tourism Accounts' `view` into `view_reviewed`; it prints NOT FOUND for any
+    unit it could not find.
 - References per service and year (`TKT-2026-00042`, `ReferenceCounter`).
   Title: `[TICKET] Client: [CLIENT_PASSENGER +N | Amount: ₦X]`.
 - Every event notifies (in-app, push and email) the people agreed: submitted →
   notify audience; needs approval → also first-stage approvers; first approval
   → submitter and final approvers; approved or rejected → all of them;
-  completed or cancelled → everyone told before. The actor is never notified.
+  cancelled → everyone told before; voided → as above; edit asked → the
+  reviewers; edit granted or declined → the submitter; edited → the reviewers,
+  and Accounts and everyone told before; payment asked →
+  the reviewers; payment granted or declined → the submitter; payment added →
+  the reviewers and Accounts; changes asked → the submitter; resubmitted → the reviewers. The actor is never notified.
   Balance changes appear in the client's history (`CreditClientChange` source
   `request`).
 
@@ -949,6 +1383,9 @@ write (in development every folder is under `development/`).
 | `tasks.generate_recurring_task_occurrences` | every minute |
 | `tasks.check_due_todo_reminders` | every minute |
 | `tasks.send_eod_daily_reports` | 17:05 Monday–Friday |
+| `service_requests.remind_reviewers` | 17:00 daily (only when something is awaiting review) |
+| `service_requests.tell_accounts_of_reviewed_days` | 00:10 daily (past days fully reviewed and not yet announced) |
+| `service_requests.remind_unpaid_balances` | Mondays 09:00 (one list per person of the cash transactions that still owe money, in-app and email: each submitter their own; the service's reviewers (head of Operations), Tourism Accounts and Internal Control all of them; decided 2026-12-10) |
 | `support.auto_close_resolved_requests` | 01:00 daily |
 | `chat.remove_unsent_attachments` | 03:00 daily (files reserved over a day ago and never sent) |
 | `accounts.flush_expired_tokens` | 02:00 daily |

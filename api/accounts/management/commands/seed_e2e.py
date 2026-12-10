@@ -173,9 +173,17 @@ class Seeder:
         self.unit_warehouse.credit_client_access = Unit.CreditClientAccess.MANAGE
         self.unit_warehouse.save()
         self.unit_logistics.credit_client_access = Unit.CreditClientAccess.SUPERVISOR_MANAGES
+        # Cash clients: Warehouse (standing in for Accounts) and every member
+        # of Logistics (standing in for Operations) manage them.
+        self.unit_warehouse.cash_client_access = Unit.CreditClientAccess.MANAGE
+        self.unit_warehouse.save()
+        self.unit_logistics.cash_client_access = Unit.CreditClientAccess.MANAGE
         self.unit_logistics.save()
         self.dept_ops.manager_views_credit_clients = True
         self.dept_ops.save()
+        # Relationship managers come from Warehouse (Wale) in e2e, standing in for Sales.
+        self.unit_warehouse.provides_relationship_managers = True
+        self.unit_warehouse.save()
 
     # ------------------------------------------------------------------
     # Applications
@@ -583,6 +591,9 @@ class Seeder:
                 credit_days=30, currency=currency, status=status, contact_person='Kemi Lawal',
                 phone='+234 803 000 0000', email=f'accounts@{tin}.example.com', created_by=self.users['warehouse'],
                 updated_by=self.users['warehouse'],
+                # Lagoon Tours has both people, for the service request tests.
+                relationship_manager=self.users['warehouse'] if name == 'Lagoon Tours' else None,
+                referrer=self.users['manager'] if name == 'Lagoon Tours' else None,
             )
             CreditClientChange.objects.create(
                 client=client, changed_by=self.users['warehouse'], source=CreditClientChange.Source.CREATED,
@@ -594,13 +605,22 @@ class Seeder:
 
     def seed_service_requests(self):
         """Who takes part in service requests (no requests are seeded): Logistics
-        submits; Wale, Sam, Mary and the ED are told; Sam or Mary gives the
-        first approval and the ED the final one."""
+        submits; Sam, Mary and the ED are told; Sam or Mary gives the first
+        approval and the ED the final one. Sam reviews each day's transactions
+        (as the head of Operations); Warehouse (Wale) stands in for Tourism
+        Accounts: it sees reviewed transactions only, closes days and exports them;
+        Logistics exports too, as Operations does. Refunds involve the same people; Hana (the HR line manager) stands in for
+        Internal Control, who recommends them to the ED."""
         from service_requests.models import Audience
 
         rows = [
             ('submit', 'unit_members', {'unit': self.unit_logistics}),
-            ('notify', 'unit_members', {'unit': self.unit_warehouse}),
+            ('view_reviewed', 'unit_members', {'unit': self.unit_warehouse}),
+            ('close_day', 'unit_members', {'unit': self.unit_warehouse}),
+            ('export', 'unit_members', {'unit': self.unit_warehouse}),
+            # Operations exports too (service_requests 0023).
+            ('export', 'unit_members', {'unit': self.unit_logistics}),
+            ('review', 'unit_supervisor', {'unit': self.unit_logistics}),
             ('notify', 'unit_supervisor', {'unit': self.unit_logistics}),
             ('notify', 'department_manager', {'department': self.dept_ops}),
             ('notify', 'role', {'role': self.role_ed}),
@@ -609,6 +629,33 @@ class Seeder:
             ('final_approval', 'role', {'role': self.role_ed}),
         ]
         # Visas, hotels and other services involve the same people as tickets.
-        for service in ('ticket', 'visa', 'hotel', 'other_service', 'travel_package'):
+        for service in ('ticket', 'visa', 'hotel', 'other_service', 'travel_package', 'refund'):
             for purpose, kind, target in rows:
                 Audience.objects.create(service=service, purpose=purpose, kind=kind, **target)
+        Audience.objects.create(service='refund', purpose='recommend', kind='department_manager', department=self.dept_hr)
+        self.seed_review_day()
+
+    def seed_review_day(self):
+        """One credit ticket from three days ago, awaiting review, for the daily
+        review tests (a day can be closed only once it is over)."""
+        from django.utils import timezone
+
+        from clients.models import CreditClient
+        from notifications.models import Notification
+        from service_requests import services
+        from service_requests.models import ServiceRequest
+        from service_requests.validation import SERIALIZERS
+
+        serializer = SERIALIZERS['ticket'](data={
+            'payment_type': 'credit', 'client_id': str(CreditClient.objects.get(name='Lagoon Tours').pk),
+            'passengers': ['ADEYEMI/TOLU MR'], 'airline': 'AIR PEACE', 'pnr': 'E2EDAY1',
+            'departure_date': (timezone.localdate() + timedelta(days=30)).isoformat(), 'route': 'LOS-ABV',
+            'vendor': 'INCEL/KIU', 'selling_price': '120000', 'cost_price': '110000',
+        })
+        serializer.is_valid(raise_exception=True)
+        created = services.create_request(
+            'ticket', serializer.validated_data, user=self.users['peer'], names=['ADEYEMI/TOLU MR'],
+        )
+        ServiceRequest.objects.filter(pk=created.pk).update(review_day=timezone.localdate() - timedelta(days=3))
+        # Seeded quietly: nobody's notification count moves.
+        Notification.objects.filter(payload_json__request_id=str(created.pk)).delete()

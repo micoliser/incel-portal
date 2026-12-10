@@ -33,8 +33,9 @@ class CreditClient(TimeStampedModel):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=200)
-    # Stored without spaces (clients.validation.clean_tin), so uniqueness ignores spacing.
-    tin = models.CharField('TIN', max_length=20)
+    # Optional. Stored without spaces (clients.validation.clean_tin), so
+    # uniqueness ignores spacing; unique only when given.
+    tin = models.CharField('TIN', max_length=20, blank=True, db_default='')
     # Contact person, phone and email are required by the form and the import
     # (clients.validation); the columns allow blank only for rows saved before that.
     contact_person = models.CharField(max_length=150, blank=True)
@@ -47,6 +48,14 @@ class CreditClient(TimeStampedModel):
     currency = models.CharField(max_length=3, choices=Currency.choices, default=Currency.NGN)
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.ACTIVE)
     notes = models.TextField(max_length=2000, blank=True)
+    # Optional (clients.people): who manages the client (from Sales) and who
+    # introduced it (any member of staff). Copied onto each credit request.
+    relationship_manager = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    referrer = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
     )
@@ -58,7 +67,7 @@ class CreditClient(TimeStampedModel):
         ordering = ['name']
         constraints = [
             models.UniqueConstraint(Lower('name'), name='credit_client_name_unique_ci'),
-            models.UniqueConstraint('tin', name='credit_client_tin_unique'),
+            models.UniqueConstraint('tin', condition=~models.Q(tin=''), name='credit_client_tin_unique'),
             models.CheckConstraint(condition=models.Q(credit_limit__gt=0), name='credit_client_limit_positive'),
             models.CheckConstraint(condition=models.Q(credit_utilization__gte=0), name='credit_client_utilization_not_negative'),
         ]
@@ -74,15 +83,15 @@ class CreditClient(TimeStampedModel):
         """Why this client's currency cannot be changed now, or ''.
 
         Requests store their amount in the client's currency, so the currency is
-        fixed while any request is still open. The utilization is a figure in the
+        fixed while any request's credit can still move (ServiceRequest.still_open). The utilization is a figure in the
         current currency too, so a change must also set it (unless it is 0).
         """
         from service_requests.models import ServiceRequest
 
-        if self.service_requests.filter(status__in=ServiceRequest.OPEN_STATUSES).exists():
+        if self.service_requests.filter(ServiceRequest.still_open()).exists():
             return (
-                'The currency cannot be changed while this client has open requests. '
-                'Complete or cancel them first.'
+                'The currency cannot be changed while this client has open requests '
+                '(waiting for approval, not yet reviewed, being edited after review, or submitted today).'
             )
         if self.credit_utilization and not sets_utilization:
             return (
@@ -123,6 +132,87 @@ class CreditClientChange(CreatedAtModel):
 
 class CreditClientImport(CreatedAtModel):
     """A confirmed spreadsheet import (previews are not recorded)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    file_name = models.CharField(max_length=255)
+    rows = models.PositiveIntegerField(default=0)
+    created_count = models.PositiveIntegerField(default=0)
+    updated_count = models.PositiveIntegerField(default=0)
+    rejected_count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['-created_at']
+
+
+class CashClient(TimeStampedModel):
+    """A client who pays cash (2026-12-09): the credit client's fields without
+    the credit ones (limit, days, utilization, currency). Only the name is
+    required. A company can be both a cash and a credit client: names and TINs
+    are unique among cash clients only."""
+
+    Status = CreditClient.Status
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=200)
+    tin = models.CharField('TIN', max_length=20, blank=True, default='')
+    contact_person = models.CharField(max_length=150, blank=True, default='')
+    phone = models.CharField(max_length=30, blank=True, default='')
+    email = models.EmailField(max_length=254, blank=True, default='')
+    address = models.TextField(max_length=500, blank=True, default='')
+    status = models.CharField(max_length=10, choices=CreditClient.Status.choices, default=CreditClient.Status.ACTIVE)
+    notes = models.TextField(max_length=2000, blank=True, default='')
+    # Optional (clients.people), as on a credit client; a cash request that picks
+    # this client starts with them (the submitter can change them).
+    relationship_manager = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    referrer = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+
+    class Meta:
+        ordering = ['name']
+        constraints = [
+            models.UniqueConstraint(Lower('name'), name='cash_client_name_unique_ci'),
+            models.UniqueConstraint('tin', condition=~models.Q(tin=''), name='cash_client_tin_unique'),
+        ]
+
+    def __str__(self):
+        return self.name
+
+
+class CashClientChange(CreatedAtModel):
+    """One change to a cash client, as CreditClientChange."""
+
+    Source = CreditClientChange.Source
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    client = models.ForeignKey(CashClient, on_delete=models.CASCADE, related_name='changes')
+    changed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    source = models.CharField(max_length=10, choices=CreditClientChange.Source.choices)
+    client_import = models.ForeignKey(
+        'CashClientImport', on_delete=models.SET_NULL, null=True, blank=True, related_name='changes',
+    )
+    changes = models.JSONField(default=dict, blank=True)
+    note = models.CharField(max_length=255, blank=True, default='')
+
+    class Meta:
+        ordering = ['-created_at']
+
+
+class CashClientImport(CreatedAtModel):
+    """A confirmed cash client spreadsheet import."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     uploaded_by = models.ForeignKey(

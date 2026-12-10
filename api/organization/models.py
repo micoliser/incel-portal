@@ -45,7 +45,7 @@ class Department(TimeStampedModel):
         default=False, help_text='Support requests that are not IT are routed to this department.',
     )
     manager_views_credit_clients = models.BooleanField(
-        default=False, help_text="The department's line manager may view credit clients.",
+        default=False, db_default=False, help_text="The department's line manager may view credit clients.",
     )
 
     class Meta:
@@ -59,6 +59,9 @@ class Unit(TimeStampedModel):
     class CreditClientAccess(models.TextChoices):
         NONE = '', 'No access'
         VIEW = 'view', 'Members view'
+        # The unit's supervisor only views; its members get nothing (2026-12-10:
+        # the head of Sales views clients, Sales members do not).
+        SUPERVISOR_VIEWS = 'supervisor_views', 'Supervisor views'
         SUPERVISOR_MANAGES = 'supervisor_manages', 'Members view, supervisor manages'
         MANAGE = 'manage', 'Members manage'
 
@@ -77,8 +80,18 @@ class Unit(TimeStampedModel):
     # Who may see or manage credit clients (clients app). Managing means adding,
     # editing and importing clients and changing their limits.
     credit_client_access = models.CharField(
-        max_length=20, choices=CreditClientAccess.choices, default=CreditClientAccess.NONE, blank=True,
+        max_length=20, choices=CreditClientAccess.choices, default=CreditClientAccess.NONE,
+        db_default=CreditClientAccess.NONE, blank=True,
     )
+    # The same for cash clients (2026-12-09), with the same choices. Whoever can
+    # see or manage credit clients can also see or manage cash clients.
+    cash_client_access = models.CharField(
+        max_length=20, choices=CreditClientAccess.choices, default=CreditClientAccess.NONE,
+        db_default=CreditClientAccess.NONE, blank=True,
+    )
+    # Whether this unit's members (and supervisor) can be a credit client's or a
+    # service request's relationship manager (clients.people).
+    provides_relationship_managers = models.BooleanField(default=False, db_default=False)
 
     class Meta:
         ordering = ['name']

@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { StaffPicker } from "@/components/clients/staff-picker";
 import {
   CURRENCIES,
   createClient,
@@ -24,7 +25,10 @@ import {
   formatMoney,
   updateClient,
   type ClientFormValues,
+  type ClientPayload,
+  type ClientPeople,
   type CreditClient,
+  type PersonKind,
 } from "@/lib/api/clients";
 import { extractApiErrorMessage } from "@/lib/api-errors";
 import { cn } from "@/lib/utils";
@@ -62,11 +66,17 @@ function valuesFrom(client: CreditClient | null): ClientFormValues {
   };
 }
 
+const NO_PEOPLE: ClientPeople = { relationship_manager: null, referrer: null };
+const PERSON_KINDS: PersonKind[] = ["relationship_manager", "referrer"];
+
+function peopleFrom(client: CreditClient | null): ClientPeople {
+  return client ? { relationship_manager: client.relationship_manager, referrer: client.referrer } : NO_PEOPLE;
+}
+
 /** Quick checks before sending; the server applies the full rules and its messages win. */
 function checkLocally(values: ClientFormValues) {
   const errors: Record<string, string> = {};
   if (!values.name.trim()) errors.name = "Name is required.";
-  if (!values.tin.trim()) errors.tin = "TIN is required.";
   if (!values.contact_person.trim()) errors.contact_person = "Contact person is required.";
   if (!values.phone.trim()) errors.phone = "Phone is required.";
   if (!values.email.trim()) errors.email = "Email is required.";
@@ -88,12 +98,14 @@ type Props = {
 
 export function ClientFormDialog({ open, onOpenChange, client, onSaved }: Props) {
   const [values, setValues] = useState<ClientFormValues>(EMPTY);
+  const [people, setPeople] = useState<ClientPeople>(NO_PEOPLE);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (open) {
       setValues(valuesFrom(client));
+      setPeople(peopleFrom(client));
       setErrors({});
     }
   }, [open, client]);
@@ -104,6 +116,17 @@ export function ClientFormDialog({ open, onOpenChange, client, onSaved }: Props)
       if (!current[field]) return current;
       const next = { ...current };
       delete next[field];
+      return next;
+    });
+  };
+
+  const setPerson = (kind: PersonKind) => (person: ClientPeople[PersonKind]) => {
+    setPeople((current) => ({ ...current, [kind]: person }));
+    setErrors((current) => {
+      const key = `${kind}_id`;
+      if (!current[key]) return current;
+      const next = { ...current };
+      delete next[key];
       return next;
     });
   };
@@ -121,13 +144,19 @@ export function ClientFormDialog({ open, onOpenChange, client, onSaved }: Props)
     }
     setSaving(true);
     try {
-      let payload: Partial<ClientFormValues> = values;
+      let payload: ClientPayload = { ...values };
+      for (const kind of PERSON_KINDS) payload[`${kind}_id`] = people[kind]?.id ?? null;
       if (client) {
         // Send only what changed, so the history shows exactly that.
         const before = valuesFrom(client);
+        const beforePeople = peopleFrom(client);
         payload = Object.fromEntries(
           Object.entries(values).filter(([key, value]) => before[key as keyof ClientFormValues] !== value),
         );
+        for (const kind of PERSON_KINDS) {
+          const id = people[kind]?.id ?? null;
+          if (id !== (beforePeople[kind]?.id ?? null)) payload[`${kind}_id`] = id;
+        }
         if (!Object.keys(payload).length) {
           onOpenChange(false);
           return;
@@ -191,7 +220,7 @@ export function ClientFormDialog({ open, onOpenChange, client, onSaved }: Props)
 
           <div className="mt-5 grid gap-4 sm:grid-cols-2">
             <div className="sm:col-span-2">{field("name", "Name", { maxLength: 200, autoFocus: true }, true)}</div>
-            {field("tin", "TIN", { maxLength: 20, inputMode: "numeric", placeholder: "12345678-0001" }, true)}
+            {field("tin", "TIN", { maxLength: 20, inputMode: "numeric", placeholder: "Optional, e.g. 12345678-0001" })}
             {field("contact_person", "Contact person", { maxLength: 150 }, true)}
             {field("phone", "Phone", { maxLength: 30, type: "tel", placeholder: "+234 803 123 4567" }, true)}
             {field("email", "Email", { maxLength: 254, type: "email" }, true)}
@@ -255,6 +284,17 @@ export function ClientFormDialog({ open, onOpenChange, client, onSaved }: Props)
                 <p className="text-xs text-destructive-text">Utilization is above the limit.</p>
               ) : null}
             </div>
+
+            {PERSON_KINDS.map((kind) => (
+              <StaffPicker
+                key={kind}
+                kind={kind}
+                id={`client-${kind}`}
+                value={people[kind]}
+                onChange={setPerson(kind)}
+                error={errors[`${kind}_id`]}
+              />
+            ))}
 
             <div className="sm:col-span-2 space-y-1.5">
               <Label htmlFor="client-notes">Notes</Label>

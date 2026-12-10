@@ -24,6 +24,9 @@ export type CreditClient = {
   currency: Currency;
   status: ClientStatus;
   notes: string;
+  /** Optional: who manages the client (from Sales) and who introduced it. */
+  relationship_manager: UserSummary | null;
+  referrer: UserSummary | null;
   created_by: UserSummary | null;
   updated_by: UserSummary | null;
   created_at: string;
@@ -44,6 +47,21 @@ export type ClientFormValues = {
   status: ClientStatus;
   notes: string;
 };
+
+/** The two optional people on a client (and on a service request). */
+export type PersonKind = "relationship_manager" | "referrer";
+export type ClientPeople = Record<PersonKind, UserSummary | null>;
+
+export const PERSON_LABELS: Record<PersonKind, string> = {
+  relationship_manager: "Relationship manager",
+  referrer: "Referrer",
+};
+
+/** What the form sends: its text fields, and the people by user id (null clears). */
+export type ClientPayload = Partial<ClientFormValues> & Partial<Record<`${PersonKind}_id`, number | null>>;
+
+/** Every field a client's history or an import row can show. */
+export type ClientField = keyof ClientFormValues | PersonKind;
 
 export type ClientChange = {
   id: string;
@@ -68,7 +86,7 @@ export type ClientImportRecord = {
   created_at: string;
 };
 
-export type ImportRowValues = Partial<Record<keyof ClientFormValues, string | number>>;
+export type ImportRowValues = Partial<Record<ClientField, string | number>>;
 
 export type ImportNotice = {
   code:
@@ -116,7 +134,7 @@ export type ImportPreview = {
 /** For a duplicate group: "reject", or the row number to import (or update the existing client with). */
 export type ImportDecisions = Record<string, "reject" | number>;
 
-export const FIELD_LABELS: Record<keyof ClientFormValues, string> = {
+export const FIELD_LABELS: Record<ClientField, string> = {
   name: "Name",
   tin: "TIN",
   contact_person: "Contact person",
@@ -129,6 +147,7 @@ export const FIELD_LABELS: Record<keyof ClientFormValues, string> = {
   currency: "Currency",
   status: "Status",
   notes: "Notes",
+  ...PERSON_LABELS,
 };
 
 export async function fetchClients(params: Record<string, string | number>) {
@@ -141,30 +160,38 @@ export async function fetchClient(id: string) {
   return response.data;
 }
 
-export async function createClient(values: Partial<ClientFormValues>) {
+export async function createClient(values: ClientPayload) {
   const response = await apiClient.post<CreditClient>("/clients", values);
   return response.data;
 }
 
 /** `updatedAt` is the client's updated_at when the form was opened: the API refuses
  *  a change to its figures if the client has changed since. */
-export async function updateClient(id: string, values: Partial<ClientFormValues>, updatedAt: string) {
+export async function updateClient(id: string, values: ClientPayload, updatedAt: string) {
   const response = await apiClient.patch<CreditClient>(`/clients/${id}`, { ...values, updated_at: updatedAt });
   return response.data;
 }
+
+/** Staff who can be picked as a relationship manager or a referrer. */
+export const PEOPLE_ENDPOINT = "/clients/people";
 
 export async function fetchClientHistory(id: string, page = 1) {
   const response = await apiClient.get<Paginated<ClientChange>>(`/clients/${id}/history`, { params: { page } });
   return response.data;
 }
 
-export async function fetchClientImports(page = 1) {
-  const response = await apiClient.get<Paginated<ClientImportRecord>>("/clients/imports", { params: { page } });
+/** Credit clients (with limits) or cash clients (2026-12-09): each has its own list, history and import. */
+export type ClientKind = "credit" | "cash";
+
+const KIND_BASE: Record<ClientKind, string> = { credit: "/clients", cash: "/cash-clients" };
+
+export async function fetchClientImports(page = 1, kind: ClientKind = "credit") {
+  const response = await apiClient.get<Paginated<ClientImportRecord>>(`${KIND_BASE[kind]}/imports`, { params: { page } });
   return response.data;
 }
 
-export async function downloadImportTemplate() {
-  const response = await apiClient.get<Blob>("/clients/imports/template", { responseType: "blob" });
+export async function downloadImportTemplate(kind: ClientKind = "credit") {
+  const response = await apiClient.get<Blob>(`${KIND_BASE[kind]}/imports/template`, { responseType: "blob" });
   return response.data;
 }
 
@@ -180,14 +207,14 @@ function fileForm(file: File, extra: Record<string, string> = {}) {
 // the boundary.
 const multipart = { headers: { "Content-Type": "multipart/form-data" } };
 
-export async function previewImport(file: File) {
-  const response = await apiClient.post<ImportPreview>("/clients/imports/preview", fileForm(file), multipart);
+export async function previewImport(file: File, kind: ClientKind = "credit") {
+  const response = await apiClient.post<ImportPreview>(`${KIND_BASE[kind]}/imports/preview`, fileForm(file), multipart);
   return response.data;
 }
 
-export async function confirmImport(file: File, decisions: ImportDecisions, fingerprint: string) {
+export async function confirmImport(file: File, decisions: ImportDecisions, fingerprint: string, kind: ClientKind = "credit") {
   const response = await apiClient.post<ClientImportRecord>(
-    "/clients/imports/confirm",
+    `${KIND_BASE[kind]}/imports/confirm`,
     fileForm(file, { confirmed: "true", decisions: JSON.stringify(decisions), fingerprint }),
     multipart,
   );
@@ -221,3 +248,70 @@ export function formatMoney(amount: string | number | undefined | null, currency
 export function isNegative(amount: string | number | undefined | null) {
   return Number(amount ?? 0) < 0;
 }
+
+// Cash clients (2026-12-09) ----------------------------------------------------
+
+/** A client who pays cash: a credit client's details without the credit figures. Only the name is required. */
+export type CashClient = {
+  id: string;
+  name: string;
+  tin: string;
+  contact_person: string;
+  phone: string;
+  email: string;
+  address: string;
+  status: ClientStatus;
+  notes: string;
+  relationship_manager: UserSummary | null;
+  referrer: UserSummary | null;
+  created_by: UserSummary | null;
+  updated_by: UserSummary | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type CashClientFormValues = Pick<
+  ClientFormValues,
+  "name" | "tin" | "contact_person" | "phone" | "email" | "address" | "status" | "notes"
+>;
+
+export type CashClientPayload = Partial<CashClientFormValues> & Partial<Record<`${PersonKind}_id`, number | null>>;
+
+export async function fetchCashClients(params: Record<string, string | number>) {
+  const response = await apiClient.get<Paginated<CashClient>>("/cash-clients", { params });
+  return response.data;
+}
+
+export async function fetchCashClient(id: string) {
+  const response = await apiClient.get<CashClient>(`/cash-clients/${id}`);
+  return response.data;
+}
+
+export async function createCashClient(values: CashClientPayload) {
+  const response = await apiClient.post<CashClient>("/cash-clients", values);
+  return response.data;
+}
+
+export async function updateCashClient(id: string, values: CashClientPayload) {
+  const response = await apiClient.patch<CashClient>(`/cash-clients/${id}`, values);
+  return response.data;
+}
+
+export async function fetchCashClientHistory(id: string, page = 1) {
+  const response = await apiClient.get<Paginated<ClientChange>>(`/cash-clients/${id}/history`, { params: { page } });
+  return response.data;
+}
+
+/** The cash client fields an import or a history can show, in the template's order. */
+export const CASH_CLIENT_FIELDS: ClientField[] = [
+  "name",
+  "tin",
+  "contact_person",
+  "phone",
+  "email",
+  "address",
+  "status",
+  "notes",
+  "relationship_manager",
+  "referrer",
+];

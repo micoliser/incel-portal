@@ -353,8 +353,14 @@ bookings and other services (car hire, insurance, certificates and so on).
 Open Service Requests in the sidebar; the Requests tab lists every request and
 can be filtered by service.
 
-Who can do what: Tourism Operations submits. Tourism Internal Control, Tourism
-Accounts, the Tourism manager, the ED and the MD can see every request.
+Who can do what: Tourism Operations submits. The head of Operations reviews
+each day's transactions. Tourism Internal Control, the Tourism manager, the
+head of Sales, Tourism Accounts, the ED and the MD can see every request.
+Every submission is notified, in the portal and by email, to the ED, the
+Tourism manager, Internal Control, the head of Operations, the head of Sales
+and Tourism Accounts. The head of Sales can also view credit and cash clients,
+and gives first approvals; nothing else. Tourism Accounts also pays out refund
+transfers.
 
 **Submitting a ticket request (Tourism Operations):**
 
@@ -366,35 +372,252 @@ the request stays beside every step.
 1. **Service:** Ticket, Visa, Hotel booking, Other service or Travel package.
 2. **Payment type:** Cash or Credit.
 3. **Client:** for credit, search for and pick the credit client (its limit,
-   use and balance are shown); for cash, type the client's name. Choose Client
-   or Affiliate; affiliates need the full discount section.
+   use, balance, relationship manager and referrer are shown; the request
+   keeps the client's relationship manager and referrer); for cash, type the
+   client's name and, if there is one, pick the relationship manager (from
+   Sales) and the referrer (any member of staff). Choose Client or Affiliate;
+   affiliates need the full discount section.
 4. **Details:** passengers and flight, applicants and visa, guests and hotel,
-   or the service, depending on the service.
-5. **Pricing:** the discount (when the airline gives a commission), the selling
-   and cost prices, and any amount in another currency. Revenue is worked out.
-6. **Payment:** for cash, the amount received and the payment evidence (an
-   image or a PDF); for credit, a bar shows what the request takes from the
+   or the people using the service and the service, depending on the service.
+5. **Pricing:** each passenger, applicant, guest or person is priced on their
+   own: their name, then their prices under it (the selling and cost prices,
+   and for a ticket with a discount, their published fare and commissions).
+   The same rules apply to each person. Revenue is worked out for each, and
+   the request's prices are the totals, shown under the people and in the
+   summary ("View breakdown" lists each person). "Use these prices for every
+   passenger" copies the first person's prices to the others. With the
+   discount, the cost price is the published fare minus the net commission,
+   and the balance commission is the net commission minus the commission
+   given to the customer. If anyone has no profit, you are asked once to
+   confirm, naming them. Requests made before 9 December 2026 were priced as
+   a whole; editing one with several people means entering each person's
+   prices.
+6. **Payment:** for cash, the amount received and the payment evidence (up
+   to 5 images or PDFs, 5 MB each, for example when the client paid in
+   several transfers or from several accounts); for credit, a bar shows what the request takes from the
    client's credit.
+
+**Other currencies (USD, AED, GBP, EUR):** the discount, the prices and the
+amount received each have their own "another currency" switch. Turn it on,
+choose the currency and type the day's rate (Naira per unit); the amounts in
+that section are then typed in that currency, and the Naira amount is shown
+under each. A few things to know:
+
+- The prices follow the discount's currency and rate until you change them.
+  They can be in a different currency; the cost price is then converted at
+  the two rates.
+- One currency has one rate on a transaction: a second section in the same
+  currency uses the rate already given.
+- If a rate is more than 25% above or below the last rate used for that
+  currency, the form shows the last rate in amber and asks you to check
+  yours (15,000 typed for 1,500 makes every Naira figure ten times too big).
+  It is only a warning: a correct rate can still be saved.
+- With a price per person, each person's Naira amount is rounded to the kobo
+  and the Naira total is their sum, so it can differ by a few kobo from the
+  foreign total × the rate.
+- A credit client is always priced in its own currency, and its credit is
+  charged the selling price as typed.
+- The client may pay in another currency than the prices. The amount received
+  must still cover the selling price: compared directly in the same currency,
+  otherwise in Naira.
+- The title, totals and exports are in Naira.
 7. **Review & submit:** check everything, change any section, then submit.
 
 **Travel packages:** step 4 is the package itself (travellers, travel dates,
-package name, the primary vendor, and the other currency for the whole
-package). Step 5 is where you add its flights, hotels, visas and other
-services, each with its prices. Travellers, dates and the primary vendor are
-filled in for each one; you can change them. The totals are worked out.
+package name, the primary vendor, and the pricing currency for the whole
+package: every component is priced in it). Step 5 is where you add its flights, hotels, visas and other
+services, each with its people and each person's prices. Travellers, dates
+and the primary vendor are filled in for each one; you can change them. The
+totals are worked out; the revenue rules apply to the package's total.
 
 Each step is checked before you continue. If the server still refuses
 something (for example a PNR already used), you are taken back to that step.
 
 **After submitting:**
 
-- A request within the client's credit goes straight through. When the ticket
-  is issued, open it and click "Mark completed".
+- A cash request, or a credit request within the client's credit, goes
+  straight through: submitting is the last step, there is nothing to mark as
+  issued or completed.
 - A credit request that takes the client over its limit waits for approval:
   first the Sales supervisor, the Operations supervisor or the Tourism manager,
-  then the ED. They find it under the Approvals tab.
-- To fix a mistake, cancel the request with a reason, then click "New request
-  from this one": the form opens with everything filled in.
+  then the ED. They find it under the Approvals tab. Once approved it goes
+  through.
+- To fix a mistake before it is reviewed, cancel the request with a reason,
+  then click "New request from this one": the form opens with everything
+  filled in. Once it is reviewed, ask to edit it instead (below).
+- **Void** is for a transaction that was undone the same day it was submitted,
+  at no charge (for example, the airline voided the ticket). Only the
+  submitter can void, and only on the day it was submitted, even after it is
+  reviewed. Click "Void" and give a
+  reason. It leaves the day's review and the totals; a credit amount goes back
+  to the client. Voiding is not the same as cancelling. After that day, a
+  refund is the way back.
+- **Editing a reviewed transaction:** once a transaction is reviewed, its
+  submitter can click "Ask to edit"
+  and say what needs to change and why. The head of Operations sees "Edit
+  requested" on the request (the requests list can also be filtered by it)
+  and clicks "Grant edit" or "Decline" (with a reason). Nobody grants their
+  own: when the head of Operations asks to edit their own transaction, the
+  Tourism manager decides. If it is granted, the submitter clicks "Make the
+  changes" and changes it once, in the same form, checked like a new
+  request; a credit amount is charged again. It then goes back to the head
+  of Operations for review.
+- **A change that needs approval:** if a change takes a credit client over
+  its limit, or leaves more owed on a part payment, it waits for the first
+  approval and the ED's. Until then the transaction stays exactly as it was,
+  including the client's balance, and its page shows the change waiting. If
+  the change is approved it is applied and the transaction is reviewed
+  again. If it is rejected, nothing changes, and a granted edit can still be
+  used for a different change. Tourism Accounts and everyone told about the transaction are told.
+  The export marks it "Edited after review" and shows the figures as they
+  are now. Every step and every change is in the request's history.
+- **Part payments (cash):** if the client paid less than the selling price,
+  or nothing yet (enter 0; no evidence is needed then), say why in the
+  Payment step. The request then needs a first approval and the ED's, like
+  an over-limit credit request. Its page and the requests list show "Not
+  paid" or "Partially paid" and what is still owed ("Still owing" in the
+  list's payment filter).
+- **Adding a later payment:** once the transaction is reviewed, its submitter
+  clicks "Ask to add a payment" (a note is optional). The head of Operations
+  clicks "Grant payment" or "Decline". Once granted, the submitter clicks
+  "Add payment", enters the amount (in Naira, or another currency with that
+  day's rate) and attaches the proof (up to 5 files), which is uploaded only when you click
+  "Add payment". It then goes back to the head of Operations for review, and
+  Tourism Accounts is told. Repeat for each payment until it is paid; more
+  than the selling price is labelled "Overpaid".
+- **Monday reminder:** every Monday at 9am, a list of the cash transactions
+  that still owe money goes out in the portal and by email: each submitter
+  gets their own, and the head of Operations, Tourism Accounts and Internal
+  Control get all of them.
+- **Refunds:** Refund is one of the services in "New request" (search for
+  the transaction by reference, PNR or client), or click "Request a refund"
+  on the transaction, which opens the same steps with it picked. The steps:
+  1. **Transaction:** the transaction refunded (PNR, date of the first
+     payment, original value), what the client paid and what can still be
+     refunded.
+  2. **Refund details:** the payee and payment purpose (filled in from the
+     transaction), the reason, and whether the client approved.
+  3. **Amount:** the amount to refund, in the transaction's pricing currency
+     (the Naira value is shown), and the airline/vendor refund, cancellation
+     and service charges if any.
+  4. **Refund method:** a cash client is refunded by transfer; a credit
+     client by credit note or transfer. A transfer needs the bank, the
+     10-digit account number and the account name.
+  5. **Supporting document:** uploaded only when you submit.
+  6. **Review & submit.**
+  Several refunds of one transaction are allowed, but together never more
+  than the client paid.
+  - Approval: first the Sales supervisor, the Operations supervisor or the
+    Tourism manager; then Tourism Internal Control checks it and either
+    recommends it to the ED (with a comment) or sends it back for changes.
+    A refund sent back is changed with "Make the changes" and starts again at
+    the first approval. The ED sees the refund only once Internal Control has
+    recommended it, then approves or rejects it.
+  - Once the ED approves, the refund joins the day's review like any
+    transaction. A credit note comes off what the client owes at once. A
+    transfer shows "Awaiting payout": once the head of Operations reviews it,
+    Tourism Accounts is told, pays it, clicks "Mark paid out" and attaches
+    the proof (up to 5 files). A refund's supporting documents can also be
+    up to 5 files.
+  - The transaction shows "Partly refunded" or "Refunded" and lists its
+    refunds. A transaction with a refund cannot be voided or cancelled, and
+    an approved refund cannot be cancelled. A change that leaves less paid
+    than was refunded is refused.
+- **Comments:** anyone who can see a request can comment on it in the Activity
+  panel, at any time. The submitter and
+  earlier commenters who can still open the request are told in the portal.
+- **Overpaid:** when a client paid more than the selling price, the request is
+  labelled "Overpaid" with the extra amount. It is a label only.
+
+**The daily review (head of Operations):**
+
+Every request that goes through joins that day's review (Lagos time); one
+approved later joins the day it is approved. Open the Daily review tab to see
+each day, how many transactions it has and how many are still awaiting review.
+A reminder is sent at 5pm while anything is awaiting review.
+
+- Open a request and click "Mark reviewed", or click "Review all (n)" on the
+  day to mark every transaction awaiting review at once (you confirm the
+  number first). You review every transaction, including your own.
+- If something is wrong, click "Ask for changes" and say what. The submitter
+  is told, opens the request, clicks "Make the changes", corrects it in the
+  same form and resubmits it. Everything can change except the service, cash
+  or credit and the credit client. The request's history lists each change.
+  If a credit amount goes over the client's limit, it needs both approvals
+  again. A resubmitted request comes back to you for review.
+- A reviewed request is locked: the submitter can no longer cancel it (even
+  after an edit), and
+  you can no longer ask for changes on it. If it needs to change, its
+  submitter asks you to let them edit it (see "Editing a reviewed
+  transaction").
+
+**Tourism Accounts and the review:**
+
+Tourism Accounts sees only reviewed transactions (and pays out refund
+transfers once they are reviewed), and is told once a past day is fully
+reviewed, so it can check and export it. Days are not closed: a reviewed
+transaction is locked, and changes only through an edit the head of
+Operations grants. You are told when one is edited, and told again once its
+day is fully reviewed.
+
+**Exporting transactions (Tourism Accounts, Internal Control and Operations):**
+
+On the Daily review tab, click "Export", choose the first and last day (one
+day, or up to a year), then "Download". The Excel file holds the reviewed
+transactions only:
+
+- **Tickets, Visas, Hotels, Other services, Travel packages:** one sheet per
+  service, each with only its own columns. One row per transaction, with
+  the client, relationship manager and referrer, the service's details,
+  every price, the discount figures (tickets), each section's currency, rate
+  and amounts as typed, the amount received and the evidence file names, any
+  amount received above the selling price, the credit charged, the
+  approvals, who submitted it and when, how many times it was sent back,
+  and for cash the payment status, why it was part paid, later payments and the balance due.
+  Each flight, hotel, visa or other service of a travel package is also a
+  row on its service's sheet, under the package's reference (PKG-…), with
+  its own details and prices (filter the Reference column to "begins with
+  PKG" to see or leave out package parts); the package's payment, credit and approvals are on its row on
+  the Travel packages sheet. When adding up, count a package or its
+  components, not both: the Summary counts each package once.
+- **Later payments:** payments added in those days, with the proof's file
+  name and the transaction's balance now.
+- **Refunds:** the refunds reviewed in those days, with the transaction
+  refunded, the amount and charges, credit note or transfer, the bank
+  details and the payout. They are not in the transaction totals (the
+  Summary has its own Refunds section). Each service's sheet has a
+  "Refund status" column.
+- **Voided:** transactions voided on the day they were submitted, with who
+  voided them, when and why. They are not in the totals.
+- **Summary:** the days, totals by service and by cash or credit, cash
+  received, credit charged per client, and how many transactions were left out
+  because they are not reviewed yet.
+
+Each sheet's headings are coloured by group (the request, the client, the
+service, prices, payment, credit, approvals), the headings and the first
+column stay in view as you scroll, and every column has a filter. Amounts
+show thousands separators and negative amounts in red; dates read like
+"09 Dec 2026". Each sheet prints landscape, one page wide.
+
+Evidence files are opened from the request in the portal. Every export is
+recorded with your name.
+
+**Choosing sheets and fields.** In the export dialog, pick "Choose sheets
+and fields" instead of "Every sheet and field":
+
+1. Tick the sheets you want. Only the fields of those sheets are listed.
+2. Tick the fields you want. Each group has its own tick to take or leave
+   the whole group, "Find a field" searches by name, and "Select all" or
+   "Clear" act on the fields listed. A field is kept or left out on every
+   sheet that has it (for example "Client"). Reference is always in the
+   file.
+3. Click Download.
+
+To use the same choice again, click "Save as new preset" and give it a name
+(for example "Accounts reconciliation"). Presets are shared with everyone who
+exports: pick one from the Preset list to tick its sheets and fields, then
+change anything for this download. Only whoever saved a preset can save
+changes to it or delete it.
 
 ### CREDIT CLIENTS
 
@@ -407,7 +630,8 @@ Tourism manager, the ED and the MD can view them.
 **Viewing clients:**
 
 - Open Service Requests in the sidebar, then the Clients tab. Search by name,
-  TIN, contact person or email, and filter by status or currency.
+  TIN, contact person or email, and filter by status or currency. In the
+  Requests tab you can also filter by relationship manager or referrer.
 - **Available balance** is always credit limit minus credit utilization. A
   negative balance (shown in red) means the client is over its limit.
 - Open a client to see its details and its history: who changed what, when,
@@ -415,8 +639,13 @@ Tourism manager, the ED and the MD can view them.
 
 **Adding and editing (Tourism Operations supervisor and Tourism Accounts):**
 
-- Click "Add client". Name, TIN, contact person, phone, email, credit limit
-  and credit days are required.
+- Click "Add client". Name, contact person, phone, email, credit limit and
+  credit days are required. The TIN is optional, but no two clients can have
+  the same one.
+- Relationship manager (a member of Sales who manages the client) and
+  referrer (the member of staff who brought the client in) are optional.
+  Search for them by name or email. Every credit request for the client keeps
+  the two people the client had when the request was submitted.
 - Clients are never deleted. Set a client to Inactive instead.
 
 **Importing from a spreadsheet:**
@@ -429,8 +658,44 @@ Tourism manager, the ED and the MD can view them.
 4. Otherwise, review the notices (for example, no Currency column means new
    clients get NGN) and tick the box to confirm them.
 5. For each duplicate (same name or TIN as another row or an existing client),
-   choose which row to keep, or reject it.
+   choose which row to keep, or reject it. Clients without a TIN are matched
+   by name only.
+
+The optional Relationship Manager and Referrer columns take the person's
+email address.
 6. Click "Confirm import". Everything is imported at once, or nothing is.
+
+### CASH CLIENTS
+
+Clients who pay cash. They have the same details as credit clients, without
+the credit limit, credit days, utilization and currency.
+
+Who can do what: everyone in Tourism Accounts and Tourism Operations, and
+whoever manages credit clients, can add, edit and import cash clients. Anyone
+who can view credit clients can view cash clients.
+
+**Viewing, adding and editing:**
+
+- Open Service Requests, then the Clients tab. If you see both lists, switch
+  between "Credit clients" and "Cash clients" at the top.
+- Click "Add cash client". Only the name is required. Contact person, phone,
+  email, TIN, address, relationship manager, referrer and notes are optional.
+- No two cash clients can have the same name or TIN. The same company can
+  still be a credit client too.
+- Clients are never deleted. Set a client to Inactive instead; inactive
+  clients are not offered on new requests.
+- Open a client to see its details and its history.
+
+**Importing:** works as for credit clients. Download the cash client template
+from "Import spreadsheet". Only the Name column is required.
+
+**On a cash request:** as you type the client's name, matching active cash
+clients are listed. Pick one to link the request to that client: its
+relationship manager and referrer are filled in, and you can still change
+them for this request. A name that is not on the list can still be typed and
+is saved as it is. Typing after picking removes the link. An affiliate's name
+is always typed. The export shows "Cash client on file" (Yes or No) for each
+cash request.
 
 ### GOALS & TARGETS
 

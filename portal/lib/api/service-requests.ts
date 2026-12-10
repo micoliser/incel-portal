@@ -1,19 +1,33 @@
 import { apiClient } from "@/lib/api-client";
 import type { Paginated, UserSummary } from "@/lib/api/types";
 
-export type ServiceKind = "ticket" | "visa" | "hotel" | "other_service" | "travel_package";
+export type ServiceKind = "ticket" | "visa" | "hotel" | "other_service" | "travel_package" | "refund";
+/** The services made with the request wizard (a refund has its own form). */
+export type WizardService = Exclude<ServiceKind, "refund">;
 /** What a travel package can contain: the other four services. */
-export type ComponentKind = Exclude<ServiceKind, "travel_package">;
+export type ComponentKind = Exclude<ServiceKind, "travel_package" | "refund">;
 
-export const SERVICES: Record<ServiceKind, { label: string; noun: string; endpoint: string; done: string }> = {
-  ticket: { label: "Ticket", noun: "ticket", endpoint: "tickets", done: "Ticket issued" },
-  visa: { label: "Visa", noun: "visa", endpoint: "visas", done: "Visa issued" },
-  hotel: { label: "Hotel booking", noun: "hotel booking", endpoint: "hotels", done: "Hotel booked" },
-  other_service: { label: "Other service", noun: "service", endpoint: "other-services", done: "Service delivered" },
-  travel_package: { label: "Travel package", noun: "travel package", endpoint: "travel-packages", done: "Completed" },
+export const SERVICES: Record<ServiceKind, { label: string; noun: string; endpoint: string }> = {
+  ticket: { label: "Ticket", noun: "ticket", endpoint: "tickets" },
+  visa: { label: "Visa", noun: "visa", endpoint: "visas" },
+  hotel: { label: "Hotel booking", noun: "hotel booking", endpoint: "hotels" },
+  other_service: { label: "Other service", noun: "service", endpoint: "other-services" },
+  travel_package: { label: "Travel package", noun: "travel package", endpoint: "travel-packages" },
+  refund: { label: "Refund", noun: "refund", endpoint: "refunds" },
 };
 
-export type RequestStatus = "submitted" | "pending_approval" | "approved" | "rejected" | "completed" | "cancelled";
+/** Submitted is done: there is no "completed" step (removed 2026-12-07). */
+/** Voided: undone by its submitter on the day it was submitted, with no charge (not a cancel). */
+/** Sent back: a refund Internal Control returned to its submitter for changes. */
+export type RequestStatus = "submitted" | "pending_approval" | "approved" | "rejected" | "cancelled" | "voided" | "sent_back";
+/** The daily review mark, separate from the status ("" = not a transaction yet, or no longer). */
+export type ReviewStatus = "" | "awaiting" | "reviewed" | "changes_requested";
+
+export const REVIEW_LABELS: Record<Exclude<ReviewStatus, "">, string> = {
+  awaiting: "Awaiting review",
+  reviewed: "Reviewed",
+  changes_requested: "Changes requested",
+};
 export type PaymentType = "cash" | "credit";
 export type PartyType = "client" | "affiliate";
 
@@ -22,8 +36,9 @@ export const STATUS_LABELS: Record<RequestStatus, string> = {
   pending_approval: "Pending approval",
   approved: "Approved",
   rejected: "Rejected",
-  completed: "Completed",
   cancelled: "Cancelled",
+  voided: "Voided",
+  sent_back: "Sent back",
 };
 
 export const FOREIGN_CURRENCIES = ["USD", "AED", "GBP", "EUR"] as const;
@@ -49,7 +64,8 @@ export type ServiceRequestSummary = {
   reference: string;
   title: string;
   status: RequestStatus;
-  approval_stage: "" | "first" | "final";
+  /** Refunds pass Internal Control ("recommend") between the two approvals. */
+  approval_stage: "" | "first" | "recommend" | "final";
   payment_type: PaymentType;
   party_type: PartyType;
   client_name: string;
@@ -60,6 +76,175 @@ export type ServiceRequestSummary = {
   submitted_by: UserSummary;
   created_at: string;
   updated_at: string;
+  review_status: ReviewStatus;
+  /** YYYY-MM-DD: the Lagos day it went through, whose review it belongs to. */
+  review_day: string | null;
+  /** Cash received above the selling price: in the pricing currency when paid in it, otherwise in Naira ("NGN"). */
+  excess_received: { amount: string; currency: string } | null;
+  /** Edit after review: asked for by the submitter, or granted by the head of Operations ("" = neither). */
+  edit_status: EditStatus;
+  /** Changed by an edit after its review at least once. */
+  edited_after_review: boolean;
+  /** Cash only ("" for credit). */
+  payment_status: PaymentStatus;
+  /** Cash: still owed (negative: the excess received), in the pricing currency when every payment was in it, else "NGN". */
+  balance_due: { amount: string; currency: string } | null;
+  /** Its refunds the ED approved, against what the client paid ("" = none). */
+  refund_status: RefundStatus;
+  /** A refund: the transaction it refunds. */
+  refund_of: { id: string; reference: string } | null;
+};
+
+export type RefundStatus = "" | "partly_refunded" | "refunded";
+
+export const REFUND_STATUS_LABELS: Record<Exclude<RefundStatus, "">, string> = {
+  partly_refunded: "Partly refunded",
+  refunded: "Refunded",
+};
+
+export type RefundMethod = "credit_note" | "transfer";
+
+export const REFUND_METHOD_LABELS: Record<RefundMethod, string> = {
+  credit_note: "Credit note",
+  transfer: "Transfer",
+};
+
+/** A refund's own fields. Its amount is the request's selling price (and foreign_selling_price, as typed). */
+export type RefundDetails = {
+  original: {
+    id: string;
+    reference: string;
+    title: string;
+    service: ServiceKind;
+    payment_type: PaymentType;
+    first_paid_on: string;
+    pnr: string;
+    selling_price: string;
+    foreign_selling_price: string | null;
+    pricing_currency: string;
+    /** What the client paid, in the currency it is compared in ("NGN" or the pricing currency). */
+    paid: { amount: string; currency: string };
+  };
+  payee_name: string;
+  payment_purpose: string;
+  /** Typed in the refund's currency. */
+  vendor_refund: string | null;
+  cancellation_charge: string | null;
+  service_charge: string | null;
+  reason: string;
+  client_approval: boolean;
+  method: RefundMethod;
+  bank_name: string;
+  account_number: string;
+  account_name: string;
+  /** A credit note taken off what the client owes. */
+  credit_restored: boolean;
+  /** A transfer: waiting for Tourism Accounts, or paid out with proof. */
+  payout_status: "" | "awaiting" | "paid_out";
+  paid_out_at: string | null;
+  paid_out_by: UserSummary | null;
+  payout_name: string;
+  /** Every payout proof file, in order (the first is payout_name). */
+  payout_files: ProofName[];
+};
+
+/** One refund of a transaction, on the transaction's page. */
+export type RefundSummary = {
+  id: string;
+  reference: string;
+  status: RequestStatus;
+  approval_stage: ServiceRequestSummary["approval_stage"];
+  selling_price: string;
+  foreign_selling_price: string | null;
+  pricing_currency: string;
+  created_at: string;
+};
+
+/** What a refund of a transaction starts from. Amounts compared in `compared_in` ("NGN" or the pricing currency). */
+export type RefundInfo = {
+  original: {
+    id: string;
+    reference: string;
+    title: string;
+    service: ServiceKind;
+    service_label: string;
+    payment_type: PaymentType;
+    client_name: string;
+    first_paid_on: string;
+    selling_price: string;
+    foreign_selling_price: string | null;
+    pricing_currency: string;
+    pricing_rate: string | null;
+    pnr: string;
+  };
+  /** The refund's currency: the original's pricing currency ("" for Naira). */
+  currency: string;
+  compared_in: string;
+  paid: string;
+  refunded: string;
+  refundable: string;
+  /** Why it cannot be refunded ("" when it can). */
+  refusal: string;
+  /** A credit client: what it owes now. */
+  client_owes: { amount: string; currency: string } | null;
+};
+
+export type RefundPayload = {
+  original_id: string;
+  payee_name: string;
+  payment_purpose: string;
+  /** In the refund's currency, as typed. */
+  amount: string;
+  vendor_refund: string | null;
+  cancellation_charge: string | null;
+  service_charge: string | null;
+  reason: string;
+  client_approval: boolean | null;
+  /** Credit clients choose; cash is always a transfer. */
+  method: RefundMethod | "";
+  bank_name: string;
+  account_number: string;
+  account_name: string;
+  /** The first supporting document; `evidence_files` has every one (up to 5). */
+  evidence: Evidence | null;
+  evidence_files?: Evidence[];
+  check_only?: boolean;
+  client_token?: string;
+};
+
+/** A proof file's name and type (to open it by its number, from 1). */
+export type ProofName = { file_name: string; content_type: string };
+
+export type PaymentStatus = "" | "not_paid" | "partially_paid" | "paid";
+
+export const PAYMENT_STATUS_LABELS: Record<Exclude<PaymentStatus, "">, string> = {
+  not_paid: "Not paid",
+  partially_paid: "Partially paid",
+  paid: "Paid",
+};
+
+/** A payment added after submission, with its proof. */
+export type RequestPayment = {
+  id: string;
+  /** In Naira. */
+  amount: string;
+  /** "" for Naira; otherwise the currency, its rate and the amount as typed. */
+  currency: string;
+  rate: string | null;
+  foreign_amount: string | null;
+  evidence_name: string;
+  evidence_type: string;
+  /** Every proof file, in order (the first is evidence_name). */
+  evidence_files: ProofName[];
+  recorded_by: UserSummary;
+  created_at: string;
+};
+
+export type EditStatus = "" | "requested" | "granted";
+
+export const EDIT_LABELS: Record<Exclude<EditStatus, "">, string> = {
+  requested: "Edit requested",
+  granted: "Edit granted",
 };
 
 export type TicketDetails = {
@@ -70,10 +255,18 @@ export type TicketDetails = {
   return_date: string | null;
   route: string;
   vendor: string;
+  /** The discount in Naira (worked out when it was typed in another currency). */
   published_fare: string | null;
   net_commission: string | null;
   commission_given: string | null;
   balance_commission: string | null;
+  /** "" when the discount was in Naira; otherwise its currency, rate and the amounts as typed. */
+  discount_currency: string;
+  discount_rate: string | null;
+  foreign_published_fare: string | null;
+  foreign_net_commission: string | null;
+  foreign_commission_given: string | null;
+  foreign_balance_commission: string | null;
 };
 
 export type VisaDetails = { applicants: string[]; country: string; visa_type: string; vendor: string };
@@ -87,6 +280,8 @@ export type HotelDetails = {
   vendor: string;
 };
 export type OtherServiceDetails = {
+  /** The people using the service (null on requests made before 2026-12-09). */
+  beneficiaries: string[] | null;
   service_type: string;
   provider: string;
   service_date: string;
@@ -108,9 +303,43 @@ export type PackageComponent = {
   kind: ComponentKind;
   /** That service's own fields, as on a standalone request of it. */
   details: Record<string, string | string[] | null>;
+  /** In Naira. */
   selling_price: string;
   cost_price: string;
-  foreign_amount: string | null;
+  /** As typed, when the package is priced in another currency. */
+  foreign_selling_price: string | null;
+  foreign_cost_price: string | null;
+  /** Each person's prices; the prices above are their totals. Null: priced as a whole. */
+  participant_prices: PersonPrices[] | null;
+};
+
+/** One person's own prices (2026-12-09). Amounts are text; Naira unless named foreign_ (as typed). */
+export type PersonPrices = {
+  name: string;
+  selling_price: string | null;
+  cost_price: string | null;
+  revenue: string | null;
+  foreign_selling_price: string | null;
+  foreign_cost_price: string | null;
+  foreign_revenue: string | null;
+  /** A ticket's discount, when it has one. */
+  published_fare?: string | null;
+  net_commission?: string | null;
+  commission_given?: string | null;
+  balance_commission?: string | null;
+  foreign_published_fare?: string | null;
+  foreign_net_commission?: string | null;
+  foreign_commission_given?: string | null;
+  foreign_balance_commission?: string | null;
+};
+
+/** What a form sends for one person, in the order of the names. */
+export type PersonPricesPayload = {
+  selling_price: string | null;
+  cost_price?: string | null;
+  published_fare?: string | null;
+  net_commission?: string | null;
+  commission_given?: string | null;
 };
 
 export type ServiceRequestDetail = ServiceRequestSummary & {
@@ -121,13 +350,38 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
   package: PackageDetails | null;
   components: PackageComponent[];
   client_id: string | null;
+  /**
+   * A change to this transaction waiting for the two approvals, or null. Until it is
+   * approved the transaction stands as it was; rejected, the change is dropped.
+   */
+  held_change?: {
+    changes: [string, string, string][];
+    reason: string;
+    after_review: boolean;
+    created_at: string;
+    created_by: UserSummary | null;
+  } | null;
+  /** A cash request's client picked from the cash client list, or null for a typed name. */
+  cash_client?: { id: string; name: string; status: "active" | "inactive" } | null;
   cost_price: string;
   revenue: string;
-  foreign_currency: string;
-  foreign_amount: string | null;
-  exchange_rate: string | null;
+  /** "" for Naira; otherwise the currency the prices were typed in, its rate and the prices as typed. */
+  pricing_currency: string;
+  pricing_rate: string | null;
+  foreign_selling_price: string | null;
+  foreign_cost_price: string | null;
+  foreign_revenue: string | null;
+  /** Each person's prices; the prices above are their totals. Null: priced as a whole (before 2026-12-09). */
+  participant_prices: PersonPrices[] | null;
+  /** Cash: in Naira. */
   amount_paid: string | null;
+  /** "" for Naira; otherwise the currency the client paid in, its rate and the amount as typed. */
+  payment_currency: string;
+  payment_rate: string | null;
+  foreign_amount_paid: string | null;
   evidence: Evidence | null;
+  /** Every payment evidence file (a refund: supporting document), in order; the first is `evidence`. */
+  evidence_files: Evidence[];
   credit: {
     currency: string;
     credit_limit: string;
@@ -138,21 +392,98 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
   } | null;
   decisions: {
     id: string;
-    stage: "first" | "final";
-    decision: "approved" | "rejected";
+    /** "recommend": Internal Control's check of a refund ("approved" there means recommended). */
+    stage: "first" | "recommend" | "final";
+    decision: "approved" | "rejected" | "sent_back";
     decided_by: UserSummary;
     reason: string;
     created_at: string;
   }[];
   closed_reason: string;
-  completed_at: string | null;
   created_from: string | null;
-  allowed: { approve: boolean; reject: boolean; complete: boolean; cancel: boolean; copy: boolean };
+  /** Why the reviewer asked for changes, while they are pending. */
+  review_note: string;
+  reviewed_at: string | null;
+  reviewed_by: UserSummary | null;
+  /** Why the submitter asked to edit it (or their note on a payment), while asked or granted. */
+  edit_reason: string;
+  /** What was asked once it was reviewed: an edit, or to add a payment. */
+  edit_kind: "" | "edit" | "payment";
+  /** Cash received below the selling price: why. */
+  part_payment_reason: string;
+  /** Payments added after submission, oldest first. */
+  payments: RequestPayment[];
+  /** A refund's own fields (null for anything else). */
+  refund: RefundDetails | null;
+  /** The transaction's refunds, newest first. */
+  refunds: RefundSummary[];
+  /** Optional. A credit request has its client's, copied when it was submitted. */
+  relationship_manager: UserSummary | null;
+  referrer: UserSummary | null;
+  allowed: {
+    approve: boolean;
+    reject: boolean;
+    cancel: boolean;
+    /** The submitter, on the day it was submitted, once it went through. */
+    void: boolean;
+    copy: boolean;
+    review: boolean;
+    request_change: boolean;
+    resubmit: boolean;
+    /** The submitter, once it is reviewed. */
+    request_edit: boolean;
+    /** The head of Operations, while an edit or a payment is asked for. */
+    decide_edit: boolean;
+    /** The submitter, once it is reviewed, while something is still owed. */
+    request_payment: boolean;
+    /** The submitter, once adding a payment is granted. */
+    add_payment: boolean;
+    /** Operations: start a refund of this transaction. */
+    refund: boolean;
+    /** Internal Control, on a refund after its first approval. */
+    recommend: boolean;
+    send_back: boolean;
+    /** Tourism Accounts, on an approved refund transfer. */
+    pay_out: boolean;
+  };
 };
 
 export type RequestEvent = {
   id: string;
-  action: "submitted" | "sent_for_approval" | "first_approved" | "approved" | "rejected" | "completed" | "cancelled";
+  action:
+    | "submitted"
+    | "sent_for_approval"
+    | "first_approved"
+    | "approved"
+    | "rejected"
+    | "completed"
+    | "cancelled"
+    | "reviewed"
+    | "changes_requested"
+    | "reopened"
+    | "resubmitted"
+    | "voided"
+    /** The comment is the note. */
+    | "commented"
+    /** Edit after review: asked (reason in the note), granted, declined (reason in the note), made. */
+    | "edit_requested"
+    | "edit_granted"
+    | "edit_declined"
+    | "edited"
+    /** Later payments: asked (optional note), granted, declined (reason in the note), added (described in the note). */
+    | "payment_requested"
+    | "payment_granted"
+    | "payment_declined"
+    | "payment_added"
+    /** Refunds: Internal Control recommended (comment in the note) or sent back (reason), and the transfer paid out. */
+    | "recommended"
+    | "sent_back"
+    | "paid_out"
+    /** On the refunded transaction: a refund of it asked for, and approved. */
+    | "refund_requested"
+    | "refund_approved";
+  /** A resubmission's changes: [label, old, new] as text. */
+  changes: [string, string, string][] | null;
   actor: UserSummary | null;
   note: string;
   created_at: string;
@@ -164,6 +495,11 @@ export type RequestPayload = {
   party_type?: PartyType;
   client_id?: string | null;
   client_name?: string;
+  /** Cash, for a client (not an affiliate): the cash client picked from the list. */
+  cash_client_id?: string | null;
+  /** Cash only: a credit request takes its client's. */
+  relationship_manager_id?: number | null;
+  referrer_id?: number | null;
   // Ticket
   passengers?: string[];
   airline?: string;
@@ -183,6 +519,7 @@ export type RequestPayload = {
   location?: string;
   room_type?: string;
   // Other service
+  beneficiaries?: string[];
   service_type?: string;
   provider?: string;
   service_date?: string;
@@ -200,12 +537,22 @@ export type RequestPayload = {
   commission_given?: string | null;
   selling_price?: string;
   cost_price?: string | null;
+  /** Each person's prices, one per name: the request's prices are then their totals. */
+  participant_prices?: PersonPricesPayload[];
   confirm_zero_revenue?: boolean;
-  foreign_currency?: string;
-  foreign_amount?: string | null;
-  exchange_rate?: string | null;
+  // Each section's amounts are typed in its currency ("" for Naira) at its rate.
+  discount_currency?: string;
+  discount_rate?: string | null;
+  pricing_currency?: string;
+  pricing_rate?: string | null;
   amount_paid?: string | null;
+  /** Cash received below the selling price: why. */
+  part_payment_reason?: string;
+  payment_currency?: string;
+  payment_rate?: string | null;
   evidence?: Evidence | null;
+  /** Every payment evidence file (up to 5); the first is also `evidence`. */
+  evidence_files?: Evidence[];
   created_from?: string | null;
   /** Check the form without saving it (done before the evidence is uploaded). */
   check_only?: boolean;
@@ -258,9 +605,205 @@ export async function rejectRequest(id: string, reason: string) {
   return response.data;
 }
 
-export async function completeRequest(id: string) {
-  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/complete`, {});
+export async function reviewRequest(id: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/review`, {});
   return response.data;
+}
+
+export async function requestChange(id: string, reason: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/request-change`, { reason });
+  return response.data;
+}
+
+/** The changed form after the reviewer asked for changes. */
+export async function resubmitRequest(id: string, payload: RequestPayload) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/resubmit`, payload);
+  return response.data;
+}
+
+export async function checkResubmit(id: string, payload: RequestPayload) {
+  const response = await apiClient.post<{ ok: true }>(`/service-requests/${id}/resubmit`, { ...payload, check_only: true });
+  return response.data;
+}
+
+export type ReviewDay = {
+  day: string;
+  total: number;
+  awaiting: number;
+  reviewed: number;
+  changes_requested: number;
+  /** Waiting for approval again after a change. */
+  pending_approval: number;
+  /** How many of the day's transactions this user can review now (for "Review all"). */
+  can_review_all: number;
+};
+
+export async function fetchReviewDays(params: Record<string, string | number> = {}) {
+  const response = await apiClient.get<Paginated<ReviewDay>>("/service-requests/review-days", { params });
+  return response.data;
+}
+
+/** `count` is the number the reviewer confirmed; the API refuses if it has changed. */
+export async function reviewDay(day: string, count: number) {
+  const response = await apiClient.post<{ reviewed: number }>(`/service-requests/review-days/${day}/review`, { count });
+  return response.data.reviewed;
+}
+
+/** The export holds at most this many days, a year (the API checks it too). */
+export const EXPORT_MAX_DAYS = 366;
+
+/** What is wrong with an export range, by field (empty when it is fine). Days are YYYY-MM-DD. */
+export function checkExportRange(start: string, end: string, today: string): { start?: string; end?: string } {
+  if (!start) return { start: "Choose the first day." };
+  const last = end || start;
+  if (last < start) return { end: "The last day cannot be before the first." };
+  if (last > today) return { end: "The last day cannot be after today." };
+  const days = Math.round((Date.parse(`${last}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86_400_000) + 1;
+  if (days > EXPORT_MAX_DAYS) return { end: "Export at most one year at a time." };
+  return {};
+}
+
+/** The export's file name, as the API names it (its header is not readable across origins). */
+export function exportFileName(start: string, end: string) {
+  const last = end || start;
+  return last === start ? `service-requests-${start}.xlsx` : `service-requests-${start}-to-${last}.xlsx`;
+}
+
+/**
+ * The reviewed transactions of the days as an .xlsx file, and its name. Errors
+ * come back as a Blob; they are read as JSON so the usual messages apply.
+ */
+export async function exportTransactions(start: string, end: string) {
+  try {
+    const response = await apiClient.get<Blob>("/service-requests/export", {
+      params: { start, end: end || start },
+      responseType: "blob",
+    });
+    return { blob: response.data, name: exportFileName(start, end) };
+  } catch (error) {
+    throw await readBlobError(error);
+  }
+}
+
+/** An error whose body came back as a Blob, with the body read as JSON when it is. */
+async function readBlobError(error: unknown) {
+  const response = (error as { response?: { data?: unknown } }).response;
+  if (response?.data instanceof Blob) {
+    try {
+      response.data = JSON.parse(await response.data.text());
+    } catch {
+      // Not JSON: leave it for the generic message.
+    }
+  }
+  return error;
+}
+
+// Choosing the export's sheets and fields, and named presets (2026-12-09).
+
+export type ExportSheet = { key: string; label: string };
+
+/** A column of the export; one field covers that column on every sheet that has it. */
+export type ExportField = {
+  key: string;
+  label: string;
+  /** Reference: always in the file. */
+  always: boolean;
+  /** The keys of the sheets that have this column. */
+  sheets: string[];
+};
+
+export type ExportChoices = {
+  sheets: ExportSheet[];
+  groups: { label: string; fields: ExportField[] }[];
+};
+
+export type ExportPreset = {
+  id: number;
+  name: string;
+  sheets: string[];
+  fields: string[];
+  created_by: UserSummary | null;
+  /** Only whoever saved a preset renames, changes or deletes it. */
+  can_change: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ExportChoice = { sheets: string[]; fields: string[] };
+
+export async function fetchExportChoices() {
+  const response = await apiClient.get<ExportChoices>("/service-requests/export/choices");
+  return response.data;
+}
+
+export async function fetchExportPresets() {
+  const response = await apiClient.get<Paginated<ExportPreset>>("/service-requests/export/presets", {
+    params: { page_size: 100 },
+  });
+  return response.data.results;
+}
+
+export async function createExportPreset(name: string, choice: ExportChoice) {
+  const response = await apiClient.post<ExportPreset>("/service-requests/export/presets", { name, ...choice });
+  return response.data;
+}
+
+export async function updateExportPreset(id: number, changes: Partial<ExportChoice & { name: string }>) {
+  const response = await apiClient.patch<ExportPreset>(`/service-requests/export/presets/${id}`, changes);
+  return response.data;
+}
+
+export async function deleteExportPreset(id: number) {
+  await apiClient.delete(`/service-requests/export/presets/${id}`);
+}
+
+/** Every sheet and every field: what "All sheets and fields" exports. */
+export function fullChoice(choices: ExportChoices): ExportChoice {
+  return {
+    sheets: choices.sheets.map((sheet) => sheet.key),
+    fields: choices.groups.flatMap((group) => group.fields.map((field) => field.key)),
+  };
+}
+
+/**
+ * A saved preset as a choice this exporter can make: sheets or fields it no
+ * longer has (or that were renamed since) are dropped.
+ */
+export function presetChoice(preset: ExportPreset, choices: ExportChoices): ExportChoice {
+  const sheets = new Set(choices.sheets.map((sheet) => sheet.key));
+  const fields = new Set(choices.groups.flatMap((group) => group.fields.map((field) => field.key)));
+  return {
+    sheets: preset.sheets.filter((key) => sheets.has(key)),
+    fields: preset.fields.filter((key) => fields.has(key)),
+  };
+}
+
+/** The groups of fields on at least one of the chosen sheets (Summary has none). */
+export function fieldsOnSheets(choices: ExportChoices, sheets: string[]) {
+  const chosen = new Set(sheets);
+  return choices.groups
+    .map((group) => ({ ...group, fields: group.fields.filter((field) => field.sheets.some((key) => chosen.has(key))) }))
+    .filter((group) => group.fields.length > 0);
+}
+
+/** Whether two choices pick the same sheets and fields, whatever the order. */
+export function sameChoice(a: ExportChoice, b: ExportChoice) {
+  const same = (x: string[], y: string[]) => x.length === y.length && new Set([...x, ...y]).size === x.length;
+  return same(a.sheets, b.sheets) && same(a.fields, b.fields);
+}
+
+/** The export with only the chosen sheets and fields (Reference is always kept). */
+export async function exportChosen(start: string, end: string, choice: ExportChoice) {
+  try {
+    const response = await apiClient.post<Blob>(
+      "/service-requests/export/custom",
+      { start, end: end || start, sheets: choice.sheets, fields: choice.fields },
+      { responseType: "blob" },
+    );
+    return { blob: response.data, name: exportFileName(start, end) };
+  } catch (error) {
+    throw await readBlobError(error);
+  }
 }
 
 export async function cancelRequest(id: string, reason: string) {
@@ -268,8 +811,116 @@ export async function cancelRequest(id: string, reason: string) {
   return response.data;
 }
 
-export async function evidenceLink(id: string) {
-  const response = await apiClient.get<{ url: string }>(`/service-requests/${id}/evidence`);
+export async function voidRequest(id: string, reason: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/void`, { reason });
+  return response.data;
+}
+
+/** The submitter asks to edit a reviewed transaction. */
+export async function requestEdit(id: string, reason: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/request-edit`, { reason });
+  return response.data;
+}
+
+export async function grantEdit(id: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/grant-edit`);
+  return response.data;
+}
+
+export async function declineEdit(id: string, reason: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/decline-edit`, { reason });
+  return response.data;
+}
+
+/** The submitter asks to add a later payment, with an optional note. */
+export async function requestPayment(id: string, note: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/request-payment`, { note });
+  return response.data;
+}
+
+export type PaymentPayload = {
+  /** As typed, in Naira or in `currency`. */
+  amount: string;
+  currency: string;
+  rate: string | null;
+  evidence: Evidence | null;
+  evidence_files?: Evidence[];
+  check_only?: boolean;
+  /** One per payment form, so a retry after a lost response finds the payment it saved. */
+  client_token?: string;
+};
+
+/** Checks a later payment without saving it (before its proof is uploaded). */
+export async function checkPayment(id: string, payload: PaymentPayload) {
+  const response = await apiClient.post<{ ok: true }>(`/service-requests/${id}/payments`, { ...payload, check_only: true });
+  return response.data;
+}
+
+export async function addPayment(id: string, payload: PaymentPayload) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/payments`, payload);
+  return response.data;
+}
+
+/** What a refund of the transaction starts from (Operations only); `editing` leaves out that refund's own amount. */
+export async function fetchRefundInfo(id: string, editing?: string) {
+  const params = editing ? { editing } : undefined;
+  const response = await apiClient.get<RefundInfo>(`/service-requests/${id}/refund-info`, { params });
+  return response.data;
+}
+
+/** Checks the refund form without saving it (before the supporting document is uploaded). */
+export async function checkRefund(payload: RefundPayload, editing?: string) {
+  const path = editing ? `/service-requests/${editing}/resubmit` : "/service-requests/refunds";
+  const response = await apiClient.post<{ ok: true } | ServiceRequestDetail>(path, { ...payload, check_only: true });
+  return response.data;
+}
+
+/** A new refund, or (`editing`) the changes after Internal Control sent it back. */
+export async function submitRefund(payload: RefundPayload, editing?: string) {
+  const path = editing ? `/service-requests/${editing}/resubmit` : "/service-requests/refunds";
+  const response = await apiClient.post<ServiceRequestDetail>(path, payload);
+  return response.data;
+}
+
+/** Internal Control recommends the refund to the ED, with its comment. */
+export async function recommendRefund(id: string, note: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/recommend`, { note });
+  return response.data;
+}
+
+export async function sendBackRefund(id: string, reason: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/send-back`, { reason });
+  return response.data;
+}
+
+export async function checkPayout(id: string, files: Evidence[]) {
+  const response = await apiClient.post<{ ok: true }>(`/service-requests/${id}/pay-out`, { ...proofFields(files), check_only: true });
+  return response.data;
+}
+
+/** Tourism Accounts marks a refund transfer paid out, with the proof (up to 5 files). */
+export async function payOutRefund(id: string, files: Evidence[]) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/pay-out`, proofFields(files));
+  return response.data;
+}
+
+/** Comments go in the request's history. At most 2,000 characters. */
+export const MAX_COMMENT = 2000;
+
+export async function addComment(id: string, text: string) {
+  const response = await apiClient.post<RequestEvent>(`/service-requests/${id}/comments`, { text });
+  return response.data;
+}
+
+/** A short-lived link to the payment evidence (a refund's supporting document), to a later
+ *  payment's when `payment` is given, or to a refund transfer's proof when it is "payout".
+ *  `file` picks one of several, from 1. */
+export async function evidenceLink(id: string, payment?: string, file = 1) {
+  const params = {
+    ...(payment === "payout" ? { payout: "true" } : payment ? { payment } : {}),
+    ...(file > 1 ? { file } : {}),
+  };
+  const response = await apiClient.get<{ url: string }>(`/service-requests/${id}/evidence`, { params });
   return response.data.url;
 }
 
@@ -306,6 +957,62 @@ export async function uploadEvidence(file: File): Promise<Evidence> {
   return { object_key: data.object_key, file_name: file.name, content_type: data.content_type, size: file.size };
 }
 
+/** At most this many proof files per upload (2026-12-09), each up to EVIDENCE_MAX_BYTES. */
+export const MAX_EVIDENCE_FILES = 5;
+
+/**
+ * A proof file on a form: one chosen now (`file`, uploaded only when the form
+ * is sent) or one already kept (`kept`: from the request being changed, or the
+ * one a copy starts from).
+ */
+export type ProofFile = { id: string; name: string; type: string; size: number; file: File | null; kept: Evidence | null };
+
+let proofCount = 0;
+const proofId = () => `proof-${(proofCount += 1)}`;
+
+export function proofFromFile(file: File): ProofFile {
+  return { id: proofId(), name: file.name, type: file.type, size: file.size, file, kept: null };
+}
+
+export function proofFromEvidence(evidence: Evidence): ProofFile {
+  return {
+    id: proofId(), name: evidence.file_name, type: evidence.content_type, size: evidence.size, file: null, kept: evidence,
+  };
+}
+
+/** A request's kept files: every one, or its single `evidence` from before 2026-12-09. */
+export function proofsOf(evidence: Evidence | null, files: Evidence[] | undefined): ProofFile[] {
+  return (files?.length ? files : evidence ? [evidence] : []).map(proofFromEvidence);
+}
+
+/** The files as the check before uploading sees them: a new one is described, with no key. */
+export function describeProofs(files: ProofFile[]): Evidence[] {
+  return files.map(
+    (item) => item.kept ?? { object_key: "", file_name: item.name, content_type: item.type || "application/octet-stream", size: item.size },
+  );
+}
+
+/** Uploads the new files (one after another) and returns every file as the form sends it. */
+export async function uploadProofs(files: ProofFile[], onUploaded?: (id: string, evidence: Evidence) => void): Promise<Evidence[]> {
+  const result: Evidence[] = [];
+  for (const item of files) {
+    if (item.kept) {
+      result.push(item.kept);
+      continue;
+    }
+    const evidence = await uploadEvidence(item.file!);
+    // Kept, so a retry does not upload it again.
+    onUploaded?.(item.id, evidence);
+    result.push(evidence);
+  }
+  return result;
+}
+
+/** The proof fields of a form: the first file as `evidence`, all of them as `evidence_files`. */
+export function proofFields(files: Evidence[]): { evidence: Evidence | null; evidence_files?: Evidence[] } {
+  return files.length ? { evidence: files[0], evidence_files: files } : { evidence: null };
+}
+
 /** Amounts as the API wants them: commas removed, empty as null. */
 export function amountOrNull(value: string): string | null {
   const text = value.replace(/,/g, "").trim();
@@ -318,4 +1025,45 @@ export function parseAmount(value: string | null | undefined): number | null {
   if (!text) return null;
   const number = Number(text);
   return Number.isFinite(number) ? number : null;
+}
+
+/** The last rate to Naira used for each foreign currency (a transaction or a later payment). */
+export type LastRates = Record<string, { rate: string; at: string }>;
+
+let lastRatesRequest: Promise<LastRates> | null = null;
+
+/**
+ * The last rates, fetched once per page load (an error gives none, so the
+ * forms never block on it).
+ */
+export function fetchLastRates(): Promise<LastRates> {
+  lastRatesRequest ??= apiClient
+    .get<{ rates: LastRates }>("/service-requests/last-rates")
+    .then((response) => response.data.rates)
+    .catch(() => {
+      lastRatesRequest = null;
+      return {};
+    });
+  return lastRatesRequest;
+}
+
+/** How far from the last rate a typed rate may be before the form warns. */
+export const RATE_WARNING_SPREAD = 0.25;
+
+/**
+ * A soft warning when a typed rate is far from the last rate used for that
+ * currency (a typo such as 15,000 for 1,500 multiplies every Naira figure).
+ * Never blocks; "" when the rate looks right or there is nothing to compare.
+ */
+export function rateWarning(currency: string, typed: string, rates: LastRates): string {
+  const last = currency ? rates[currency] : undefined;
+  const value = Number(typed.replace(/,/g, ""));
+  const previous = last ? Number(last.rate) : NaN;
+  if (!last || !typed.trim() || !Number.isFinite(value) || value <= 0 || !Number.isFinite(previous) || previous <= 0) {
+    return "";
+  }
+  if (Math.abs(value - previous) / previous <= RATE_WARNING_SPREAD) return "";
+  const shown = previous.toLocaleString("en-NG", { maximumFractionDigits: 6 });
+  const day = new Date(last.at).toLocaleDateString("en-NG", { day: "numeric", month: "short", year: "numeric" });
+  return `The last ${currency} rate used was ₦${shown} (${day}). Check this rate before you go on.`;
 }

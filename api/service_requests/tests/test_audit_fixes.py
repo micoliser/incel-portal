@@ -235,11 +235,23 @@ class SetupCheckTests(RequestTestBase):
         super().setUp()
         self.accounts.credit_client_access = Unit.CreditClientAccess.MANAGE
         self.accounts.save()
+        # Refunds involve the same people as tickets, plus Internal Control (as migration 0019 sets up).
+        for row in list(Audience.objects.filter(service='ticket')):
+            Audience.objects.create(
+                service='refund', purpose=row.purpose, kind=row.kind,
+                unit=row.unit, department=row.department, role=row.role,
+            )
+        Audience.objects.create(service='refund', purpose='recommend', kind='unit_members', unit=self.tic)
+
+    def test_fails_without_internal_control_for_refunds(self):
+        Audience.objects.filter(service='refund', purpose='recommend').delete()
+        with self.assertRaises(CommandError):
+            call_command('check_service_requests_setup', stdout=io.StringIO())
 
     def test_passes_when_everyone_is_there(self):
         out = io.StringIO()
         call_command('check_service_requests_setup', stdout=out)
-        self.assertIn('Every service has people to submit and approve.', out.getvalue())
+        self.assertIn('Every service has people to submit, approve and review.', out.getvalue())
 
     def test_fails_without_final_approvers(self):
         Audience.objects.filter(service='visa', purpose='final_approval').delete()
@@ -247,11 +259,25 @@ class SetupCheckTests(RequestTestBase):
             call_command('check_service_requests_setup', stdout=io.StringIO())
 
     def test_warns_about_an_inactive_unit(self):
+        # Someone else can still recommend refunds, so this is a warning only.
+        Audience.objects.create(service='refund', purpose='recommend', kind='unit_members', unit=self.accounts)
         self.tic.is_active = False
         self.tic.save()
         out = io.StringIO()
         call_command('check_service_requests_setup', stdout=out)
         self.assertIn('the unit is inactive', out.getvalue())
+
+    # Audit 2026-12-09 L-3: the deploy check warns when no unit is set to manage cash clients.
+    def test_l3_warns_without_a_cash_client_unit(self):
+        out = io.StringIO()
+        call_command('check_service_requests_setup', stdout=out)
+        self.assertIn('Cash clients: no active unit is set to manage them', out.getvalue())
+        self.accounts.cash_client_access = Unit.CreditClientAccess.MANAGE
+        self.accounts.save()
+        out = io.StringIO()
+        call_command('check_service_requests_setup', stdout=out)
+        self.assertNotIn('no active unit is set to manage them', out.getvalue())
+        self.assertIn('Members manage', out.getvalue())
 
 
 class HostileInputTests(RequestTestBase):
@@ -286,14 +312,15 @@ class HostileInputTests(RequestTestBase):
 
     def test_huge_foreign_amount_and_rate(self):
         big = '9999999999999999.99'
-        response = self.submit(self.ticket(foreign_currency='USD', foreign_amount=big,
-                                           exchange_rate='999999999999.999999', check_only=True))
+        response = self.submit(self.ticket(pricing_currency='USD', selling_price=big,
+                                           pricing_rate='999999999999.999999', check_only=True))
         self.assertEqual(response.status_code, 400)
-        self.assertIn('exchange_rate', response.data['error']['details'])
-        # The largest amount at the largest rate is worked out, not a crash.
-        response = self.submit(self.ticket(foreign_currency='USD', foreign_amount=big,
-                                           exchange_rate='1000000', check_only=True))
-        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn('pricing_rate', response.data['error']['details'])
+        # The largest amount at the largest rate is refused with a message, not a crash.
+        response = self.submit(self.ticket(pricing_currency='USD', selling_price=big,
+                                           pricing_rate='1000000', check_only=True))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('more than the largest amount', str(response.data['error']['details']['selling_price']))
 
     def test_package_totals_must_fit(self):
         big = '9999999999999999.99'

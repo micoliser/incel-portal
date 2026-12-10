@@ -1,4 +1,7 @@
-"""Credit client import from a spreadsheet (.xlsx or .csv).
+"""Credit and cash client import from a spreadsheet (.xlsx or .csv).
+
+Each kind of client (`CREDIT`, `CASH`) has its own columns, rules, defaults
+and tables; everything below takes the kind (credit when not given).
 
 `analyse()` checks a file without saving anything, in the order the uploader
 sees it:
@@ -28,8 +31,11 @@ from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.db.models.functions import Lower
 
-from .models import CreditClient, CreditClientChange, CreditClientImport, Currency
-from .validation import CLEANERS, FieldError
+from . import people
+from .models import (
+    CashClient, CashClientChange, CashClientImport, CreditClient, CreditClientChange, CreditClientImport, Currency,
+)
+from .validation import CASH_CLEANERS, CLEANERS, FieldError
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 5000
@@ -42,7 +48,7 @@ MAX_XLSX_ENTRIES = 500
 # (field, header in the template, required)
 COLUMNS = [
     ('name', 'Name', True),
-    ('tin', 'TIN', True),
+    ('tin', 'TIN', False),
     ('contact_person', 'Contact Person', True),
     ('phone', 'Phone', True),
     ('email', 'Email', True),
@@ -53,9 +59,16 @@ COLUMNS = [
     ('currency', 'Currency', False),
     ('status', 'Status', False),
     ('notes', 'Notes', False),
+    ('relationship_manager', 'Relationship Manager', False),
+    ('referrer', 'Referrer', False),
 ]
+# The field rules, plus the two people, found by their email.
+PEOPLE_CLEANERS = {
+    'relationship_manager': people.clean_relationship_manager_email,
+    'referrer': people.clean_referrer_email,
+}
+PEOPLE_FIELDS = ('relationship_manager', 'referrer')
 HEADER_LABELS = {field: header for field, header, _required in COLUMNS}
-REQUIRED = [field for field, _header, required in COLUMNS if required]
 # Missing columns that get a value for new clients (and are flagged for confirmation).
 DEFAULTS = {
     'status': (CreditClient.Status.ACTIVE, 'Active'),
@@ -63,6 +76,46 @@ DEFAULTS = {
     'credit_utilization': (Decimal('0.00'), '0'),
 }
 AVAILABLE_BALANCE = 'available balance'
+
+COMMON_RULES = {
+    'name': 'Unique. At most 200 characters.',
+    'tin': 'Optional. 8 to 15 digits, optionally a hyphen and 4 digits (12345678-0001). Unique when given.',
+    'address': 'At most 500 characters.',
+    'status': 'Active or Inactive. Left out: Active for new clients.',
+    'notes': 'At most 2000 characters.',
+    'relationship_manager': 'Optional. The email of a member of Sales who manages the client.',
+    'referrer': 'Optional. The email of the member of staff who introduced the client.',
+}
+
+
+class Kind:
+    """One kind of client the import handles: its columns, rules and tables."""
+
+    def __init__(self, *, model, change_model, import_model, columns, cleaners, defaults, credit, title, rules):
+        self.model, self.change_model, self.import_model = model, change_model, import_model
+        self.columns = columns
+        self.cleaners = {**cleaners, **PEOPLE_CLEANERS}
+        self.defaults = defaults
+        self.credit = credit  # credit figures: currency changes, utilization and limit notices
+        self.title = title
+        self.rules = rules
+        self.labels = {field: header for field, header, _required in columns}
+        self.required = [field for field, _header, required in columns if required]
+        self.by_header = {normalise_header(header): field for field, header, _required in columns}
+
+
+CASH_COLUMNS = [
+    ('name', 'Name', True),
+    ('tin', 'TIN', False),
+    ('contact_person', 'Contact Person', False),
+    ('phone', 'Phone', False),
+    ('email', 'Email', False),
+    ('address', 'Address', False),
+    ('status', 'Status', False),
+    ('notes', 'Notes', False),
+    ('relationship_manager', 'Relationship Manager', False),
+    ('referrer', 'Referrer', False),
+]
 
 
 class ImportFileError(Exception):
@@ -78,7 +131,30 @@ def normalise_header(value):
     return re.sub(r'\s+', ' ', re.sub(r'[_\-]', ' ', text)).strip().lower()
 
 
-_FIELD_BY_HEADER = {normalise_header(header): field for field, header, _required in COLUMNS}
+CREDIT = Kind(
+    model=CreditClient, change_model=CreditClientChange, import_model=CreditClientImport, columns=COLUMNS,
+    cleaners=CLEANERS, defaults=DEFAULTS, credit=True, title='Credit clients',
+    rules={
+        **COMMON_RULES,
+        'contact_person': 'At most 150 characters.',
+        'phone': '7 to 15 digits; +, spaces, hyphens and brackets allowed.',
+        'email': 'A valid email address.',
+        'credit_limit': 'An amount above 0, at most 2 decimal places. No currency symbol.',
+        'credit_days': 'A whole number of days, 0 or more.',
+        'credit_utilization': 'Amount already used, 0 or more. Left out: 0 for new clients.',
+        'currency': ', '.join(Currency.values) + '. Left out: NGN for new clients.',
+    },
+)
+CASH = Kind(
+    model=CashClient, change_model=CashClientChange, import_model=CashClientImport, columns=CASH_COLUMNS,
+    cleaners=CASH_CLEANERS, defaults={'status': DEFAULTS['status']}, credit=False, title='Cash clients',
+    rules={
+        **COMMON_RULES,
+        'contact_person': 'Optional. At most 150 characters.',
+        'phone': 'Optional. 7 to 15 digits; +, spaces, hyphens and brackets allowed.',
+        'email': 'Optional. A valid email address.',
+    },
+)
 
 
 # Reading -------------------------------------------------------------------
@@ -168,24 +244,24 @@ def _money_text(value):
 
 
 def client_values(client):
+    """Every imported field of a client (either kind), as text, in column order."""
+    kind = CASH if isinstance(client, CashClient) else CREDIT
     return {
-        'name': client.name,
-        'tin': client.tin,
-        'contact_person': client.contact_person,
-        'phone': client.phone,
-        'email': client.email,
-        'address': client.address,
-        'credit_limit': _money_text(client.credit_limit),
-        'credit_days': client.credit_days,
-        'credit_utilization': _money_text(client.credit_utilization),
-        'currency': client.currency,
-        'status': client.status,
-        'notes': client.notes,
+        field: _person_text(getattr(client, field)) if field in PEOPLE_FIELDS else _money_text(getattr(client, field))
+        for field, _header, _required in kind.columns
     }
 
 
+def _person_text(person):
+    """A person as the import and the history show them: their email."""
+    return person.email if person is not None else ''
+
+
 def _row_values(values):
-    return {field: _money_text(value) for field, value in values.items()}
+    return {
+        field: _person_text(value) if field in PEOPLE_FIELDS else _money_text(value)
+        for field, value in values.items()
+    }
 
 
 def _name_key(name):
@@ -194,8 +270,9 @@ def _name_key(name):
 
 
 class Analysis:
-    def __init__(self, file_name):
+    def __init__(self, file_name, kind=None):
         self.file_name = file_name
+        self.kind = kind or CREDIT
         self.column_errors = []
         self.row_errors = []
         self.unrecognised = []
@@ -249,8 +326,9 @@ class Analysis:
         return result
 
 
-def analyse(upload):
-    analysis = Analysis(getattr(upload, 'name', '') or 'upload')
+def analyse(upload, kind=None):
+    kind = kind or CREDIT
+    analysis = Analysis(getattr(upload, 'name', '') or 'upload', kind)
     table = read_file(upload)
     if not table or all(_blank(cell) for cell in table[0]):
         analysis.column_errors.append('The first row must hold the column names. It is empty.')
@@ -274,14 +352,14 @@ def analyse(upload):
             analysis.column_errors.append(f'The column "{str(raw).strip()}" appears more than once.')
             continue
         seen[name] = index
-        field = _FIELD_BY_HEADER.get(name)
+        field = kind.by_header.get(name)
         if field:
             columns[field] = index
-        elif name == AVAILABLE_BALANCE:
+        elif name == AVAILABLE_BALANCE and kind.credit:
             analysis.present.add('available_balance')
         else:
             analysis.unrecognised.append(str(raw).strip())
-    missing = [HEADER_LABELS[field] for field in REQUIRED if field not in columns]
+    missing = [kind.labels[field] for field in kind.required if field not in columns]
     if missing:
         analysis.column_errors.append('Required columns are missing: ' + ', '.join(missing) + '.')
     if not data_rows and not analysis.column_errors:
@@ -296,10 +374,10 @@ def analyse(upload):
         for field, index in columns.items():
             cell = row[index] if index < len(row) else None
             try:
-                values[field] = CLEANERS[field](cell)
+                values[field] = kind.cleaners[field](cell)
             except FieldError as error:
                 analysis.row_errors.append({
-                    'row': number, 'field': field, 'column': HEADER_LABELS[field], 'message': str(error),
+                    'row': number, 'field': field, 'column': kind.labels[field], 'message': str(error),
                 })
         analysis.rows.append((number, values))
     if analysis.row_errors:
@@ -308,7 +386,8 @@ def analyse(upload):
     _find_duplicates(analysis)
     if analysis.row_errors:
         return analysis
-    _check_currency_changes(analysis)
+    if kind.credit:
+        _check_currency_changes(analysis)
     if analysis.row_errors:
         return analysis
     _build_notices(analysis)
@@ -333,9 +412,10 @@ def _check_currency_changes(analysis):
 def _find_duplicates(analysis):
     """Group rows that share a name or TIN with each other or with an existing client."""
     names = {_name_key(values['name']) for _number, values in analysis.rows}
-    tins = {values['tin'] for _number, values in analysis.rows}
+    # A blank TIN matches nothing: clients without one are matched by name only.
+    tins = {values['tin'] for _number, values in analysis.rows if values.get('tin')}
     matches = list(
-        CreditClient.objects.annotate(name_key=Lower('name')).filter(Q(tin__in=tins) | Q(name_key__in=names))
+        analysis.kind.model.objects.annotate(name_key=Lower('name')).filter(Q(tin__in=tins) | Q(name_key__in=names))
     )
     analysis.existing = {client.id: client for client in matches}
 
@@ -356,7 +436,9 @@ def _find_duplicates(analysis):
     for client in matches:
         node = ('c', client.id)
         find(node)
-        for key in (('name', _name_key(client.name)), ('tin', client.tin)):
+        for key in (('name', _name_key(client.name)), ('tin', client.tin or None)):
+            if key[1] is None:
+                continue
             if key in owners:
                 union(node, owners[key])
             else:
@@ -364,7 +446,9 @@ def _find_duplicates(analysis):
     for number, values in analysis.rows:
         node = ('r', number)
         find(node)
-        for key in (('name', _name_key(values['name'])), ('tin', values['tin'])):
+        for key in (('name', _name_key(values['name'])), ('tin', values.get('tin') or None)):
+            if key[1] is None:
+                continue
             if key in owners:
                 union(node, owners[key])
             else:
@@ -381,7 +465,9 @@ def _find_duplicates(analysis):
         if not row_numbers or (len(row_numbers) == 1 and not clients):
             continue
         if len(clients) > 1:
-            listed = ' and '.join(f'"{client.name}" (TIN {client.tin})' for client in clients)
+            listed = ' and '.join(
+                f'"{client.name}" (' + (f'TIN {client.tin}' if client.tin else 'no TIN') + ')' for client in clients
+            )
             for number in row_numbers:
                 analysis.row_errors.append({
                     'row': number, 'field': 'name', 'column': 'Name',
@@ -423,13 +509,16 @@ def _build_notices(analysis):
             'message': 'These columns are not recognised and will not be imported: ' + ', '.join(analysis.unrecognised) + '.',
             'columns': analysis.unrecognised,
         })
-    for field, (_value, label) in DEFAULTS.items():
+    kind = analysis.kind
+    for field, (_value, label) in kind.defaults.items():
         if field not in analysis.present:
             notices.append({
                 'code': f'default_{field}',
-                'message': f'There is no {HEADER_LABELS[field]} column. New clients will get {label}; '
-                           f'clients being updated keep their current {HEADER_LABELS[field].lower()}.',
+                'message': f'There is no {kind.labels[field]} column. New clients will get {label}; '
+                           f'clients being updated keep their current {kind.labels[field].lower()}.',
             })
+    if not kind.credit:
+        return
     if 'available_balance' in analysis.present:
         notices.append({
             'code': 'available_balance_ignored',
@@ -445,7 +534,7 @@ def _build_notices(analysis):
             replaced.append({
                 'row': number, 'name': existing.name, 'currency': str(values.get('currency') or existing.currency),
                 'current': _money_text(existing.credit_utilization), 'new': _money_text(values['credit_utilization']),
-                'open_requests': existing.service_requests.filter(status__in=_open_statuses()).count(),
+                'open_requests': existing.service_requests.filter(_still_open()).count(),
             })
     if replaced:
         notices.append({
@@ -478,10 +567,10 @@ def _build_notices(analysis):
         })
 
 
-def _open_statuses():
+def _still_open():
     from service_requests.models import ServiceRequest
 
-    return ServiceRequest.OPEN_STATUSES
+    return ServiceRequest.still_open()
 
 
 def fingerprint(analysis, clients=None):
@@ -513,19 +602,20 @@ def changes_between(before, after):
     }
 
 
-def apply(upload, *, decisions, user, expected_fingerprint=None):
+def apply(upload, *, decisions, user, expected_fingerprint=None, kind=None):
     """Save the file with the uploader's decisions ({group id: 'reject' or a row number}).
 
     Returns the CreditClientImport. Raises ImportNotReady when the file has errors
     or a decision is missing, and ImportFileError when it cannot be read.
     """
+    kind = kind or CREDIT
     with transaction.atomic():
-        analysis = analyse(upload)
+        analysis = analyse(upload, kind)
         if analysis.has_errors:
             raise ImportNotReady('The file has errors. Check it again and correct them first.')
         # Hold the matched clients until the import is saved, and make sure they
         # are still as the preview showed them.
-        locked = {client.pk: client for client in CreditClient.objects.select_for_update().filter(pk__in=list(analysis.existing))}
+        locked = {client.pk: client for client in kind.model.objects.select_for_update().filter(pk__in=list(analysis.existing))}
         if not expected_fingerprint or fingerprint(analysis, locked) != expected_fingerprint:
             raise ImportNotReady(
                 'Clients in this file have changed since you checked it (for example a request was charged '
@@ -553,7 +643,7 @@ def apply(upload, *, decisions, user, expected_fingerprint=None):
             chosen[keep] = group['existing']
             rejected += len(row_numbers) - 1
 
-        record = CreditClientImport.objects.create(
+        record = kind.import_model.objects.create(
             uploaded_by=user, file_name=analysis.file_name[:255], rows=len(analysis.rows),
         )
         created = updated = 0
@@ -563,17 +653,17 @@ def apply(upload, *, decisions, user, expected_fingerprint=None):
                     continue
                 existing = chosen.get(number)
                 if existing is None:
-                    data = {field: default for field, (default, _label) in DEFAULTS.items()}
+                    data = {field: default for field, (default, _label) in kind.defaults.items()}
                     data.update(values)
-                    client = CreditClient.objects.create(**data, created_by=user, updated_by=user)
-                    CreditClientChange.objects.create(
+                    client = kind.model.objects.create(**data, created_by=user, updated_by=user)
+                    kind.change_model.objects.create(
                         client=client, changed_by=user, source=CreditClientChange.Source.IMPORTED,
                         client_import=record, changes={},
                     )
                     created += 1
                     continue
                 client = locked[existing.pk]
-                if 'currency' in values and values['currency'] != client.currency:
+                if kind.credit and 'currency' in values and values['currency'] != client.currency:
                     problem = client.currency_change_problem(sets_utilization='credit_utilization' in values)
                     if problem:
                         raise ImportNotReady(f'Row {number}: "{client.name}" is {client.currency}. {problem}')
@@ -584,7 +674,7 @@ def apply(upload, *, decisions, user, expected_fingerprint=None):
                 client.save()
                 changes = changes_between(before, client_values(client))
                 if changes:
-                    CreditClientChange.objects.create(
+                    kind.change_model.objects.create(
                         client=client, changed_by=user, source=CreditClientChange.Source.IMPORTED,
                         client_import=record, changes=changes,
                     )
@@ -597,16 +687,17 @@ def apply(upload, *, decisions, user, expected_fingerprint=None):
         return record
 
 
-def template_workbook():
+def template_workbook(kind=None):
     """An .xlsx with the expected headers, TIN and Phone formatted as text."""
     from openpyxl import Workbook
     from openpyxl.styles import Font
 
+    kind = kind or CREDIT
     workbook = Workbook()
     sheet = workbook.active
-    sheet.title = 'Credit clients'
-    sheet.append([header for _field, header, _required in COLUMNS])
-    for index, (field, header, required) in enumerate(COLUMNS, start=1):
+    sheet.title = kind.title
+    sheet.append([header for _field, header, _required in kind.columns])
+    for index, (field, header, required) in enumerate(kind.columns, start=1):
         cell = sheet.cell(row=1, column=index)
         cell.font = Font(bold=True)
         letter = cell.column_letter
@@ -616,24 +707,12 @@ def template_workbook():
                 sheet.cell(row=row, column=index).number_format = '@'
     notes = workbook.create_sheet('How to fill')
     notes.append(['Column', 'Required', 'Rules'])
-    rules = {
-        'name': 'Unique. At most 200 characters.',
-        'tin': '8 to 15 digits, optionally a hyphen and 4 digits (12345678-0001). Unique.',
-        'contact_person': 'At most 150 characters.',
-        'phone': '7 to 15 digits; +, spaces, hyphens and brackets allowed.',
-        'email': 'A valid email address.',
-        'address': 'At most 500 characters.',
-        'credit_limit': 'An amount above 0, at most 2 decimal places. No currency symbol.',
-        'credit_days': 'A whole number of days, 0 or more.',
-        'credit_utilization': 'Amount already used, 0 or more. Left out: 0 for new clients.',
-        'currency': ', '.join(Currency.values) + '. Left out: NGN for new clients.',
-        'status': 'Active or Inactive. Left out: Active for new clients.',
-        'notes': 'At most 2000 characters.',
-    }
-    for field, header, required in COLUMNS:
+    rules = kind.rules
+    for field, header, required in kind.columns:
         notes.append([header, 'Yes' if required else 'No', rules[field]])
-    notes.append([])
-    notes.append(['Available balance is not imported: it is always credit limit minus credit utilization.'])
+    if kind.credit:
+        notes.append([])
+        notes.append(['Available balance is not imported: it is always credit limit minus credit utilization.'])
     for letter, width in (('A', 22), ('B', 10), ('C', 80)):
         notes.column_dimensions[letter].width = width
     output = io.BytesIO()

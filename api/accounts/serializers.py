@@ -194,16 +194,22 @@ class MeSerializer(UserWithProfileSerializer):
 
     can_view_clients = serializers.SerializerMethodField()
     can_manage_clients = serializers.SerializerMethodField()
+    can_view_cash_clients = serializers.SerializerMethodField()
+    can_manage_cash_clients = serializers.SerializerMethodField()
     can_view_requests = serializers.SerializerMethodField()
     can_submit_requests = serializers.SerializerMethodField()
     can_approve_requests = serializers.SerializerMethodField()
     request_services = serializers.SerializerMethodField()
     submit_services = serializers.SerializerMethodField()
+    can_see_review = serializers.SerializerMethodField()
+    can_review_requests = serializers.SerializerMethodField()
+    can_export_requests = serializers.SerializerMethodField()
 
     class Meta(UserWithProfileSerializer.Meta):
         fields = UserWithProfileSerializer.Meta.fields + [
             'can_view_clients', 'can_manage_clients', 'can_view_requests', 'can_submit_requests',
-            'can_approve_requests', 'request_services', 'submit_services',
+            'can_approve_requests', 'request_services', 'submit_services', 'can_see_review',
+            'can_review_requests', 'can_export_requests', 'can_view_cash_clients', 'can_manage_cash_clients',
         ]
 
     def _involved(self, obj):
@@ -235,20 +241,48 @@ class MeSerializer(UserWithProfileSerializer):
 
         return submittable_services(obj, involved=self._involved(obj))
 
-    def get_can_approve_requests(self, obj):
-        from service_requests.access import can_approve
+    def get_can_see_review(self, obj):
+        from service_requests.access import can_see_review
 
-        return can_approve(obj, involved=self._involved(obj))
+        return can_see_review(obj, involved=self._involved(obj))
+
+    def get_can_review_requests(self, obj):
+        from service_requests.access import can_review
+
+        return can_review(obj, involved=self._involved(obj))
+
+    def get_can_export_requests(self, obj):
+        from service_requests.export import can_export
+
+        return can_export(obj, involved=self._involved(obj))
+
+    def get_can_approve_requests(self, obj):
+        """The Approvals page: approvers, and Internal Control for refunds to recommend."""
+        from service_requests.access import can_approve, can_recommend
+
+        involved = self._involved(obj)
+        return can_approve(obj, involved=involved) or can_recommend(obj, involved=involved)
+
+    def _client_rights(self, obj):
+        """The four client rights, worked out once per user."""
+        from clients.permissions import client_rights
+
+        cache = self.__dict__.setdefault('_client_rights_cache', {})
+        if obj.pk not in cache:
+            cache[obj.pk] = client_rights(obj)
+        return cache[obj.pk]
 
     def get_can_view_clients(self, obj):
-        from clients.permissions import can_view_clients
-
-        return can_view_clients(obj)
+        return self._client_rights(obj)['view']
 
     def get_can_manage_clients(self, obj):
-        from clients.permissions import can_manage_clients
+        return self._client_rights(obj)['manage']
 
-        return can_manage_clients(obj)
+    def get_can_view_cash_clients(self, obj):
+        return self._client_rights(obj)['view_cash']
+
+    def get_can_manage_cash_clients(self, obj):
+        return self._client_rights(obj)['manage_cash']
 
 
 class LoginSerializer(serializers.Serializer):

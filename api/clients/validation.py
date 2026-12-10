@@ -50,9 +50,10 @@ def clean_name(value):
 
 
 def clean_tin(value):
+    """Optional: blank means no TIN."""
     text = re.sub(r'\s+', '', _text(value))
     if not text:
-        raise FieldError('TIN is required.')
+        return ''
     if not TIN_PATTERN.match(text):
         raise FieldError('TIN must be 8 to 15 digits, optionally followed by a hyphen and 4 digits (e.g. 12345678-0001).')
     return text
@@ -179,6 +180,27 @@ CLEANERS = {
     'credit_days': clean_credit_days,
     'credit_utilization': clean_credit_utilization,
     'currency': clean_currency,
+    'status': clean_status,
+    'notes': clean_notes,
+}
+
+
+def _optional(rule):
+    """The same rule, but blank is allowed (and stored as '')."""
+    def clean(value):
+        return rule(value) if _text(value) else ''
+    return clean
+
+
+# Cash clients (2026-12-09): the credit rules without the credit fields; only
+# the name is required.
+CASH_CLEANERS = {
+    'name': clean_name,
+    'tin': clean_tin,
+    'contact_person': _optional(clean_contact_person),
+    'phone': _optional(clean_phone),
+    'email': _optional(clean_email),
+    'address': clean_address,
     'status': clean_status,
     'notes': clean_notes,
 }
