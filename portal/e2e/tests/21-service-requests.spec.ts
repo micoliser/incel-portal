@@ -1419,7 +1419,7 @@ test.describe("travel packages", () => {
     );
     await expect(body.getByText(/^PKG-\d{4}-\d{5}$/)).toBeVisible();
     await expect(body.getByText("Components (2)")).toBeVisible();
-    await expect(body.getByText(/LOS-ABV, 0?9 Sept? 2026/)).toBeVisible();
+    await expect(body.getByText(/LOS-ABV, Wed, 9 Sept? 2026/)).toBeVisible();
     await expect(body.getByText("₦15,002.00")).toBeVisible();
     await expect(body.getByText("Awaiting review", { exact: true })).toBeVisible();
   });
