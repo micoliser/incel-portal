@@ -68,15 +68,16 @@ class PersonField(serializers.PrimaryKeyRelatedField):
 
 
 class CreditClientWriteSerializer(serializers.ModelSerializer):
-    """Create (name, contact person, phone, email, credit limit and credit days
-    required; TIN, relationship manager and referrer optional) and partial update."""
+    """Create (name, contact person, phone, email, address, credit limit and
+    credit days required; TIN, relationship manager and referrer optional) and
+    partial update. The address is required since 2026-12-18."""
 
     name = _CleanedField('name')
     tin = _CleanedField('tin', required=False)
     contact_person = _CleanedField('contact_person')
     phone = _CleanedField('phone')
     email = _CleanedField('email')
-    address = _CleanedField('address', required=False)
+    address = _CleanedField('address')
     credit_limit = _CleanedField('credit_limit')
     credit_days = _CleanedField('credit_days')
     credit_utilization = _CleanedField('credit_utilization', required=False)
@@ -199,3 +200,4 @@ class CashClientChangeSerializer(CreditClientChangeSerializer):
 class CashClientImportSerializer(CreditClientImportSerializer):
     class Meta(CreditClientImportSerializer.Meta):
         model = CashClientImport
+

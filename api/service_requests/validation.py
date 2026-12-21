@@ -668,6 +668,8 @@ class RequestSerializer(serializers.Serializer):
     evidence_files = evidence_files_field()
     # Cash received below the selling price (nothing included): why (stage F).
     part_payment_reason = serializers.CharField(required=False, allow_blank=True, max_length=1000, trim_whitespace=True)
+    # ...and the day the client will pay the rest (required then, 2026-12-18).
+    pay_by = serializers.DateField(required=False, allow_null=True)
     # "New request from this one": the cancelled request this copies.
     created_from = serializers.UUIDField(required=False, allow_null=True)
     # Check everything but save nothing. The portal does this before uploading
@@ -875,15 +877,36 @@ class RequestSerializer(serializers.Serializer):
                     'The amount received is less than the selling price. Say why: a part payment needs a first '
                     "approval and the ED's."
                 )
+            editing = self.context.get('editing')
+            problem = pay_by_problem(data.get('pay_by'), kept=editing.pay_by if editing is not None else None)
+            if problem and 'pay_by' not in field_errors:
+                errors['pay_by'] = problem
         else:
             data['part_payment_reason'] = ''
+            data['pay_by'] = None
+
+
+def pay_by_problem(pay_by, *, kept=None):
+    """The day the client will pay what it still owes (2026-12-18): required,
+    and not in the past, unless it is the date already on the request (an edit
+    that leaves it as it was)."""
+    from django.utils import timezone
+
+    if pay_by is None:
+        return 'Enter the day the client will pay the rest.'
+    if pay_by < timezone.localdate() and pay_by != kept:
+        return 'The day the client will pay cannot be in the past.'
+    return ''
 
 
 class PaymentSerializer(serializers.Serializer):
     """A later payment (stage F): its amount in Naira or another currency with
-    its own rate (a later day's), and its proof."""
+    its own rate (a later day's), and its proof. `pay_by`: the new day the
+    client will pay, required when the payment still leaves something owed
+    (2026-12-18; services.check_pay_by)."""
 
     amount = money()
+    pay_by = serializers.DateField(required=False, allow_null=True)
     currency = currency_field()
     rate = rate_field()
     evidence = EvidenceSerializer(required=False, allow_null=True)

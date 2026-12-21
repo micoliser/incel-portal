@@ -167,6 +167,7 @@ export default function PortalLayout({ children }: { children: ReactNode }) {
           can_submit_requests?: boolean;
           can_approve_requests?: boolean;
           can_see_review?: boolean;
+          can_set_up_requests?: boolean;
           has_global_access?: boolean;
           is_manager?: boolean;
           manager_scope?: {
@@ -223,6 +224,8 @@ export default function PortalLayout({ children }: { children: ReactNode }) {
         } else if (pathname.startsWith("/service-requests/approvals") && !data.can_approve_requests) {
           router.replace("/service-requests");
         } else if (pathname.startsWith("/service-requests/review") && !data.can_see_review) {
+          router.replace("/service-requests");
+        } else if (pathname.startsWith("/service-requests/setup") && !data.can_set_up_requests) {
           router.replace("/service-requests");
         } else if (pathname.startsWith("/logs") && !isAdminUser && !hasGlobalAccess) {
           router.replace("/dashboard");

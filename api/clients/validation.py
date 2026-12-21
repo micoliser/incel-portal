@@ -95,6 +95,14 @@ def clean_address(value):
     return text
 
 
+def clean_required_address(value):
+    """Credit clients only (2026-12-18): the address is required."""
+    text = clean_address(value)
+    if not text:
+        raise FieldError("Address is required for a credit client.")
+    return text
+
+
 def clean_notes(value):
     text = _text(value)
     if len(text) > 2000:
@@ -175,7 +183,7 @@ CLEANERS = {
     'contact_person': clean_contact_person,
     'phone': clean_phone,
     'email': clean_email,
-    'address': clean_address,
+    'address': clean_required_address,
     'credit_limit': clean_credit_limit,
     'credit_days': clean_credit_days,
     'credit_utilization': clean_credit_utilization,

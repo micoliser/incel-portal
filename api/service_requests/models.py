@@ -49,7 +49,9 @@ class Audience(TimeStampedModel):
     so people can be added or removed without a release.
 
     A row names a group of people: the members of a unit, a unit's supervisor,
-    a department's line manager, or everyone with a role.
+    a department's line manager, everyone with a role, or one person
+    (2026-12-21). Superusers also set most of them on the portal's Approval
+    setup page (service_requests/setup.py).
     """
 
     class Purpose(models.TextChoices):
@@ -59,11 +61,10 @@ class Audience(TimeStampedModel):
         FIRST_APPROVAL = 'first_approval', 'Gives the first approval'
         FINAL_APPROVAL = 'final_approval', 'Gives the final approval'
         REVIEW = 'review', "Reviews the day's transactions"
-        # These three see only requests that have been reviewed.
         VIEW_REVIEWED = 'view_reviewed', 'Can view reviewed requests only'
         # Tourism Accounts. Stored as 'close_day' from when it closed days (removed 2026-12-08).
-        ACCOUNTS = 'close_day', 'Tourism Accounts: pays out refunds, told of changes (sees reviewed requests only)'
-        EXPORT = 'export', 'Exports reviewed transactions (sees reviewed requests only)'
+        ACCOUNTS = 'close_day', 'Tourism Accounts: pays out refunds, told of changes'
+        EXPORT = 'export', 'Exports transactions'
         # Refunds only (stage G): Internal Control checks a refund after the
         # first approval and recommends it to the ED, or sends it back.
         RECOMMEND = 'recommend', 'Recommends refunds to the ED (Internal Control)'
@@ -73,6 +74,7 @@ class Audience(TimeStampedModel):
         UNIT_SUPERVISOR = 'unit_supervisor', "A unit's supervisor"
         DEPARTMENT_MANAGER = 'department_manager', "A department's line manager"
         ROLE = 'role', 'Everyone with a role'
+        PERSON = 'person', 'One person'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     service = models.CharField(max_length=20, choices=Service.choices)
@@ -83,6 +85,7 @@ class Audience(TimeStampedModel):
         'organization.Department', on_delete=models.CASCADE, null=True, blank=True, related_name='+',
     )
     role = models.ForeignKey('organization.Role', on_delete=models.CASCADE, null=True, blank=True, related_name='+')
+    person = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, null=True, blank=True, related_name='+')
     is_active = models.BooleanField(default=True)
 
     class Meta:
@@ -94,13 +97,61 @@ class Audience(TimeStampedModel):
                     models.Q(kind__in=['unit_members', 'unit_supervisor'], unit__isnull=False)
                     | models.Q(kind='department_manager', department__isnull=False)
                     | models.Q(kind='role', role__isnull=False)
+                    | models.Q(kind='person', person__isnull=False)
                 ),
             ),
         ]
 
     def __str__(self):
-        target = self.unit or self.department or self.role
+        target = self.unit or self.department or self.role or self.person
         return f'{self.get_service_display()}: {self.get_purpose_display()} - {self.get_kind_display()} ({target})'
+
+
+class SupervisorBackup(TimeStampedModel):
+    """A person who stands in for a unit's supervisor in service requests
+    (2026-12-18: the head of Operations' backup). Wherever an audience names
+    the unit's supervisor, it names this person too, at any time: they review,
+    send on or back, grant edits and payments, and approve as the supervisor
+    does. Nobody decides on their own request. Admins edit these in Django admin."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    unit = models.ForeignKey('organization.Unit', on_delete=models.CASCADE, related_name='supervisor_backups')
+    person = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='supervisor_backups')
+    is_active = models.BooleanField(default=True, db_default=True)
+
+    class Meta:
+        ordering = ['unit__name']
+        verbose_name = "supervisor's backup"
+        verbose_name_plural = "supervisors' backups"
+        constraints = [
+            models.UniqueConstraint(fields=['unit', 'person'], name='supervisor_backup_unique_person'),
+        ]
+
+    def __str__(self):
+        return f'{self.person} for the supervisor of {self.unit}'
+
+
+class EmailGroup(TimeStampedModel):
+    """A shared mailbox that stands in for a unit's people in service request
+    emails (decided 2026-12-18). Anyone told of an event who belongs to the
+    unit (a member or its supervisor) is emailed at the group address instead
+    of their own; in-app and push notices still go to each person. A group with
+    `every_request` is also emailed about every request (Operations,
+    reservations@), except approval turns, which go only to whoever decides next.
+    Admins edit these in Django admin."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=80)
+    address = models.EmailField(unique=True)
+    unit = models.ForeignKey('organization.Unit', on_delete=models.CASCADE, related_name='+')
+    every_request = models.BooleanField(default=False, db_default=False)
+    is_active = models.BooleanField(default=True, db_default=True)
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return f'{self.name} <{self.address}>'
 
 
 class ServiceRequest(TimeStampedModel):
@@ -156,6 +207,9 @@ class ServiceRequest(TimeStampedModel):
 
     class ApprovalStage(models.TextChoices):
         NONE = '', 'None'
+        # The head of Operations (the `review` audience, or their backup) looks
+        # at it before it goes for approval (2026-12-18), then sends it on or back.
+        REVIEW = 'review', 'Head of Operations review'
         FIRST = 'first', 'First approval'
         FINAL = 'final', 'Final approval'
         # Refunds: Internal Control's recommendation, between the two approvals.
@@ -302,6 +356,13 @@ class ServiceRequest(TimeStampedModel):
     refund_status = models.CharField(
         max_length=20, choices=RefundStatus.choices, blank=True, default='', db_default='',
     )
+
+    # Part payments (2026-12-18): the day the client says it will pay what is
+    # still owed. Required while a cash transaction owes something (asked
+    # again when a later payment still leaves some owed); null before then.
+    pay_by = models.DateField(null=True, blank=True)
+    # The due day it was last reminded of (the reminder goes out once on that day).
+    pay_by_reminded_on = models.DateField(null=True, blank=True)
 
     class Meta:
         ordering = ['-created_at']
@@ -481,8 +542,11 @@ class RefundDetails(models.Model):
     """A refund's own fields (stage G), as the Refund approval template has
     them. The refund request holds the rest: the amount to refund as its
     selling price (in Naira, and as typed in the original's pricing currency),
-    who it is for (copied from the original), and the supporting document as
-    its evidence. Refunds stay out of the transaction totals."""
+    who it is for (copied from the original), and the payment evidence (proof
+    the client paid; required for cash only, 2026-12-21) as its evidence.
+    Refunds stay out of the transaction totals. Since 2026-12-21 the amount is
+    vendor refund - service charge (both required) and the cancellation charge
+    is no longer asked (kept on older refunds)."""
 
     class Method(models.TextChoices):
         # A credit client's refund goes back on its balance, or is transferred;
@@ -551,8 +615,12 @@ class ApprovalDecision(CreatedAtModel):
     class Decision(models.TextChoices):
         APPROVED = 'approved', 'Approved'
         REJECTED = 'rejected', 'Rejected'
-        # Refunds: Internal Control sent it back to its submitter (stage G).
-        # Internal Control's recommendation is APPROVED at the stage `recommend`.
+        # Sent back to its submitter for changes: by Internal Control (refunds,
+        # stage G) and, since 2026-12-18, by the head of Operations before the
+        # approvals and by any approver. Internal Control's recommendation is
+        # APPROVED at the stage `recommend`; the head of Operations' early
+        # review is APPROVED at the stage `review`. `reason`: why, or the
+        # optional comment of an approval.
         SENT_BACK = 'sent_back', 'Sent back'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -572,6 +640,8 @@ class RequestEvent(CreatedAtModel):
     class Action(models.TextChoices):
         SUBMITTED = 'submitted', 'Submitted'
         SENT_FOR_APPROVAL = 'sent_for_approval', 'Sent for approval'
+        # The head of Operations looked at it before the approvals and sent it on (2026-12-18).
+        REVIEW_PASSED = 'review_passed', 'Reviewed and sent for approval'
         FIRST_APPROVED = 'first_approved', 'First approval given'
         APPROVED = 'approved', 'Approved'
         REJECTED = 'rejected', 'Rejected'
@@ -613,6 +683,8 @@ class RequestEvent(CreatedAtModel):
     note = models.TextField(blank=True)
     # A resubmission's changes: [[label, old, new], ...] as text, in form order.
     changes = models.JSONField(null=True, blank=True)
+    # A comment marked urgent: emailed as well as shown in the portal (2026-12-18).
+    urgent = models.BooleanField(default=False, db_default=False)
 
     class Meta:
         ordering = ['-created_at']
@@ -684,14 +756,18 @@ class RequestPayment(CreatedAtModel):
 
 class EvidenceFile(CreatedAtModel):
     """The second to fifth proof file of an upload (2026-12-09): a request's
-    payment evidence or a refund's supporting document, a later payment's
-    proof, or a refund transfer's payout proof. The first file stays in the
-    owner's own columns (evidence_*, payout_*), as before."""
+    payment evidence (a refund's supporting document until 2026-12-21), a later
+    payment's proof, or a refund transfer's payout proof. The first file stays
+    in the owner's own columns (evidence_*, payout_*), as before. A refund's
+    client approval document keeps all its files here, from 1."""
 
     class Kind(models.TextChoices):
         EVIDENCE = 'evidence', 'Payment evidence or supporting document'
         PAYMENT = 'payment', 'Later payment proof'
         PAYOUT = 'payout', 'Payout proof'
+        # A refund's client approval document (2026-12-21): every file is a
+        # row here, 1 to 5, as it has no columns of its own.
+        APPROVAL = 'approval', 'Client approval document'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     request = models.ForeignKey(ServiceRequest, on_delete=models.CASCADE, related_name='extra_files')

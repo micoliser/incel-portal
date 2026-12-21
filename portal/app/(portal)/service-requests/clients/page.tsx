@@ -25,7 +25,8 @@ const COLUMNS = 8;
 
 export default function ClientsPage() {
   const router = useRouter();
-  const canManage = Boolean(useMe()?.can_manage_clients);
+  const me = useMe();
+  const canManage = Boolean(me?.can_manage_clients);
   const [clients, setClients] = useState<CreditClient[]>([]);
   const [count, setCount] = useState(0);
   const [page, setPage] = useState(1);
@@ -123,7 +124,9 @@ export default function ClientsPage() {
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-foreground">Credit clients</h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              Clients who take services on credit, their limits and what they have left to use.
+              {me?.own_clients_only
+                ? "Your clients who take services on credit, their limits and what they have left to use."
+                : "Clients who take services on credit, their limits and what they have left to use."}
             </p>
           </div>
         </div>

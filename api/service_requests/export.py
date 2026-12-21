@@ -12,6 +12,15 @@ recorded in the audit log (views_api.py). Closing days was removed on
 2026-12-08. The full export has every column; since 2026-12-09 an exporter
 can also choose the sheets and the fields (`FIELDS`, `build(..., sheets=,
 fields=)`) and save the choice as a named preset (`ExportPreset`).
+
+The export of all requests (`scope=ALL`, 2026-12-21, from the All requests
+page) holds every request submitted in the days, whatever its status, with
+where it stands ("Status") and whose turn it is ("Waiting for"). Its totals
+count only the transactions that went through. The reviewed export is unchanged.
+
+Salespeople (2026-12-21) export all the requests of their own clients and
+nothing else: `own`, the salesperson, narrows every query here, clients and
+repayments included.
 """
 
 import io
@@ -28,12 +37,18 @@ from common.users import display_name
 from . import access
 from .models import ApprovalDecision, Audience, EvidenceFile, RequestEvent, RequestPayment, Service, ServiceRequest
 from . import refunds as refund_rules
-from .services import evidence_names, extra_files, file_names
+from .services import approval_names, evidence_names, extra_files, file_names
 
-# At most a year (a leap year's 366 days; raised from 31 on 2026-12-10).
+# At most a year (a leap year's 366 days; raised from 31 on 2026-12-10). Longer
+# than that is "All time" (`all_time`, 2026-12-18): from the first day with data to today.
 MAX_DAYS = 366
 Status = ServiceRequest.Status
 Review = ServiceRequest.ReviewStatus
+
+# What an export holds: the reviewed transactions, or every request.
+REVIEWED = 'reviewed'
+ALL = 'all'
+SCOPES = (REVIEWED, ALL)
 
 # Negative amounts in red with a minus sign; a rate shows its decimals only as
 # far as it has them (1,550.00 but 1,550.125). Dates read the same in every
@@ -60,6 +75,26 @@ def can_export(user, *, involved=None):
     return bool(exportable_services(user, involved=involved))
 
 
+def rights(user, *, involved=None):
+    """(services, own): what this user exports. An exporter: their services,
+    own None. Any other salesperson: every service, of their own clients only
+    (own is them). Nobody else exports: no services."""
+    services = exportable_services(user, involved=involved)
+    if not services and access.is_salesperson(user):
+        return list(Service.values), user
+    return services, None
+
+
+def _of(own):
+    """A filter on requests: all of them, or (`own`) those of the salesperson's own clients."""
+    return access.own_clients_condition(own) if own is not None else Q()
+
+
+def _clients_of(own, prefix=''):
+    """The same on clients: the ones they manage now."""
+    return Q(**{f'{prefix}relationship_manager': own}) if own is not None else Q()
+
+
 # What is exported ----------------------------------------------------------
 
 def check_range(start, end, today=None):
@@ -77,18 +112,53 @@ def check_range(start, end, today=None):
     return {}
 
 
+def all_time_start(today=None):
+    """The first day with anything to export (2026-12-18, "All time"): the
+    earliest transaction day, client added or repayment paid; today if none."""
+    from django.db.models import Min
+
+    from clients.models import CashClient, CreditClient, CreditClientRepayment
+
+    today = today or timezone.localdate()
+    days = [
+        ServiceRequest.objects.aggregate(first=Min('review_day'))['first'],
+        CreditClientRepayment.objects.aggregate(first=Min('paid_on'))['first'],
+    ]
+    for model in (ServiceRequest, CreditClient, CashClient):
+        first = model.objects.aggregate(first=Min('created_at'))['first']
+        days.append(timezone.localdate(first) if first else None)
+    return min([day for day in days if day] + [today])
+
+
+def _submitted(start, end):
+    """A filter for what was submitted in the days (Lagos dates)."""
+    return Q(
+        created_at__gte=timezone.make_aware(datetime.combine(start, time.min)),
+        created_at__lt=timezone.make_aware(datetime.combine(end + timedelta(days=1), time.min)),
+    )
+
+
+def went_through(service_request):
+    """Whether it counts in the totals: not waiting for approval, sent back, rejected, cancelled or voided."""
+    return service_request.status in ServiceRequest.THROUGH_STATUSES
+
+
 def _in_range(start, end, services):
     return ServiceRequest.objects.filter(
         review_day__gte=start, review_day__lte=end, service__in=services, status__in=ServiceRequest.THROUGH_STATUSES,
     )
 
 
-def transactions(start, end, services):
+def transactions(start, end, services, scope=REVIEWED, own=None):
     """The reviewed transactions of the days, oldest day first, with everything
-    the sheets read. Refunds have their own sheet (`refunds`)."""
+    the sheets read; or every request submitted in them (`ALL`). Refunds have
+    their own sheet (`refunds`)."""
+    if scope == ALL:
+        found = ServiceRequest.objects.filter(_submitted(start, end), service__in=services)
+    else:
+        found = _in_range(start, end, services).filter(review_status=Review.REVIEWED)
     return (
-        _in_range(start, end, services)
-        .filter(review_status=Review.REVIEWED)
+        found.filter(_of(own))
         .exclude(service=Service.REFUND)
         .select_related(
             'client', 'cash_client', 'relationship_manager', 'referrer', 'submitted_by', 'reviewed_by',
@@ -107,17 +177,16 @@ def transactions(start, end, services):
                 RequestEvent.Action.CHANGES_REQUESTED, RequestEvent.Action.REOPENED,
             ]),
         ))
-        .order_by('review_day', 'created_at')
+        .order_by(*(['created_at'] if scope == ALL else ['review_day', 'created_at']))
     )
 
 
-def voided(start, end, services):
+def voided(start, end, services, scope=REVIEWED, own=None):
     """Transactions of the days voided the day they were submitted: listed on
     their own sheet, left out of every total."""
+    days = _submitted(start, end) if scope == ALL else Q(review_day__gte=start, review_day__lte=end)
     return (
-        ServiceRequest.objects.filter(
-            review_day__gte=start, review_day__lte=end, service__in=services, status=Status.VOIDED,
-        )
+        ServiceRequest.objects.filter(days, _of(own), service__in=services, status=Status.VOIDED)
         .select_related(
             'client', 'cash_client', 'relationship_manager', 'referrer', 'submitted_by', 'reviewed_by',
             'ticket', 'visa', 'hotel', 'other_service', 'package',
@@ -143,11 +212,16 @@ def voided(start, end, services):
     )
 
 
-def refunds(start, end, services):
-    """The reviewed refunds of the days (stage G): their own sheet, not in the totals."""
+def refunds(start, end, services, scope=REVIEWED, own=None):
+    """The reviewed refunds of the days (stage G), or every refund submitted in
+    them (`ALL`): their own sheet, not in the totals."""
+    if scope == ALL:
+        found = ServiceRequest.objects.filter(_submitted(start, end), service__in=services)
+    else:
+        found = _in_range(start, end, services).filter(review_status=Review.REVIEWED)
     return (
-        _in_range(start, end, services)
-        .filter(review_status=Review.REVIEWED, service=Service.REFUND)
+        found
+        .filter(_of(own), service=Service.REFUND)
         .select_related('client', 'submitted_by', 'reviewed_by', 'refund__original', 'refund__paid_out_by')
         .prefetch_related(
             Prefetch(
@@ -158,7 +232,7 @@ def refunds(start, end, services):
             'extra_files',
             'refund__original__payments',  # what the client paid, per row (L-10)
         )
-        .order_by('review_day', 'created_at')
+        .order_by(*(['created_at'] if scope == ALL else ['review_day', 'created_at']))
     )
 
 
@@ -171,6 +245,46 @@ def _latest(service_request, stage):
         if decision.stage == stage and decision.decision == ApprovalDecision.Decision.APPROVED:
             found = decision
     return found
+
+
+REVIEWER = "The head of Operations' review"
+SUBMITTER = "The submitter's changes"
+STAGES = {
+    'review': REVIEWER, 'first': 'First approval', 'recommend': "Internal Control's check", 'final': 'Final approval',
+}
+
+
+def waiting_for(service_request):
+    """Whose turn it is, in words; empty when nothing is outstanding."""
+    if service_request.status in ServiceRequest.CLOSED_STATUSES:
+        return ''
+    if service_request.status == Status.SENT_BACK:
+        return SUBMITTER
+    if service_request.approval_stage:
+        # Waiting for approval, or gone through with a change held for approval.
+        return STAGES.get(service_request.approval_stage, '')
+    if service_request.edit_status == ServiceRequest.EditStatus.REQUESTED:
+        asked = 'payment' if service_request.edit_kind == ServiceRequest.EditKind.PAYMENT else 'edit'
+        return f'A decision on the {asked} asked for'
+    if service_request.review_status == Review.CHANGES_REQUESTED or (
+        service_request.edit_status == ServiceRequest.EditStatus.GRANTED
+    ):
+        return SUBMITTER
+    if service_request.review_status == Review.AWAITING:
+        return REVIEWER
+    if service_request.service == Service.REFUND and service_request.refund.payout_status == 'awaiting':
+        return 'Payout by Tourism Accounts'
+    return ''
+
+
+# The column only the export of all requests has, after "Status".
+WAITING_FOR = 'Waiting for'
+
+
+def with_waiting_for(columns, read=waiting_for):
+    """The columns of a sheet with "Waiting for" added after "Status"."""
+    after = next(index for index, column in enumerate(columns) if column[0] == 'Status') + 1
+    return [*columns[:after], (WAITING_FOR, read, 'text'), *columns[after:]]
 
 
 def refund_columns():
@@ -203,10 +317,12 @@ def refund_columns():
         ('Refund rate', lambda sr: sr.pricing_rate, 'rate'),
         ('Amount to refund (refund currency)', lambda sr: sr.foreign_selling_price, 'money'),
         ('Airline / vendor refund (refund currency)', lambda sr: detail(sr).vendor_refund, 'money'),
-        ('Cancellation charge (refund currency)', lambda sr: detail(sr).cancellation_charge, 'money'),
         ('Service charge (refund currency)', lambda sr: detail(sr).service_charge, 'money'),
+        # No longer asked (2026-12-21): filled on older refunds only.
+        ('Cancellation charge (refund currency)', lambda sr: detail(sr).cancellation_charge, 'money'),
         ('Reason', lambda sr: detail(sr).reason, 'text'),
         ('Client approval obtained', lambda sr: _yes(detail(sr).client_approval), 'text'),
+        ('Client approval document file', approval_names, 'text'),
         ('Refund by', lambda sr: detail(sr).get_method_display(), 'text'),
         ('Bank', lambda sr: detail(sr).bank_name, 'text'),
         ('Account number', lambda sr: detail(sr).account_number, 'text'),
@@ -216,7 +332,7 @@ def refund_columns():
         ('Paid out by', lambda sr: _name(detail(sr).paid_out_by), 'text'),
         ('Paid out at', lambda sr: _local(detail(sr).paid_out_at), 'datetime'),
         ('Payout proof file', lambda sr: file_names(detail(sr).payout_name, extra_files(sr, EvidenceFile.Kind.PAYOUT)), 'text'),
-        ('Supporting document file', evidence_names, 'text'),
+        ('Payment evidence file', evidence_names, 'text'),
         ('First approval by', lambda sr: _name(first(sr).decided_by) if first(sr) else '', 'text'),
         ('First approval at', lambda sr: _local(first(sr).created_at) if first(sr) else None, 'datetime'),
         ('Recommended by (Internal Control)', lambda sr: _name(control(sr).decided_by) if control(sr) else '', 'text'),
@@ -321,15 +437,18 @@ def _later(service_request):
     return sum((payment.amount for payment in payments), Decimal(0)) if payments else None
 
 
-def later_payments(start, end, services):
+def later_payments(start, end, services, scope=REVIEWED, own=None):
     """Payments added after submission (stage F) in the days (Lagos dates),
-    on reviewed transactions: a payment shows once its transaction is reviewed again."""
+    on reviewed transactions: a payment shows once its transaction is reviewed
+    again. `ALL`: on any transaction that went through."""
     first = timezone.make_aware(datetime.combine(start, time.min))
     last = timezone.make_aware(datetime.combine(end + timedelta(days=1), time.min))
+    reviewed = Q() if scope == ALL else Q(request__review_status=Review.REVIEWED)
+    mine = Q(request__in=ServiceRequest.objects.filter(_of(own))) if own is not None else Q()
     return (
         RequestPayment.objects.filter(
-            created_at__gte=first, created_at__lt=last, request__service__in=services,
-            request__review_status=Review.REVIEWED, request__status__in=ServiceRequest.THROUGH_STATUSES,
+            reviewed, mine, created_at__gte=first, created_at__lt=last, request__service__in=services,
+            request__status__in=ServiceRequest.THROUGH_STATUSES,
         )
         .select_related('request', 'recorded_by')
         .prefetch_related('extra_files')
@@ -435,6 +554,8 @@ def transaction_columns():
         ('Later payments (NGN)', lambda sr: _later(sr), 'money'),
         ('Balance due', lambda sr: sr.balance_due if sr.balance_due and sr.balance_due > 0 else None, 'money'),
         ('Balance due in', lambda sr: sr.balance_currency if sr.balance_due and sr.balance_due > 0 else '', 'text'),
+        # 2026-12-18: the day the client said it would pay what is still owed.
+        ('Client will pay by', lambda sr: sr.pay_by if sr.balance_due and sr.balance_due > 0 else None, 'date'),
         ('Payment evidence file', evidence_names, 'text'),
         # Refunds of it the ED approved (stage G; the refunds are on their own sheet).
         ('Refund status', lambda sr: sr.get_refund_status_display() if sr.refund_status else '', 'text'),
@@ -563,14 +684,14 @@ DISCOUNT = [
 ]
 
 
-def service_columns(service):
+def service_columns(service, scope=REVIEWED):
     """(columns, the first column of each group) of one service's sheet."""
-    sections = [columns for _label, columns in service_sections(service)]
+    sections = [columns for _label, columns in service_sections(service, scope)]
     starts = [section[0][0] for section in sections if section]
     return [column for section in sections for column in section], starts
 
 
-def service_sections(service):
+def service_sections(service, scope=REVIEWED):
     """The columns of one service's sheet, in labelled groups: [(label, columns)]."""
     first = lambda sr: _latest(sr, 'first')  # noqa: E731
     final = lambda sr: _latest(sr, 'final')  # noqa: E731
@@ -616,6 +737,8 @@ def service_sections(service):
         ('Reviewed at', _request(lambda sr: _local(sr.reviewed_at)), 'datetime'),
         ('Edited after review', _request(lambda sr: _yes(sr.edited_after_review)), 'text'),
     ]
+    if scope == ALL:
+        identity = with_waiting_for(identity, _request(waiting_for))
     party = [
         ('Payment', _request(lambda sr: sr.get_payment_type_display()), 'text'),
         ('Client or affiliate', _request(lambda sr: sr.get_party_type_display()), 'text'),
@@ -658,6 +781,7 @@ def service_sections(service):
         ('Later payments (NGN)', _own(_later), 'money'),
         ('Balance due', _own(lambda sr: sr.balance_due if sr.balance_due and sr.balance_due > 0 else None), 'money'),
         ('Balance due in', _own(lambda sr: sr.balance_currency if sr.balance_due and sr.balance_due > 0 else ''), 'text'),
+        ('Client will pay by', _own(lambda sr: sr.pay_by if sr.balance_due and sr.balance_due > 0 else None), 'date'),
         ('Payment evidence file', _own(evidence_names), 'text'),
     ]
     refund = [
@@ -776,11 +900,15 @@ GROUPS = {
         'Reference', 'Refund of', 'Payment', 'Original value (NGN)', 'Amount to refund (NGN)', 'Reason',
         'Payout', 'First approval by', 'Submitted by',
     ],
+    'Credit clients': ['Client name', 'Client currency', 'Transactions in period', 'Transactions all time', 'Relationship manager'],
+    'Cash clients': ['Client name', 'Transactions in period', 'Transactions all time', 'Relationship manager'],
+    'Repayments': ['Client name', 'Credit utilization before', 'Proof of repayment file', 'Recorded at', 'Reversed'],
 }
 TAB_COLORS = {
     'Tickets': '2F5597', 'Visas': '2F5597', 'Hotels': '2F5597', 'Other services': '2F5597',
     'Travel packages': '2F5597', 'People': '548235', 'Summary': 'BF8F00',
     'Voided': '7F7F7F', 'Later payments': 'C55A11', 'Refunds': 'C00000',
+    'Credit clients': '7030A0', 'Cash clients': '7030A0', 'Repayments': '00B050',
 }
 
 
@@ -908,21 +1036,50 @@ def _rows(sheet, row, header, lines, kinds):
     return row + 1
 
 
-def _summary(sheet, *, start, end, items, excluded, user, exported_at, voided_count=0, later=(), refunded=()):
+def _summary(
+    sheet, *, start, end, items, excluded, user, exported_at, voided_count=0, later=(), refunded=(), scope=REVIEWED,
+    own=None,
+):
+    everything_in = items
+    if scope == ALL:
+        # The totals count only what went through.
+        items = [item for item in items if went_through(item)]
+        every_refund, refunded = refunded, [item for item in refunded if went_through(item)]
     days = [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
     from openpyxl.styles import Alignment, Font
 
-    row = _heading(sheet, 1, 'Reviewed service request transactions', size=14)
+    row = _heading(
+        sheet, 1,
+        f"Service requests of {_name(own)}'s clients" if own is not None
+        else 'All service requests' if scope == ALL else 'Reviewed service request transactions',
+        size=14,
+    )
+    if scope == ALL:
+        counts = [
+            ('Requests in this file, by the day they were submitted', len(everything_in), 'int'),
+            ('Went through: counted in the totals', len(items), 'int'),
+            (
+                'Not in the totals: waiting for approval, sent back, rejected, cancelled or voided',
+                len(everything_in) - len(items), 'int',
+            ),
+            ('Voided the day they were submitted (listed on their own sheet too)', voided_count, 'int'),
+            ('Later payments received in these days (own sheet)', len(later), 'int'),
+            ('Refunds, whatever their status (own sheet, not in totals)', len(every_refund), 'int'),
+        ]
+    else:
+        counts = [
+            ('Transactions in this file', len(items), 'int'),
+            ('Left out: not reviewed yet', excluded, 'int'),
+            ('Voided the day they were submitted (own sheet, not in totals)', voided_count, 'int'),
+            ('Later payments received in these days (own sheet)', len(later), 'int'),
+            ('Refunds (own sheet, not in totals)', len(refunded), 'int'),
+        ]
     for label, value, kind in (
         ('From', start, 'date'),
         ('To', end, 'date'),
         ('Exported by', _name(user), 'text'),
         ('Exported at', _local(exported_at), 'datetime'),
-        ('Transactions in this file', len(items), 'int'),
-        ('Left out: not reviewed yet', excluded, 'int'),
-        ('Voided the day they were submitted (own sheet, not in totals)', voided_count, 'int'),
-        ('Later payments received in these days (own sheet)', len(later), 'int'),
-        ('Refunds (own sheet, not in totals)', len(refunded), 'int'),
+        *counts,
         ('Package components', 'Each flight, hotel, visa or other service of a package is also a row on '
                                "that service's sheet, under the package's PKG- reference. The totals here count "
                                'each package once, under Travel package.', 'text'),
@@ -932,15 +1089,36 @@ def _summary(sheet, *, start, end, items, excluded, user, exported_at, voided_co
         row += 1
     row += 1
 
-    per_day = defaultdict(int)
-    for item in items:
-        per_day[item.review_day] += 1
-    row = _heading(sheet, row, 'Days')
-    row = _rows(
-        sheet, row, ['Day', 'Transactions'],
-        [[day, per_day[day]] for day in days],
-        ['date', 'int'],
-    )
+    if scope == ALL:
+        by_status = defaultdict(int)
+        for item in everything_in:
+            by_status[item.status] += 1
+        row = _heading(sheet, row, 'By status')
+        row = _rows(
+            sheet, row, ['Status', 'Requests'],
+            [[Status(status).label, by_status[status]] for status in Status.values if status in by_status],
+            ['text', 'int'],
+        )
+        per_day = defaultdict(lambda: [0, 0])
+        for item in everything_in:
+            counted = per_day[timezone.localdate(item.created_at)]
+            counted[0] += 1
+            counted[1] += went_through(item)
+        row = _heading(sheet, row, 'Days submitted')
+        row = _rows(
+            sheet, row, ['Day', 'Requests', 'Went through'], [[day, *per_day[day]] for day in days],
+            ['date', 'int', 'int'],
+        )
+    else:
+        per_day = defaultdict(int)
+        for item in items:
+            per_day[item.review_day] += 1
+        row = _heading(sheet, row, 'Days')
+        row = _rows(
+            sheet, row, ['Day', 'Transactions'],
+            [[day, per_day[day]] for day in days],
+            ['date', 'int'],
+        )
 
     def totals(key):
         groups = defaultdict(lambda: [0, Decimal(0), Decimal(0), Decimal(0)])
@@ -1014,18 +1192,20 @@ def _summary(sheet, *, start, end, items, excluded, user, exported_at, voided_co
     _page_setup(sheet, landscape=False)
 
 
-def build(start, end, *, user, services, exported_at=None, sheets=None, fields=None):
+def build(start, end, *, user, services, exported_at=None, sheets=None, fields=None, scope=REVIEWED, own=None):
     """The workbook as bytes, and how many transactions it holds. `sheets` and
-    `fields` (keys, see `choices`) narrow it; None means every sheet or field."""
+    `fields` (keys, see `choices`) narrow it; None means every sheet or field.
+    `scope`: the reviewed transactions, or every request submitted in the days.
+    `own`: a salesperson, whose own clients are all it holds."""
     from openpyxl import Workbook
 
     exported_at = exported_at or timezone.now()
-    items = list(transactions(start, end, services))
+    items = list(transactions(start, end, services, scope, own))
     wanted = set(sheets) if sheets is not None else None
     keep = None
     if fields is not None:
         chosen = set(fields)
-        keep = {header for header in all_headers() if header == ALWAYS or field_key(header) in chosen}
+        keep = {header for header in all_headers(scope) if header == ALWAYS or field_key(header) in chosen}
 
     def table(key, title, columns, rows, groups=None):
         if wanted is None or key in wanted:
@@ -1035,24 +1215,215 @@ def build(start, end, *, user, services, exported_at=None, sheets=None, fields=N
     workbook.remove(workbook.active)
     for service, title in SERVICE_SHEETS:
         if service in services:
-            columns, starts = service_columns(service)
+            columns, starts = service_columns(service, scope)
             table(SERVICE_SHEET_KEYS[service], title, columns, service_lines(items, service), groups=starts)
     table('people', 'People', people_columns(), people_rows(items))
-    void_items = list(voided(start, end, services))
-    later = list(later_payments(start, end, services))
-    refunded = list(refunds(start, end, services))
+    void_items = list(voided(start, end, services, scope, own))
+    later = list(later_payments(start, end, services, scope, own))
+    refunded = list(refunds(start, end, services, scope, own))
     if wanted is None or 'summary' in wanted:
         _summary(
             workbook.create_sheet('Summary'), start=start, end=end, items=items,
-            excluded=left_out(start, end, services), user=user, exported_at=exported_at,
-            voided_count=len(void_items), later=later, refunded=refunded,
+            excluded=0 if scope == ALL else left_out(start, end, services), user=user, exported_at=exported_at,
+            voided_count=len(void_items), later=later, refunded=refunded, scope=scope, own=own,
         )
     table('voided', 'Voided', voided_columns(), void_items)
     table('later_payments', 'Later payments', payment_columns(), later)
-    table('refunds', 'Refunds', refund_columns(), refunded)
+    table('refunds', 'Refunds', with_waiting_for(refund_columns()) if scope == ALL else refund_columns(), refunded)
+    if wanted is None or 'credit_clients' in wanted:
+        table('credit_clients', 'Credit clients', credit_client_columns(), credit_client_rows(start, end, services, scope, own))
+    if wanted is None or 'cash_clients' in wanted:
+        table('cash_clients', 'Cash clients', cash_client_columns(), cash_client_rows(start, end, services, scope, own))
+    if wanted is None or 'repayments' in wanted:
+        table('repayments', 'Repayments', repayment_columns(), client_repayments(start, end, own))
     output = io.BytesIO()
     workbook.save(output)
     return output.getvalue(), len(items)
+
+
+# Clients and repayments (2026-12-18) ---------------------------------------
+#
+# A client is on its sheet when anything happened to it in the days: it was
+# added or changed, a transaction of it was reviewed, or (credit) it repaid.
+# "In period" figures count the reviewed transactions of the days (of the
+# exporter's services, refunds left out), or with `ALL` those submitted in the
+# days that went through; "now" figures are as they stand.
+
+class ClientRow:
+    def __init__(self, client, figures, overall):
+        self.client = client
+        self.figures = figures
+        self.overall = overall
+
+    def get(self, key, default=Decimal(0)):
+        return self.figures.get(key, default)
+
+
+def _client_figures(start, end, services, field, scope=REVIEWED, own=None):
+    """{client id: {count, sold, revenue, charged, received}} for the reviewed
+    transactions of the days, and {client id: (count, last)} for all time."""
+    from django.db.models import Max, Sum
+
+    period = {}
+    # Over the ids: the range query's joins can repeat a transaction.
+    ids = transactions(start, end, services, scope, own).filter(
+        **{f'{field}__isnull': False}, status__in=ServiceRequest.THROUGH_STATUSES,
+    ).values('pk')
+    for row in (
+        ServiceRequest.objects.filter(pk__in=ids).order_by()
+        .values(field).annotate(
+            count=Count('id'), sold=Sum('selling_price'), revenue=Sum('revenue'), charged=Sum('requested_amount'),
+        )
+    ):
+        period[row[field]] = row
+    if field == 'cash_client':
+        from . import payments as payment_rules
+
+        for item in ServiceRequest.objects.filter(pk__in=ids).prefetch_related('payments'):
+            figures = period.setdefault(item.cash_client_id, {})
+            received = sum((naira for naira, _c, _t in payment_rules.received(item)), Decimal(0))
+            figures['received'] = figures.get('received', Decimal(0)) + received
+    overall = {
+        row[field]: (row['count'], row['last'])
+        for row in ServiceRequest.objects.filter(
+            **{f'{field}__isnull': False}, status__in=ServiceRequest.THROUGH_STATUSES, service__in=services,
+        ).exclude(service=Service.REFUND).order_by().values(field).annotate(count=Count('id'), last=Max('created_at'))
+    }
+    return period, overall
+
+
+def credit_client_rows(start, end, services, scope=REVIEWED, own=None):
+    from django.db.models import Sum
+
+    from clients import repayments as client_rules
+    from clients.models import CreditClient, CreditClientRepayment
+
+    period, overall = _client_figures(start, end, services, 'client', scope, own)
+    repaid = {
+        row['client']: row['total']
+        for row in CreditClientRepayment.objects
+        .filter(paid_on__gte=start, paid_on__lte=end, reversed_at__isnull=True).order_by()
+        .values('client').annotate(total=Sum('amount'))
+    }
+    clients = (
+        CreditClient.objects.filter(_clients_of(own)).filter(client_rules.in_range(client_rules.notify.CREDIT, start, end, submitted=scope == ALL)).distinct()
+        .select_related('relationship_manager', 'referrer', 'created_by', 'updated_by').order_by('name')
+    )
+    rows = []
+    for client in clients:
+        figures = dict(period.get(client.pk, {}))
+        figures['repaid'] = repaid.get(client.pk, Decimal(0))
+        rows.append(ClientRow(client, figures, overall.get(client.pk, (0, None))))
+    return rows
+
+
+def cash_client_rows(start, end, services, scope=REVIEWED, own=None):
+    from clients import repayments as client_rules
+    from clients.models import CashClient
+
+    from . import payments as payment_rules
+
+    period, overall = _client_figures(start, end, services, 'cash_client', scope, own)
+    owed = defaultdict(lambda: Decimal(0))
+    for item in payment_rules.unpaid().filter(cash_client__isnull=False).prefetch_related('payments'):
+        owed[item.cash_client_id] += payment_rules.owed_in_naira(item, list(item.payments.all()))
+    clients = (
+        CashClient.objects.filter(_clients_of(own)).filter(client_rules.in_range(client_rules.notify.CASH, start, end, submitted=scope == ALL)).distinct()
+        .select_related('relationship_manager', 'referrer', 'created_by', 'updated_by').order_by('name')
+    )
+    rows = []
+    for client in clients:
+        figures = dict(period.get(client.pk, {}))
+        figures['owed'] = owed.get(client.pk, Decimal(0))
+        rows.append(ClientRow(client, figures, overall.get(client.pk, (0, None))))
+    return rows
+
+
+def _client_columns(credit):
+    def c(read):
+        return lambda row: read(row.client)
+
+    columns = [
+        ('Client name', c(lambda client: client.name), 'text'),
+        ('Client TIN', c(lambda client: client.tin), 'text'),
+        ('Contact person', c(lambda client: client.contact_person), 'text'),
+        ('Client phone', c(lambda client: client.phone), 'text'),
+        ('Client email', c(lambda client: client.email), 'text'),
+        ('Client address', c(lambda client: client.address), 'text'),
+        ('Client status', c(lambda client: client.get_status_display()), 'text'),
+    ]
+    if credit:
+        columns += [
+            ('Client currency', c(lambda client: client.currency), 'text'),
+            ('Credit limit', c(lambda client: client.credit_limit), 'money'),
+            ('Credit days', c(lambda client: client.credit_days), 'int'),
+            ('Credit utilization now', c(lambda client: client.credit_utilization), 'money'),
+            ('Available balance now', c(lambda client: client.available_balance), 'money'),
+        ]
+    columns += [
+        ('Transactions in period', lambda row: row.get('count', 0), 'int'),
+        ('Sold in period (NGN)', lambda row: row.get('sold'), 'money'),
+        ('Revenue in period (NGN)', lambda row: row.get('revenue'), 'money'),
+    ]
+    if credit:
+        columns += [
+            ('Charged to credit in period', lambda row: row.get('charged'), 'money'),
+            ('Repaid in period', lambda row: row.get('repaid'), 'money'),
+        ]
+    else:
+        columns += [
+            ('Received in period (NGN)', lambda row: row.get('received'), 'money'),
+            ('Owed now (NGN)', lambda row: row.get('owed'), 'money'),
+        ]
+    columns += [
+        ('Transactions all time', lambda row: row.overall[0], 'int'),
+        ('Last transaction at', lambda row: _local(row.overall[1]), 'datetime'),
+        ('Relationship manager', c(lambda client: _name(client.relationship_manager)), 'text'),
+        ('Referrer', c(lambda client: _name(client.referrer)), 'text'),
+        ('Client added at', c(lambda client: _local(client.created_at)), 'datetime'),
+        ('Client added by', c(lambda client: _name(client.created_by)), 'text'),
+        ('Client last changed at', c(lambda client: _local(client.updated_at)), 'datetime'),
+        ('Client last changed by', c(lambda client: _name(client.updated_by)), 'text'),
+        ('Client notes', c(lambda client: client.notes), 'text'),
+    ]
+    return columns
+
+
+def credit_client_columns():
+    return _client_columns(credit=True)
+
+
+def cash_client_columns():
+    return _client_columns(credit=False)
+
+
+def client_repayments(start, end, own=None):
+    """Repayments paid in the days (reversed ones too, marked)."""
+    from clients.models import CreditClientRepayment
+
+    return list(
+        CreditClientRepayment.objects.filter(_clients_of(own, 'client__'), paid_on__gte=start, paid_on__lte=end)
+        .select_related('client', 'recorded_by', 'reversed_by').order_by('paid_on', 'created_at')
+    )
+
+
+def repayment_columns():
+    return [
+        ('Client name', lambda entry: entry.client.name, 'text'),
+        ('Paid on', lambda entry: entry.paid_on, 'date'),
+        ('Amount repaid', lambda entry: entry.amount, 'money'),
+        ('Repaid in', lambda entry: entry.currency, 'text'),
+        ('Credit utilization before', lambda entry: entry.utilization_before, 'money'),
+        ('Credit utilization after', lambda entry: entry.utilization_after, 'money'),
+        ('Proof of repayment file', lambda entry: entry.proof_name, 'text'),
+        ('Repayment note', lambda entry: entry.note, 'text'),
+        ('Recorded at', lambda entry: _local(entry.created_at), 'datetime'),
+        ('Recorded by', lambda entry: _name(entry.recorded_by), 'text'),
+        ('Reversed', lambda entry: _yes(entry.reversed_at), 'text'),
+        ('Reversed at', lambda entry: _local(entry.reversed_at), 'datetime'),
+        ('Reversed by', lambda entry: _name(entry.reversed_by), 'text'),
+        ('Why it was reversed', lambda entry: entry.reversal_reason, 'text'),
+    ]
 
 
 # Choosing the sheets and fields (2026-12-09) -------------------------------
@@ -1069,6 +1440,7 @@ SHEET_TITLES = {
     **{SERVICE_SHEET_KEYS[service]: title for service, title in SERVICE_SHEETS},
     'people': 'People', 'summary': 'Summary', 'voided': 'Voided',
     'later_payments': 'Later payments', 'refunds': 'Refunds',
+    'credit_clients': 'Credit clients', 'cash_clients': 'Cash clients', 'repayments': 'Repayments',
 }
 ALWAYS = 'Reference'
 
@@ -1078,34 +1450,48 @@ def field_key(header):
     return re.sub(r'[^a-z0-9]+', '_', header.lower()).strip('_')
 
 
-def _sheet_groups():
+# Keys of renamed fields, old to new, so saved presets and older forms keep working.
+RENAMED_FIELDS = {
+    'supporting_document_file': 'payment_evidence_file',  # 2026-12-21
+}
+
+
+def current_keys(fields):
+    """Chosen field keys with renamed ones under their new key."""
+    return [RENAMED_FIELDS.get(key, key) for key in fields]
+
+
+def _sheet_groups(scope=REVIEWED):
     """[(sheet key, [(group label, columns)])] of every sheet with columns, in workbook order."""
     return [
-        *((SERVICE_SHEET_KEYS[service], service_sections(service)) for service, _title in SERVICE_SHEETS),
+        *((SERVICE_SHEET_KEYS[service], service_sections(service, scope)) for service, _title in SERVICE_SHEETS),
         ('people', [('People sheet', people_columns())]),
         ('voided', [('Voided sheet', voided_columns())]),
         ('later_payments', [('Later payments sheet', payment_columns())]),
-        ('refunds', [('Refunds sheet', refund_columns())]),
+        ('refunds', [('Refunds sheet', with_waiting_for(refund_columns()) if scope == ALL else refund_columns())]),
+        ('credit_clients', [('Credit clients sheet', credit_client_columns())]),
+        ('cash_clients', [('Cash clients sheet', cash_client_columns())]),
+        ('repayments', [('Repayments sheet', repayment_columns())]),
     ]
 
 
-def all_headers():
-    return {header for _sheet, groups in _sheet_groups() for _label, columns in groups for header, _r, _k in columns}
+def all_headers(scope=REVIEWED):
+    return {header for _sheet, groups in _sheet_groups(scope) for _label, columns in groups for header, _r, _k in columns}
 
 
 def sheets_for(services):
     """The keys of the sheets in this exporter's workbook, in order."""
     return [SERVICE_SHEET_KEYS[service] for service, _title in SERVICE_SHEETS if service in services] + [
-        'people', 'summary', 'voided', 'later_payments', 'refunds',
+        'people', 'summary', 'voided', 'later_payments', 'refunds', 'credit_clients', 'cash_clients', 'repayments',
     ]
 
 
-def choices(services):
+def choices(services, scope=REVIEWED):
     """What an exporter of these services can choose: the sheets, and the
     fields in groups, each field with the sheets that have it."""
     available = sheets_for(services)
     groups, fields = {}, {}
-    for sheet, sections in _sheet_groups():
+    for sheet, sections in _sheet_groups(scope):
         if sheet not in available:
             continue
         for label, columns in sections:
@@ -1123,21 +1509,26 @@ def choices(services):
 
 
 def check_choice(services, sheets, fields):
-    """The problems with chosen sheets and fields, by parameter (empty when fine)."""
+    """The problems with chosen sheets and fields, by parameter (empty when fine).
+    Fields of either scope are known, as presets are shared by both; one the
+    file does not have is left out of it."""
     problems = {}
     available = sheets_for(services)
     if not sheets:
         problems['sheets'] = 'Choose at least one sheet.'
     elif unknown := [key for key in sheets if key not in available]:
         problems['sheets'] = f'You cannot export these sheets: {", ".join(unknown)}.'
-    known = {field['key'] for group in choices(services)['groups'] for field in group['fields']}
+    known = {field['key'] for group in choices(services, ALL)['groups'] for field in group['fields']}
     if unknown := [key for key in fields if key not in known]:
         problems['fields'] = f'Unknown fields: {", ".join(unknown)}.'
     return problems
 
 
-def file_name(start, end):
+def file_name(start, end, all_time=False, scope=REVIEWED, own=None):
+    name = 'my-clients-requests' if own is not None else 'all-service-requests' if scope == ALL else 'service-requests'
+    if all_time:
+        return f'{name}-all-time-to-{end.isoformat()}.xlsx'
     if start == end:
-        return f'service-requests-{start.isoformat()}.xlsx'
-    return f'service-requests-{start.isoformat()}-to-{end.isoformat()}.xlsx'
+        return f'{name}-{start.isoformat()}.xlsx'
+    return f'{name}-{start.isoformat()}-to-{end.isoformat()}.xlsx'
 

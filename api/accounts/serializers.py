@@ -204,12 +204,24 @@ class MeSerializer(UserWithProfileSerializer):
     can_see_review = serializers.SerializerMethodField()
     can_review_requests = serializers.SerializerMethodField()
     can_export_requests = serializers.SerializerMethodField()
+    # Tourism Accounts records credit client repayments (2026-12-18).
+    can_record_repayments = serializers.SerializerMethodField()
+    # Salespeople (2026-12-21): the clients and requests pages hold only their own clients'.
+    own_clients_only = serializers.SerializerMethodField()
+    # Tourism Accounts (2026-12-21): the review page is their Reviewed tab, reviewed requests only.
+    reviewed_tab_only = serializers.SerializerMethodField()
+    # Superusers (2026-12-21): who does what at each stage of a service request.
+    can_set_up_requests = serializers.SerializerMethodField()
+    # Salespeople who do not export otherwise (2026-12-21): a file of their own clients' requests.
+    can_export_own_clients = serializers.SerializerMethodField()
 
     class Meta(UserWithProfileSerializer.Meta):
         fields = UserWithProfileSerializer.Meta.fields + [
             'can_view_clients', 'can_manage_clients', 'can_view_requests', 'can_submit_requests',
             'can_approve_requests', 'request_services', 'submit_services', 'can_see_review',
             'can_review_requests', 'can_export_requests', 'can_view_cash_clients', 'can_manage_cash_clients',
+            'can_record_repayments', 'own_clients_only', 'reviewed_tab_only',
+            'can_set_up_requests', 'can_export_own_clients',
         ]
 
     def _involved(self, obj):
@@ -231,10 +243,36 @@ class MeSerializer(UserWithProfileSerializer):
         return can_submit(obj, involved=self._involved(obj))
 
     def get_request_services(self, obj):
-        """The services whose requests this user sees (besides their own)."""
+        """The services whose requests this user sees (besides their own). For a
+        salesperson every service: their clients' requests can be of any."""
         from service_requests.access import viewable_services
+        from service_requests.models import Service
 
+        if self._is_salesperson(obj):
+            return list(Service.values)
         return viewable_services(obj, involved=self._involved(obj))
+
+    def _is_salesperson(self, obj):
+        from service_requests.access import is_salesperson
+
+        cache = self.__dict__.setdefault('_salesperson_cache', {})
+        if obj.pk not in cache:
+            cache[obj.pk] = is_salesperson(obj)
+        return cache[obj.pk]
+
+    def get_own_clients_only(self, obj):
+        return self._is_salesperson(obj) and not self._client_rights(obj)['view']
+
+    def get_can_export_own_clients(self, obj):
+        return self._is_salesperson(obj) and not self.get_can_export_requests(obj)
+
+    def get_can_set_up_requests(self, obj):
+        return obj.is_superuser
+
+    def get_reviewed_tab_only(self, obj):
+        from service_requests.access import reviewed_tab_only
+
+        return reviewed_tab_only(obj, involved=self._involved(obj))
 
     def get_submit_services(self, obj):
         from service_requests.access import submittable_services
@@ -256,6 +294,11 @@ class MeSerializer(UserWithProfileSerializer):
 
         return can_export(obj, involved=self._involved(obj))
 
+    def get_can_record_repayments(self, obj):
+        from service_requests.access import can_pay_out
+
+        return can_pay_out(obj, involved=self._involved(obj))
+
     def get_can_approve_requests(self, obj):
         """The Approvals page: approvers, and Internal Control for refunds to recommend."""
         from service_requests.access import can_approve, can_recommend
@@ -273,13 +316,13 @@ class MeSerializer(UserWithProfileSerializer):
         return cache[obj.pk]
 
     def get_can_view_clients(self, obj):
-        return self._client_rights(obj)['view']
+        return self._client_rights(obj)['view'] or self._is_salesperson(obj)
 
     def get_can_manage_clients(self, obj):
         return self._client_rights(obj)['manage']
 
     def get_can_view_cash_clients(self, obj):
-        return self._client_rights(obj)['view_cash']
+        return self._client_rights(obj)['view_cash'] or self._is_salesperson(obj)
 
     def get_can_manage_cash_clients(self, obj):
         return self._client_rights(obj)['manage_cash']

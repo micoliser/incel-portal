@@ -142,16 +142,17 @@ class LatestApprovalTests(ExportTestBase):
 
     def test_l5_the_latest_approval_is_exported(self):
         created = self.submit(self.credit_ticket(selling_price='900000', cost_price='850000')).data  # over the limit
+        self.send_for_approval(created['id'])
         self.post(f'{created["id"]}/approve', user=self.manager)
         self.post(f'{created["id"]}/approve', user=self.ed)
-        self.post(f'{created["id"]}/review', user=self.ops_head)
         self.post(f'{created["id"]}/request-edit', {'reason': 'Fare went up'}, user=self.agent)
         self.post(f'{created["id"]}/grant-edit', user=self.ops_head)
         held = self.post(
             f'{created["id"]}/resubmit', self.credit_ticket(selling_price='950000', cost_price='900000'), user=self.agent,
         )
         self.assertEqual(held.status_code, 200, held.data)
-        self.assertEqual(held.data['approval_stage'], 'first', held.data)
+        self.assertEqual(held.data['approval_stage'], 'review', held.data)
+        self.send_for_approval(created['id'])
         self.assertEqual(self.post(f'{created["id"]}/approve', user=self.sales_head).status_code, 200)
         self.assertEqual(self.post(f'{created["id"]}/approve', user=self.ed).status_code, 200)
         self.post(f'{created["id"]}/review', user=self.ops_head)
@@ -166,6 +167,8 @@ class DecidedAlreadyTests(PartPaymentTestBase):
     def test_l6_a_decision_made_already_is_a_conflict(self):
         created = self.submit(self.part_paid()).data
         url = created['id']
+        self.send_for_approval(url)
+        self.assertEqual(self.post(f'{url}/send-back', {'reason': 'x'}, user=self.agent).status_code, 403)  # their own
         self.assertEqual(self.post(f'{url}/approve', user=self.manager).status_code, 200)
         self.assertEqual(self.post(f'{url}/approve', user=self.manager).status_code, 409)  # a double click
         self.assertEqual(self.post(f'{url}/reject', {'reason': 'No'}, user=self.sales_head).status_code, 409)  # beaten to it
@@ -353,6 +356,7 @@ class ConcurrencyTests(PartPaymentTestBase):
 
     def test_i4_two_first_approvals_at_once(self):
         created = self.submit(self.part_paid()).data
+        self.send_for_approval(created['id'])
         results = self.at_once(
             (self.manager, f'{created["id"]}/approve', None),
             (self.sales_head, f'{created["id"]}/approve', None),

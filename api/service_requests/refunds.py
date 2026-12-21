@@ -40,7 +40,8 @@ from .models import (
     ApprovalDecision, EvidenceFile, RefundDetails, RequestEvent, Service, ServiceRequest,
 )
 from .validation import (
-    EvidenceSerializer, collect, converted, evidence_files_field, money, require_evidence, take_evidence_files,
+    MAX_EVIDENCE_FILES, EvidenceSerializer, _messages, collect, converted, evidence_files_field, money, require_evidence,
+    take_evidence_files,
 )
 
 Status = ServiceRequest.Status
@@ -186,18 +187,27 @@ class RefundSerializer(serializers.Serializer):
     original_id = serializers.UUIDField()
     payee_name = serializers.CharField(max_length=200, trim_whitespace=True)
     payment_purpose = serializers.CharField(max_length=300, trim_whitespace=True)
-    # Typed in the refund's currency (the original's pricing currency).
-    amount = money()
-    vendor_refund = money(required=False, allow_null=True)
+    # Typed in the refund's currency (the original's pricing currency). The
+    # charges come first and are required; the amount is worked out from them
+    # (2026-12-21): when sent, it must match.
+    vendor_refund = money()
+    service_charge = money()
+    amount = money(required=False, allow_null=True)
+    # No longer asked (2026-12-21): accepted from older forms and ignored.
     cancellation_charge = money(required=False, allow_null=True)
-    service_charge = money(required=False, allow_null=True)
     reason = serializers.CharField(max_length=1000, trim_whitespace=True)
     client_approval = serializers.BooleanField()
+    # The client approval document (images or PDFs, up to five), required.
+    client_approval_files = serializers.ListField(
+        child=EvidenceSerializer(), required=False, allow_null=True, max_length=MAX_EVIDENCE_FILES,
+        error_messages={'max_length': f'Attach at most {MAX_EVIDENCE_FILES} files.'},
+    )
     method = serializers.ChoiceField(choices=Method.choices, required=False, allow_blank=True)
     bank_name = serializers.CharField(max_length=100, required=False, allow_blank=True, trim_whitespace=True)
     account_number = serializers.CharField(max_length=20, required=False, allow_blank=True, trim_whitespace=True)
     account_name = serializers.CharField(max_length=200, required=False, allow_blank=True, trim_whitespace=True)
-    # The supporting documents (images or PDFs, up to five), at least one.
+    # The payment evidence (proof the client paid us; images or PDFs, up to
+    # five): required for a cash client, optional for a credit client.
     evidence = EvidenceSerializer(required=False, allow_null=True)
     evidence_files = evidence_files_field()
     check_only = serializers.BooleanField(required=False, default=False)
@@ -210,10 +220,23 @@ class RefundSerializer(serializers.Serializer):
         errors = {}
         if 'client_approval' in field_errors:
             field_errors['client_approval'] = ['Say whether the client approved this refund.']
+        for field, name in (('vendor_refund', 'the airline / vendor refund'), ('service_charge', 'the service charge')):
+            if field in field_errors and data.get(field) in (None, ''):
+                field_errors[field] = [f'Enter {name} (0 if there is none).']
+        values.pop('cancellation_charge', None)
+        self.check_approval(values, errors, field_errors)
         take_evidence_files(values, field_errors, data)
-        require_evidence(values, field_errors, 'Attach the supporting document (an image or a PDF).')
+        evidence_keys = {
+            item['object_key'] for item in [values.get('evidence'), *(values.get('extra_evidence') or [])]
+            if item and item['object_key']
+        }
+        if any(item['object_key'] in evidence_keys for item in values['client_approval_files'] if item['object_key']):
+            errors['client_approval_files'] = 'This file is already attached as the payment evidence.'
         original = self.check_original(values, errors)
         if original is not None:
+            if original.payment_type == ServiceRequest.PaymentType.CASH:
+                require_evidence(values, field_errors, 'Attach the payment evidence: proof the client paid (an image or a PDF).')
+            self.work_out_amount(values, errors, field_errors)
             self.check_amount(values, errors, field_errors, original)
             self.check_method(values, errors, original)
         for field, message in errors.items():
@@ -221,6 +244,40 @@ class RefundSerializer(serializers.Serializer):
         if field_errors:
             raise serializers.ValidationError(field_errors)
         return values
+
+    def check_approval(self, values, errors, field_errors):
+        """The client must have approved it, and the document shows it."""
+        if 'client_approval_files' in field_errors:
+            field_errors['client_approval_files'] = _messages(field_errors['client_approval_files'])
+        files = values.get('client_approval_files') or []
+        if 'client_approval' not in field_errors and values.get('client_approval') is False:
+            errors['client_approval'] = "A refund needs the client's approval. Get it, then make the refund."
+        elif values.get('client_approval') and not files and 'client_approval_files' not in field_errors:
+            errors['client_approval_files'] = 'Attach the client approval document (an image or a PDF).'
+        keys = [item['object_key'] for item in files if item['object_key']]
+        if len(set(keys)) != len(keys):
+            errors['client_approval_files'] = 'The same file is attached twice.'
+        values['client_approval_files'] = files
+
+    def work_out_amount(self, values, errors, field_errors):
+        """Amount to refund = airline / vendor refund - service charge."""
+        vendor, charge = values.get('vendor_refund'), values.get('service_charge')
+        if vendor is None or charge is None:
+            values['amount'] = None
+            return
+        amount = vendor - charge
+        if amount <= 0:
+            errors['service_charge'] = (
+                'The service charge must be less than the airline / vendor refund: there must be something to refund.'
+            )
+            values['amount'] = None
+            return
+        sent = values.get('amount')
+        if sent is not None and sent != amount:
+            errors['amount'] = (
+                f'The amount to refund is the airline / vendor refund less the service charge: {amount:,.2f}.'
+            )
+        values['amount'] = amount
 
     def check_original(self, values, errors):
         editing = self.context.get('editing')
@@ -362,12 +419,14 @@ def _request_fields(data):
     }
 
 
-MONEY_FIELDS = ('vendor_refund', 'cancellation_charge', 'service_charge')
+MONEY_FIELDS = ('vendor_refund', 'service_charge')
 
 
 def _detail_fields(data):
-    """RefundDetails' own values: amounts may be empty, text is '' when not given."""
+    """RefundDetails' own values: text is '' when not given. The cancellation
+    charge is no longer asked (2026-12-21): a refund changed now drops it."""
     fields = {field: data.get(field) for field in MONEY_FIELDS}
+    fields['cancellation_charge'] = None
     fields['client_approval'] = data['client_approval']
     for field in FIELDS:
         if field not in fields:
@@ -386,8 +445,9 @@ def create(data, *, user, request=None):
 
     if not access.can_submit(user, Service.REFUND):
         raise PermissionDenied('Only Tourism / Operations can make refund requests.')
-    evidence, extras = check_files(data['evidence'], data.get('extra_evidence'), lambda item: _check_evidence(item, user))
+    evidence, extras = check_files(data.get('evidence'), data.get('extra_evidence'), lambda item: _check_evidence(item, user))
     data['extra_evidence'] = extras
+    data['client_approval_files'] = check_approval_files(data['client_approval_files'], user)
     try:
         return _create(data, evidence, user=user, request=request, next_reference=next_reference, notify=notify, audit=_audit)
     except IntegrityError:
@@ -396,7 +456,7 @@ def create(data, *, user, request=None):
         earlier = submitted_with_token(user, data.get('client_token'))
         if earlier:
             return earlier
-        if ServiceRequest.objects.filter(evidence_key=evidence['object_key']).exclude(
+        if evidence and ServiceRequest.objects.filter(evidence_key=evidence['object_key']).exclude(
             status__in=ServiceRequest.CLOSED_STATUSES,
         ).exists():
             raise ValidationError({'evidence': [EVIDENCE_IN_USE]})
@@ -404,10 +464,10 @@ def create(data, *, user, request=None):
 
 
 def _create(data, evidence, *, user, request, next_reference, notify, audit):
-    from .services import recheck_files, save_extra_files
+    from .services import recheck_files, save_approval_files, save_extra_files
 
     with transaction.atomic():
-        recheck_files([evidence, *(data.get('extra_evidence') or [])], user=user)
+        recheck_files([evidence, *(data.get('extra_evidence') or []), *data['client_approval_files']], user=user)
         original = _locked(data['original'].pk)
         _recheck(original, data)
         refund = ServiceRequest(
@@ -415,7 +475,8 @@ def _create(data, evidence, *, user, request, next_reference, notify, audit):
             reference=next_reference(Service.REFUND),
             title=_title(original, data['naira_amount']),
             status=Status.PENDING_APPROVAL,
-            approval_stage=Stage.FIRST,
+            # The head of Operations reviews it before the approvals (2026-12-18).
+            approval_stage=Stage.REVIEW,
             payment_type=original.payment_type,
             party_type=original.party_type,
             client_id=original.client_id,
@@ -424,16 +485,19 @@ def _create(data, evidence, *, user, request, next_reference, notify, audit):
             referrer_id=original.referrer_id,
             submitted_by=user,
             client_token=data.get('client_token'),
-            evidence_key=evidence['object_key'], evidence_name=evidence['file_name'][:255],
-            evidence_type=evidence['content_type'], evidence_size=evidence['size'],
+            **_evidence_fields(evidence),
             **_request_fields(data),
         )
         refund.save(force_insert=True)
         save_extra_files(refund, EvidenceFile.Kind.EVIDENCE, data.get('extra_evidence'))
+        save_approval_files(refund, data['client_approval_files'])
         RefundDetails.objects.create(request=refund, original=original, **_detail_fields(data))
         RequestEvent.objects.create(
             request=refund, actor=user, action=RequestEvent.Action.SENT_FOR_APPROVAL,
-            note=f'Refund of {original.reference}: a first approval, then Internal Control, then the ED.',
+            note=(
+                f'Refund of {original.reference}: the head of Operations reviews it, then a first approval, '
+                'Internal Control and the ED.'
+            ),
         )
         RequestEvent.objects.create(
             request=original, actor=user, action=RequestEvent.Action.REFUND_REQUESTED,
@@ -457,15 +521,17 @@ def _audit_extra(refund, original):
 
 
 def can_change(user, refund):
-    """Its submitter, once Internal Control sent it back."""
+    """Its submitter, once it was sent back (by Internal Control, the head of
+    Operations or an approver)."""
     return refund.service == Service.REFUND and refund.status == Status.SENT_BACK and refund.submitted_by_id == user.pk
 
 
 def resubmit(refund, data, *, user, request=None):
-    """The booker's changes after Internal Control sent it back: checked again,
-    then it starts over at the first approval."""
+    """The booker's changes after it was sent back: checked again, then it
+    starts over at the head of Operations' review (2026-12-18)."""
     from .services import (
-        _audit, _check_evidence, changes_between, check_files, notify, recheck_files, save_extra_files, snapshot,
+        _audit, _check_evidence, changes_between, check_files, notify, recheck_files, save_approval_files,
+        save_extra_files, snapshot,
     )
 
     with transaction.atomic():
@@ -473,7 +539,7 @@ def resubmit(refund, data, *, user, request=None):
         if refund.submitted_by_id != user.pk:
             raise PermissionDenied('Only the person who made this refund request can change it.')
         if not can_change(user, refund):
-            raise Conflict('A refund can be changed only after Internal Control sends it back.')
+            raise Conflict('A refund can be changed only after it is sent back.')
         if data.get('client_token'):
             refund.change_token = data['client_token']
             refund.save(update_fields=['change_token'])
@@ -482,20 +548,23 @@ def resubmit(refund, data, *, user, request=None):
         _recheck(original, data, editing=refund)
         before = snapshot(_fresh(refund))
         evidence, extras = check_files(
-            data['evidence'], data.get('extra_evidence'), lambda item: _check_evidence(item, user, refund),
+            data.get('evidence'), data.get('extra_evidence'), lambda item: _check_evidence(item, user, refund),
         )
-        recheck_files([evidence, *(extras or [])], user=user, own=refund)
+        approval = check_approval_files(data['client_approval_files'], user, own=refund)
+        recheck_files([evidence, *(extras or []), *approval], user=user, own=refund)
+        if evidence is None:
+            # A credit client's refund may go without payment evidence (2026-12-21).
+            extras = []
         save_extra_files(refund, EvidenceFile.Kind.EVIDENCE, extras)
-        if evidence['object_key'] != refund.evidence_key:
-            refund.evidence_key = evidence['object_key']
-            refund.evidence_name = evidence['file_name'][:255]
-            refund.evidence_type = evidence['content_type']
-            refund.evidence_size = evidence['size']
+        save_approval_files(refund, approval)
+        if (evidence or {}).get('object_key', '') != refund.evidence_key:
+            for field, value in _evidence_fields(evidence).items():
+                setattr(refund, field, value)
         for field, value in _request_fields(data).items():
             setattr(refund, field, value)
         refund.title = _title(original, data['naira_amount'])
         refund.status = Status.PENDING_APPROVAL
-        refund.approval_stage = Stage.FIRST
+        refund.approval_stage = Stage.REVIEW
         refund.closed_reason = ''
         refund.save()
         for field, value in _detail_fields(data).items():
@@ -505,12 +574,38 @@ def resubmit(refund, data, *, user, request=None):
         RequestEvent.objects.create(request=refund, actor=user, action=RequestEvent.Action.RESUBMITTED, changes=changes)
         RequestEvent.objects.create(
             request=refund, actor=user, action=RequestEvent.Action.SENT_FOR_APPROVAL,
-            note='Changed after Internal Control sent it back: it starts again at the first approval.',
+            note="Changed after it was sent back: it starts again at the head of Operations' review.",
         )
         _audit(refund, AuditAction.SERVICE_REQUEST_RESUBMITTED, request, user, changes=changes,
                **_audit_extra(refund, original))
         notify(refund, 'refund_resubmitted', actor=user)
         return refund
+
+
+def _evidence_fields(evidence):
+    """The payment evidence's first file on the request's own columns (none: blank)."""
+    if not evidence:
+        return {'evidence_key': '', 'evidence_name': '', 'evidence_type': '', 'evidence_size': None}
+    return {
+        'evidence_key': evidence['object_key'], 'evidence_name': evidence['file_name'][:255],
+        'evidence_type': evidence['content_type'], 'evidence_size': evidence['size'],
+    }
+
+
+def check_approval_files(files, user, own=None):
+    """The client approval document's files, each checked as payment evidence
+    is (this user's upload, not used elsewhere, an image or PDF of at most 5 MB);
+    problems are reported on `client_approval_files`."""
+    from .services import _check_evidence, check_files
+
+    if not files:
+        return []
+    try:
+        first, rest = check_files(files[0], files[1:], lambda item: _check_evidence(item, user, own))
+    except ValidationError as exc:
+        detail = exc.detail.get('evidence', exc.detail) if isinstance(exc.detail, dict) else exc.detail
+        raise ValidationError({'client_approval_files': _messages(detail)})
+    return [first, *rest]
 
 
 def _fresh(refund):
@@ -737,6 +832,7 @@ def recipients(refund, event):
         return set(access.users_for(Service.REFUND, *purposes))
 
     submitter = {refund.submitted_by}
+    reviewers = people(Audience.Purpose.REVIEW)
     first = people(Audience.Purpose.FIRST_APPROVAL)
     control = people(Audience.Purpose.RECOMMEND)
     final = people(Audience.Purpose.FINAL_APPROVAL)
@@ -747,8 +843,15 @@ def recipients(refund, event):
     )
     recommended = (Stage.RECOMMEND, 'approved') in decisions
 
-    if event in ('refund_submitted', 'refund_resubmitted'):
-        chosen = first | (control if event == 'refund_resubmitted' else set())
+    if event == 'refund_submitted':
+        # The head of Operations reviews it first (2026-12-18); the first approvers hear of it.
+        chosen = reviewers | first
+    elif event == 'refund_resubmitted':
+        chosen = reviewers | first | control
+    elif event == 'review_passed':
+        chosen = first | submitter
+    elif event in ('sent_back', 'change_sent_back'):
+        chosen = submitter
     elif event == 'refund_first_approved':
         chosen = control | submitter
     elif event == 'refund_recommended':
@@ -772,10 +875,13 @@ def messages(refund, actor_name, note):
     amount = label(refund.foreign_selling_price if refund.foreign_selling_price is not None else refund.selling_price,
                    refund.pricing_currency)
     return {
-        'refund_submitted': f'{actor_name} asks to refund {amount} of {original} ({refund.reference}). It needs your approval.',
+        'refund_submitted': (
+            f'{actor_name} asks to refund {amount} of {original} ({refund.reference}). '
+            'The head of Operations reviews it, then it needs approval.'
+        ),
         'refund_resubmitted': (
-            f'{actor_name} changed refund {refund.reference} of {original} after Internal Control sent it back. '
-            'It needs the first approval again.'
+            f'{actor_name} changed refund {refund.reference} of {original} after it was sent back. '
+            'The head of Operations reviews it again before the approvals.'
         ),
         'refund_first_approved': (
             f'{actor_name} gave the first approval to refund {refund.reference} ({amount} of {original}). '

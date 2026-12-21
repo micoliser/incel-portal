@@ -32,6 +32,7 @@ import {
   type ExportChoice,
   type ExportChoices,
   type ExportPreset,
+  type ExportScope,
 } from "@/lib/api/service-requests";
 import { extractApiErrorMessage } from "@/lib/api-errors";
 import { cn } from "@/lib/utils";
@@ -43,18 +44,22 @@ type Props = {
   day: string;
   /** Today in Lagos (YYYY-MM-DD): the last day that can be exported. */
   today: string;
+  /** The reviewed transactions, or every request submitted in the days. */
+  scope?: ExportScope;
 };
 
 const NO_PRESET = "none";
 
 /**
- * Downloads the reviewed transactions of one day, or of up to a year, as an
- * .xlsx file: every sheet and field, or only the ones chosen (and saved as a
+ * Downloads the reviewed transactions (or, with `scope="all"`, every request
+ * submitted) of one day, or of up to a year, as an .xlsx file: every sheet and field, or only the ones chosen (and saved as a
  * named preset for the team).
  */
-export function ExportDialog({ open, onOpenChange, day, today }: Props) {
+export function ExportDialog({ open, onOpenChange, day, today, scope = "reviewed" }: Props) {
   const [start, setStart] = useState(day);
   const [end, setEnd] = useState(day);
+  // Everything from the first day with data to today, past the one-year limit.
+  const [allTime, setAllTime] = useState(false);
   const [errors, setErrors] = useState<{ start?: string; end?: string; sheets?: string }>({});
   const [busy, setBusy] = useState(false);
 
@@ -72,6 +77,7 @@ export function ExportDialog({ open, onOpenChange, day, today }: Props) {
     if (open) {
       setStart(day);
       setEnd(day);
+      setAllTime(false);
       setErrors({});
       setMode("all");
       setPresetId(NO_PRESET);
@@ -85,7 +91,7 @@ export function ExportDialog({ open, onOpenChange, day, today }: Props) {
     if (!open || mode !== "choose" || choices) return;
     let cancelled = false;
     setLoadError(null);
-    Promise.all([fetchExportChoices(), fetchExportPresets()])
+    Promise.all([fetchExportChoices(scope), fetchExportPresets()])
       .then(([loaded, saved]) => {
         if (cancelled) return;
         setChoices(loaded);
@@ -98,7 +104,7 @@ export function ExportDialog({ open, onOpenChange, day, today }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [open, mode, choices]);
+  }, [open, mode, choices, scope]);
 
   const preset = presets.find((item) => String(item.id) === presetId) ?? null;
   const presetChanged = Boolean(preset && choices && !sameChoice(presetChoice(preset, choices), choice));
@@ -190,14 +196,17 @@ export function ExportDialog({ open, onOpenChange, day, today }: Props) {
 
   async function download(event: React.FormEvent) {
     event.preventDefault();
-    const problems: typeof errors = checkExportRange(start, end, today);
+    const problems: typeof errors = allTime ? {} : checkExportRange(start, end, today);
     if (mode === "choose" && choices && choice.sheets.length === 0) problems.sheets = "Choose at least one sheet.";
     setErrors(problems);
     if (Object.keys(problems).length) return;
     if (mode === "choose" && !choices) return;
     setBusy(true);
     try {
-      const file = mode === "all" ? await exportTransactions(start, end) : await exportChosen(start, end, choice);
+      const file =
+        mode === "all"
+          ? await exportTransactions(start, allTime ? today : end, allTime, scope)
+          : await exportChosen(start, allTime ? today : end, choice, allTime, scope);
       const url = URL.createObjectURL(file.blob);
       const link = document.createElement("a");
       link.href = url;
@@ -221,6 +230,7 @@ export function ExportDialog({ open, onOpenChange, day, today }: Props) {
         type="date"
         value={value}
         max={today}
+        disabled={allTime}
         onChange={(event) => {
           set(event.target.value);
           setErrors((current) => ({ ...current, start: undefined, end: undefined }));
@@ -242,16 +252,31 @@ export function ExportDialog({ open, onOpenChange, day, today }: Props) {
       <DialogContent className={cn(mode === "choose" && "max-w-3xl")}>
         <form onSubmit={download} noValidate className="min-w-0">
           <DialogHeader>
-            <DialogTitle>Export transactions</DialogTitle>
+            <DialogTitle>{scope === "own" ? "Export my clients' requests" : scope === "all" ? "Export all requests" : "Export transactions"}</DialogTitle>
             <DialogDescription>
-              An Excel file of the reviewed transactions of one day, or of up to a year. Transactions
-              not reviewed yet are left out. The export is recorded with your name.
+              {scope === "own"
+                ? "An Excel file of your clients' requests submitted on one day, over up to a year, or of all time, whatever their status, with your clients' details and repayments. Its totals count only the transactions that went through. The export is recorded with your name."
+                : scope === "all"
+                ? "An Excel file of every request submitted on one day, over up to a year, or of all time, whatever its status, with who each one is waiting for. Its totals count only the transactions that went through. The export is recorded with your name."
+                : "An Excel file of the reviewed transactions of one day, of up to a year, or of all time. Transactions not reviewed yet are left out. The export is recorded with your name."}
             </DialogDescription>
           </DialogHeader>
           <div className="mt-5 grid gap-4 sm:grid-cols-2">
             {dateField("start", "From", start, setStart)}
             {dateField("end", "To", end, setEnd)}
           </div>
+          <label className="mt-3 flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={allTime}
+              onChange={(event) => {
+                setAllTime(event.target.checked);
+                setErrors((current) => ({ ...current, start: undefined, end: undefined }));
+              }}
+              className="size-4 shrink-0 accent-[#0d47a1]"
+            />
+            All time
+          </label>
 
           <fieldset className="mt-5">
             <legend className="mb-2 text-sm font-medium">What to include</legend>

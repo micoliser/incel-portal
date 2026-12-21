@@ -52,7 +52,7 @@ COLUMNS = [
     ('contact_person', 'Contact Person', True),
     ('phone', 'Phone', True),
     ('email', 'Email', True),
-    ('address', 'Address', False),
+    ('address', 'Address', True),  # required for credit clients since 2026-12-18
     ('credit_limit', 'Credit Limit', True),
     ('credit_days', 'Credit Days', True),
     ('credit_utilization', 'Credit Utilization', False),
@@ -139,6 +139,7 @@ CREDIT = Kind(
         'contact_person': 'At most 150 characters.',
         'phone': '7 to 15 digits; +, spaces, hyphens and brackets allowed.',
         'email': 'A valid email address.',
+        'address': 'Required. At most 500 characters.',
         'credit_limit': 'An amount above 0, at most 2 decimal places. No currency symbol.',
         'credit_days': 'A whole number of days, 0 or more.',
         'credit_utilization': 'Amount already used, 0 or more. Left out: 0 for new clients.',
@@ -153,6 +154,7 @@ CASH = Kind(
         'contact_person': 'Optional. At most 150 characters.',
         'phone': 'Optional. 7 to 15 digits; +, spaces, hyphens and brackets allowed.',
         'email': 'Optional. A valid email address.',
+        'address': 'Optional. At most 500 characters.',
     },
 )
 

@@ -16,16 +16,24 @@ User = get_user_model()
 BASE = '/api/v1/clients'
 
 
-CONTACT_HEADERS = ['Contact Person', 'Phone', 'Email']
-CONTACT_VALUES = ['Ada Obi', '+234 803 123 4567', 'ada@example.com']
-CONTACT = {'contact_person': 'Ada Obi', 'phone': '+234 803 123 4567', 'email': 'ada@example.com'}
+CONTACT_HEADERS = ['Contact Person', 'Phone', 'Email', 'Address']
+CONTACT_VALUES = ['Ada Obi', '+234 803 123 4567', 'ada@example.com', '1 Marina, Lagos']
+CONTACT = {
+    'contact_person': 'Ada Obi', 'phone': '+234 803 123 4567', 'email': 'ada@example.com', 'address': '1 Marina, Lagos',
+}
 
 
 def with_contacts(rows):
-    """Contact person, phone and email are required; most tests are about other
-    columns, so they are added here unless the header already has them."""
-    if not rows or any(str(cell).strip().lower() == 'email' for cell in rows[0]):
+    """Contact person, phone, email and (since 2026-12-18) address are required;
+    most tests are about other columns, so they are added here unless the header
+    already has them (an address alone is added when only it is missing)."""
+    if not rows:
         return rows
+    header = [str(cell).strip().lower() for cell in rows[0]]
+    if 'email' in header:
+        if 'address' in header:
+            return rows
+        return [rows[0] + ['Address']] + [row + ['1 Marina, Lagos'] for row in rows[1:]]
     return [rows[0] + CONTACT_HEADERS] + [row + CONTACT_VALUES for row in rows[1:]]
 
 
@@ -93,7 +101,7 @@ class ClientTestBase(BaseAPITestCase):
     def make_client(self, **overrides):
         data = {
             'name': 'Acme Travels', 'tin': '12345678-0001', 'credit_limit': Decimal('1000000.00'),
-            'credit_days': 30,
+            'credit_days': 30, 'address': '1 Marina, Lagos',
         }
         data.update(overrides)
         return CreditClient.objects.create(**data)
@@ -156,7 +164,7 @@ class FormTests(ClientTestBase):
         response = self.client.post(BASE, {
             'name': '  Blue   Sky Ltd ', 'tin': '1234 5678', 'credit_limit': '1,500,000.50', 'credit_days': '30',
             'credit_utilization': '500000', 'currency': 'usd', 'email': 'Accounts@BlueSky.com', 'phone': '+234 803 123 4567',
-            'contact_person': 'Bola Ade',
+            'contact_person': 'Bola Ade', 'address': '1 Marina, Lagos',
         })
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data['name'], 'Blue Sky Ltd')
@@ -172,7 +180,7 @@ class FormTests(ClientTestBase):
     def test_contact_person_phone_and_email_are_required(self):
         response = self.client.post(BASE, {'name': 'X', 'tin': '12345678', 'credit_limit': '10', 'credit_days': 1})
         details = response.data['error']['details']
-        self.assertEqual(set(details), {'contact_person', 'phone', 'email'})
+        self.assertEqual(set(details), {'contact_person', 'phone', 'email', 'address'})
         response = self.client.post(BASE, {
             'name': 'X', 'tin': '12345678', 'credit_limit': '10', 'credit_days': 1,
             'contact_person': '', 'phone': '', 'email': '',
@@ -379,8 +387,8 @@ class ImportTests(ClientTestBase):
 
     def test_csv_and_bad_files(self):
         data = self.preview(csv_file(
-            'name,tin,credit limit,credit days,contact person,phone,email\n'
-            'A Co,12345678,"1,000.50",30,Ada,08031234567,ada@example.com\n'
+            'name,tin,credit limit,credit days,contact person,phone,email,address\n'
+            'A Co,12345678,"1,000.50",30,Ada,08031234567,ada@example.com,Lagos\n'
         )).data
         self.assertTrue(data['can_import'])
         self.assertEqual(data['rows'][0]['values']['credit_limit'], '1000.50')

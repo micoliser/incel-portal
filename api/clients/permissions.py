@@ -6,6 +6,9 @@ Rights come from organization records, not from names or codes:
   "supervisor_views": only the unit's supervisor views, members get nothing);
 - a department's `manager_views_credit_clients` lets its line manager view;
 - global access (ED, MD and superusers) can always view; superusers can also manage.
+
+Salespeople with none of these rights open their own clients only, read only
+(2026-12-21): the ones that name them as the relationship manager.
 """
 
 from rest_framework.permissions import BasePermission
@@ -68,6 +71,23 @@ def can_view_clients(user):
     return client_rights(user)['view']
 
 
+def is_salesperson(user):
+    """Whether the user can be a relationship manager, so has clients of their own."""
+    from service_requests import access
+
+    return access.is_salesperson(user)
+
+
+class CanOpenClients(BasePermission):
+    """Viewers may read; salespeople may read their own clients (the view leaves
+    out the rest); only managers may write."""
+
+    def has_permission(self, request, _view):
+        if request.method in ('GET', 'HEAD', 'OPTIONS'):
+            return can_view_clients(request.user) or is_salesperson(request.user)
+        return can_manage_clients(request.user)
+
+
 class CanViewOrManageClients(BasePermission):
     """Viewers may read; only managers may write."""
 
@@ -102,12 +122,12 @@ def can_search_cash_clients(user):
     return can_view_cash_clients(user) or access.can_submit(user)
 
 
-class CanViewOrManageCashClients(BasePermission):
-    """Viewers (and submitters, to pick one) may read; only managers may write."""
+class CanOpenCashClients(BasePermission):
+    """As `CanOpenClients`, for cash clients; submitters read them all."""
 
     def has_permission(self, request, _view):
         if request.method in ('GET', 'HEAD', 'OPTIONS'):
-            return can_search_cash_clients(request.user)
+            return can_search_cash_clients(request.user) or is_salesperson(request.user)
         return can_manage_cash_clients(request.user)
 
 

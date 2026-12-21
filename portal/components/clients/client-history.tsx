@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { ClipboardList, FileSpreadsheet, History, Loader2, Pencil, PlusCircle } from "lucide-react";
+import { Banknote, ClipboardList, FileSpreadsheet, History, Loader2, Pencil, PlusCircle, Undo2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -23,9 +23,62 @@ function changeValue(field: string, value: string, currency: string) {
   return value;
 }
 
+const REQUEST_VERBS: Record<string, string> = {
+  submitted: "submitted",
+  approved: "approved",
+  cancelled: "cancelled",
+  voided: "voided",
+};
+
 /**
- * A client's changes, newest first: who added, edited or imported it and the
- * old and new values. `reloadKey` starts again from the first page.
+ * A balance change a request made, with the request as the subject and the
+ * person named for what they did to the request ("Credit charged for
+ * TKT-2026-00039, submitted by Mercy Akawo"), not as if they set the balance.
+ * Worked out from the note the API stores, so older entries read the same way.
+ */
+function describeRequestChange(entry: ClientChange, who: string) {
+  const [before, after] = entry.changes.credit_utilization ?? ["0", "0"];
+  const lead =
+    Number(after) > Number(before)
+      ? "Credit charged for"
+      : Number(after) < Number(before)
+        ? "Credit given back for"
+        : "Credit balance moved by";
+  const note = entry.note ?? "";
+  // A give-back larger than what the client owed stops at 0 (see _move_utilization).
+  const shortfall = /: gave back .* so it was set to 0\.00$/.test(note)
+    ? " It gave back more than the client owed, so what it owes stopped at 0."
+    : "";
+  let reference = "";
+  let extra = "";
+  let action = "";
+  let match: RegExpMatchArray | null;
+  if ((match = note.match(/^(\S+): credit note for (\S+)/))) {
+    [reference, extra, action] = [match[1], ` (credit note for ${match[2]})`, `approved by ${who}`];
+  } else if ((match = note.match(/^(\S+) changed:/))) {
+    [reference, action] = [match[1], `after a change saved by ${who}`];
+  } else if ((match = note.match(/^(\S+) (submitted|approved|cancelled|voided)\b/))) {
+    [reference, action] = [match[1], `${REQUEST_VERBS[match[2]]} by ${who}`];
+  }
+  if (!reference) {
+    return (
+      <>
+        {lead.replace(/ (for|by)$/, "")}: {note} <span className="text-muted-foreground">({who})</span>
+      </>
+    );
+  }
+  return (
+    <>
+      {lead} <span className="font-medium">{reference}</span>
+      {extra}, {action}.{shortfall}
+    </>
+  );
+}
+
+/**
+ * A client's activity, newest first: who added, edited or imported it, the
+ * balance changes its requests made, repayments and reversals, with the old
+ * and new values. `reloadKey` starts again from the first page.
  */
 export function ClientHistory({
   load,
@@ -75,7 +128,7 @@ export function ClientHistory({
     <Card className="gap-0 rounded-xl border border-border bg-card p-5 shadow-xs">
       <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
         <History className="size-4 text-muted-foreground" aria-hidden="true" />
-        History
+        Activity
       </h2>
       {loading && history.length === 0 ? (
         <div className="mt-4 space-y-3">
@@ -83,7 +136,7 @@ export function ClientHistory({
           <Skeleton className="h-12" />
         </div>
       ) : history.length === 0 ? (
-        <p className="mt-4 text-sm text-muted-foreground">No changes recorded.</p>
+        <p className="mt-4 text-sm text-muted-foreground">No activity recorded.</p>
       ) : (
         <ol className="mt-4 space-y-4">
           {history.map((entry) => {
@@ -94,18 +147,26 @@ export function ClientHistory({
                   ? PlusCircle
                   : entry.source === "request"
                     ? ClipboardList
-                    : Pencil;
+                    : entry.source === "repayment"
+                      ? Banknote
+                      : entry.source === "reversal"
+                        ? Undo2
+                        : Pencil;
             const who = entry.changed_by?.full_name ?? "Someone";
-            const what =
+            const what: React.ReactNode =
               entry.source === "created"
                 ? "added this client"
                 : entry.source === "imported"
                   ? Object.keys(entry.changes).length
                     ? `updated it from ${entry.file_name ?? "an import"}`
                     : `imported it from ${entry.file_name ?? "a spreadsheet"}`
-                  : entry.source === "request"
-                    ? `changed its balance: ${entry.note}`
-                    : "edited it";
+                  : entry.source === "repayment"
+                    ? // "Repayment of USD 3,000.00, paid 18 Dec 2026"
+                      `recorded a repayment of ${entry.note.replace(/^Repayment of /, "")}`
+                    : entry.source === "reversal"
+                      ? // "Repayment of NGN 250,000.00 reversed: why"
+                        `reversed the repayment of ${entry.note.replace(/^Repayment of (.+?) reversed: /, "$1. Why: ")}`
+                      : "edited it";
             return (
               <li key={entry.id} className="flex gap-3">
                 <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
@@ -113,7 +174,13 @@ export function ClientHistory({
                 </span>
                 <div className="min-w-0 flex-1">
                   <p className="text-sm text-foreground">
-                    <span className="font-medium">{who}</span> {what}
+                    {entry.source === "request" ? (
+                      describeRequestChange(entry, who)
+                    ) : (
+                      <>
+                        <span className="font-medium">{who}</span> {what}
+                      </>
+                    )}
                     <span className="text-muted-foreground"> · {formatWhen(entry.created_at)}</span>
                   </p>
                   {Object.keys(entry.changes).length ? (
@@ -136,7 +203,7 @@ export function ClientHistory({
       {more ? (
         <Button variant="ghost" size="sm" className="mt-4" disabled={loading} onClick={() => setPage((current) => current + 1)}>
           {loading ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : null}
-          Show older changes
+          Show older activity
         </Button>
       ) : null}
     </Card>

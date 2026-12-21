@@ -62,14 +62,14 @@ class WhoExportsTests(ExportTestBase):
         self.as_user(self.controller)
         self.assertTrue(self.client.get('/api/v1/me').data['can_see_review'])
 
-    def test_an_exporter_alone_sees_reviewed_requests_only(self):
+    def test_an_exporter_alone_sees_every_request_of_its_services(self):
+        # 2026-12-21: whoever exports can export every request, so sees them all.
         Audience.objects.filter(unit=self.tic).exclude(purpose='export').delete()
         waiting = self.post('tickets', self.ticket(), user=self.agent).data
         done = self.reviewed(self.ticket(pnr='XY12345', evidence=self.evidence(key='b.pdf')))
         self.as_user(self.controller)
         ids = {row['id'] for row in self.client.get(BASE).data['results']}
-        self.assertEqual(ids, {done['id']})
-        self.assertNotIn(waiting['id'], ids)
+        self.assertEqual(ids, {done['id'], waiting['id']})
 
 
 class RangeTests(ExportTestBase):
@@ -129,7 +129,7 @@ class ContentTests(ExportTestBase):
         workbook = self.workbook(self.export(start=str(TODAY)))
         self.assertEqual(workbook.sheetnames, [
             'Tickets', 'Visas', 'Hotels', 'Other services', 'Travel packages',
-            'People', 'Summary', 'Voided', 'Later payments', 'Refunds',
+            'People', 'Summary', 'Voided', 'Later payments', 'Refunds', 'Credit clients', 'Cash clients', 'Repayments',
         ])
 
         # The package's flight is on Tickets too, under the package's reference.

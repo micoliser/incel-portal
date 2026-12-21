@@ -6,7 +6,9 @@ import { useParams } from "next/navigation";
 import { ArrowLeft, Pencil } from "lucide-react";
 
 import { CashClientFormDialog } from "@/components/clients/cash-client-form-dialog";
+import { ClientFigures } from "@/components/clients/client-figures";
 import { ClientHistory, formatWhen } from "@/components/clients/client-history";
+import { ClientTransactions } from "@/components/clients/client-transactions";
 import { personName } from "@/components/clients/staff-picker";
 import { PageErrorCard } from "@/components/page-error-card";
 import { Badge } from "@/components/ui/badge";
@@ -125,7 +127,11 @@ export default function CashClientDetailPage() {
         </dl>
       </Card>
 
+      <ClientFigures id={client.id} kind="cash" reloadKey={reloadKey} />
+
       <ClientHistory load={loadHistory} reloadKey={reloadKey} />
+
+      <ClientTransactions id={client.id} kind="cash" />
 
       <CashClientFormDialog
         open={editOpen}

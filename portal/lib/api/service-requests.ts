@@ -64,8 +64,8 @@ export type ServiceRequestSummary = {
   reference: string;
   title: string;
   status: RequestStatus;
-  /** Refunds pass Internal Control ("recommend") between the two approvals. */
-  approval_stage: "" | "first" | "recommend" | "final";
+  /** The head of Operations reviews first ("review", 2026-12-18); refunds pass Internal Control ("recommend") between the two approvals. */
+  approval_stage: "" | "review" | "first" | "recommend" | "final";
   payment_type: PaymentType;
   party_type: PartyType;
   client_name: string;
@@ -93,6 +93,8 @@ export type ServiceRequestSummary = {
   refund_status: RefundStatus;
   /** A refund: the transaction it refunds. */
   refund_of: { id: string; reference: string } | null;
+  /** YYYY-MM-DD: cash still owed, the day the client said it would pay the rest. */
+  pay_by: string | null;
 };
 
 export type RefundStatus = "" | "partly_refunded" | "refunded";
@@ -127,12 +129,15 @@ export type RefundDetails = {
   };
   payee_name: string;
   payment_purpose: string;
-  /** Typed in the refund's currency. */
+  /** Typed in the refund's currency. Required since 2026-12-21 (null on some older refunds). */
   vendor_refund: string | null;
+  /** No longer asked (2026-12-21): set on older refunds only. */
   cancellation_charge: string | null;
   service_charge: string | null;
   reason: string;
   client_approval: boolean;
+  /** The client approval document's files, in order (2026-12-21; empty on older refunds). */
+  client_approval_files: Evidence[];
   method: RefundMethod;
   bank_name: string;
   account_number: string;
@@ -193,19 +198,20 @@ export type RefundPayload = {
   original_id: string;
   payee_name: string;
   payment_purpose: string;
-  /** In the refund's currency, as typed. */
-  amount: string;
+  /** In the refund's currency: the airline / vendor refund less the service charge (checked by the server). */
+  amount: string | null;
   vendor_refund: string | null;
-  cancellation_charge: string | null;
   service_charge: string | null;
   reason: string;
   client_approval: boolean | null;
+  /** The client approval document (up to 5 files), required. */
+  client_approval_files: Evidence[];
   /** Credit clients choose; cash is always a transfer. */
   method: RefundMethod | "";
   bank_name: string;
   account_number: string;
   account_name: string;
-  /** The first supporting document; `evidence_files` has every one (up to 5). */
+  /** The first payment evidence file (proof the client paid; required for cash only); `evidence_files` has every one (up to 5). */
   evidence: Evidence | null;
   evidence_files?: Evidence[];
   check_only?: boolean;
@@ -380,7 +386,7 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
   payment_rate: string | null;
   foreign_amount_paid: string | null;
   evidence: Evidence | null;
-  /** Every payment evidence file (a refund: supporting document), in order; the first is `evidence`. */
+  /** Every payment evidence file, in order; the first is `evidence`. */
   evidence_files: Evidence[];
   credit: {
     currency: string;
@@ -393,7 +399,7 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
   decisions: {
     id: string;
     /** "recommend": Internal Control's check of a refund ("approved" there means recommended). */
-    stage: "first" | "recommend" | "final";
+    stage: "review" | "first" | "recommend" | "final";
     decision: "approved" | "rejected" | "sent_back";
     decided_by: UserSummary;
     reason: string;
@@ -453,6 +459,8 @@ export type RequestEvent = {
   action:
     | "submitted"
     | "sent_for_approval"
+    /** The head of Operations reviewed it before the approvals and sent it on (comment in the note, 2026-12-18). */
+    | "review_passed"
     | "first_approved"
     | "approved"
     | "rejected"
@@ -484,6 +492,8 @@ export type RequestEvent = {
     | "refund_approved";
   /** A resubmission's changes: [label, old, new] as text. */
   changes: [string, string, string][] | null;
+  /** A comment marked urgent (emailed as well). */
+  urgent?: boolean;
   actor: UserSummary | null;
   note: string;
   created_at: string;
@@ -548,6 +558,8 @@ export type RequestPayload = {
   amount_paid?: string | null;
   /** Cash received below the selling price: why. */
   part_payment_reason?: string;
+  /** ...and the day the client will pay the rest (YYYY-MM-DD, today or later). */
+  pay_by?: string | null;
   payment_currency?: string;
   payment_rate?: string | null;
   evidence?: Evidence | null;
@@ -595,8 +607,15 @@ export async function checkRequest(service: ServiceKind, payload: RequestPayload
   return response.data;
 }
 
-export async function approveRequest(id: string) {
-  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/approve`, {});
+/** Approve, or at the head of Operations' review send on for approval; `comment` is optional. */
+export async function approveRequest(id: string, comment = "") {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/approve`, { comment });
+  return response.data;
+}
+
+/** Back to the submitter for changes: from the head of Operations' review, an approval or Internal Control's check. */
+export async function sendBackRequest(id: string, reason: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/send-back`, { reason });
   return response.data;
 }
 
@@ -663,23 +682,40 @@ export function checkExportRange(start: string, end: string, today: string): { s
   return {};
 }
 
+/** The reviewed transactions (Daily review page), every request submitted in the days (Requests page), or a salesperson's own clients' requests. */
+export type ExportScope = "reviewed" | "all" | "own";
+
+const EXPORT_NAMES: Record<ExportScope, string> = {
+  reviewed: "service-requests",
+  all: "all-service-requests",
+  own: "my-clients-requests",
+};
+const exportName = (scope: ExportScope) => EXPORT_NAMES[scope];
+/** What the API is asked for: it works out by itself that a salesperson gets only their own clients. */
+const askedScope = (scope: ExportScope) => (scope === "own" ? "all" : scope);
+
 /** The export's file name, as the API names it (its header is not readable across origins). */
-export function exportFileName(start: string, end: string) {
+export function exportFileName(start: string, end: string, scope: ExportScope = "reviewed") {
   const last = end || start;
-  return last === start ? `service-requests-${start}.xlsx` : `service-requests-${start}-to-${last}.xlsx`;
+  return last === start ? `${exportName(scope)}-${start}.xlsx` : `${exportName(scope)}-${start}-to-${last}.xlsx`;
+}
+
+/** "All time" (2026-12-18): from the first day with anything to export, to `today`. */
+export function allTimeFileName(today: string, scope: ExportScope = "reviewed") {
+  return `${exportName(scope)}-all-time-to-${today}.xlsx`;
 }
 
 /**
- * The reviewed transactions of the days as an .xlsx file, and its name. Errors
+ * The export of the days as an .xlsx file, and its name. Errors
  * come back as a Blob; they are read as JSON so the usual messages apply.
  */
-export async function exportTransactions(start: string, end: string) {
+export async function exportTransactions(start: string, end: string, allTime = false, scope: ExportScope = "reviewed") {
   try {
     const response = await apiClient.get<Blob>("/service-requests/export", {
-      params: { start, end: end || start },
+      params: { ...(allTime ? { all_time: "true" } : { start, end: end || start }), scope: askedScope(scope) },
       responseType: "blob",
     });
-    return { blob: response.data, name: exportFileName(start, end) };
+    return { blob: response.data, name: allTime ? allTimeFileName(end, scope) : exportFileName(start, end, scope) };
   } catch (error) {
     throw await readBlobError(error);
   }
@@ -731,8 +767,8 @@ export type ExportPreset = {
 
 export type ExportChoice = { sheets: string[]; fields: string[] };
 
-export async function fetchExportChoices() {
-  const response = await apiClient.get<ExportChoices>("/service-requests/export/choices");
+export async function fetchExportChoices(scope: ExportScope = "reviewed") {
+  const response = await apiClient.get<ExportChoices>("/service-requests/export/choices", { params: { scope: askedScope(scope) } });
   return response.data;
 }
 
@@ -793,14 +829,21 @@ export function sameChoice(a: ExportChoice, b: ExportChoice) {
 }
 
 /** The export with only the chosen sheets and fields (Reference is always kept). */
-export async function exportChosen(start: string, end: string, choice: ExportChoice) {
+export async function exportChosen(
+  start: string,
+  end: string,
+  choice: ExportChoice,
+  allTime = false,
+  scope: ExportScope = "reviewed",
+) {
   try {
+    const range = allTime ? { all_time: true } : { start, end: end || start };
     const response = await apiClient.post<Blob>(
       "/service-requests/export/custom",
-      { start, end: end || start, sheets: choice.sheets, fields: choice.fields },
+      { ...range, scope: askedScope(scope), sheets: choice.sheets, fields: choice.fields },
       { responseType: "blob" },
     );
-    return { blob: response.data, name: exportFileName(start, end) };
+    return { blob: response.data, name: allTime ? allTimeFileName(end, scope) : exportFileName(start, end, scope) };
   } catch (error) {
     throw await readBlobError(error);
   }
@@ -845,6 +888,8 @@ export type PaymentPayload = {
   rate: string | null;
   evidence: Evidence | null;
   evidence_files?: Evidence[];
+  /** The new day the client will pay, when this payment still leaves something owed. */
+  pay_by?: string | null;
   check_only?: boolean;
   /** One per payment form, so a retry after a lost response finds the payment it saved. */
   client_token?: string;
@@ -868,7 +913,7 @@ export async function fetchRefundInfo(id: string, editing?: string) {
   return response.data;
 }
 
-/** Checks the refund form without saving it (before the supporting document is uploaded). */
+/** Checks the refund form without saving it (before its files are uploaded). */
 export async function checkRefund(payload: RefundPayload, editing?: string) {
   const path = editing ? `/service-requests/${editing}/resubmit` : "/service-requests/refunds";
   const response = await apiClient.post<{ ok: true } | ServiceRequestDetail>(path, { ...payload, check_only: true });
@@ -907,17 +952,18 @@ export async function payOutRefund(id: string, files: Evidence[]) {
 /** Comments go in the request's history. At most 2,000 characters. */
 export const MAX_COMMENT = 2000;
 
-export async function addComment(id: string, text: string) {
-  const response = await apiClient.post<RequestEvent>(`/service-requests/${id}/comments`, { text });
+/** An urgent comment is also emailed to everyone involved (group mailboxes for Internal Control, Accounts and Operations). */
+export async function addComment(id: string, text: string, urgent = false) {
+  const response = await apiClient.post<RequestEvent>(`/service-requests/${id}/comments`, { text, urgent });
   return response.data;
 }
 
-/** A short-lived link to the payment evidence (a refund's supporting document), to a later
- *  payment's when `payment` is given, or to a refund transfer's proof when it is "payout".
- *  `file` picks one of several, from 1. */
+/** A short-lived link to the payment evidence, to a later payment's when `payment` is given,
+ *  to a refund transfer's proof when it is "payout", or to a refund's client approval document
+ *  when it is "approval". `file` picks one of several, from 1. */
 export async function evidenceLink(id: string, payment?: string, file = 1) {
   const params = {
-    ...(payment === "payout" ? { payout: "true" } : payment ? { payment } : {}),
+    ...(payment === "payout" ? { payout: "true" } : payment === "approval" ? { approval: "true" } : payment ? { payment } : {}),
     ...(file > 1 ? { file } : {}),
   };
   const response = await apiClient.get<{ url: string }>(`/service-requests/${id}/evidence`, { params });
@@ -1066,4 +1112,26 @@ export function rateWarning(currency: string, typed: string, rates: LastRates): 
   const shown = previous.toLocaleString("en-NG", { maximumFractionDigits: 6 });
   const day = new Date(last.at).toLocaleDateString("en-NG", { day: "numeric", month: "short", year: "numeric" });
   return `The last ${currency} rate used was ₦${shown} (${day}). Check this rate before you go on.`;
+}
+
+/** "18 Dec 2026": the day the client said it would pay the rest. */
+export function formatPayBy(date: string) {
+  return new Date(`${date}T00:00:00`).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+}
+
+/** Today in Lagos (YYYY-MM-DD), the day the server counts in. */
+export function lagosToday() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Lagos" }).format(new Date());
+}
+
+/**
+ * Where a cash part payment stands against the day the client said it would pay (2026-12-18):
+ * "overdue" (still owed, past it), "due" (today), "later", or null (nothing owed or no date).
+ */
+export function payByState(request: Pick<ServiceRequestSummary, "pay_by" | "payment_status" | "status">) {
+  const owing = request.payment_status === "not_paid" || request.payment_status === "partially_paid";
+  if (!request.pay_by || !owing || request.status === "cancelled" || request.status === "rejected" || request.status === "voided")
+    return null;
+  const today = lagosToday();
+  return request.pay_by < today ? "overdue" : request.pay_by === today ? "due" : "later";
 }

@@ -3,13 +3,13 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Briefcase, CalendarCheck2, ClipboardCheck, ClipboardList, type LucideIcon } from "lucide-react";
+import { Briefcase, CalendarCheck2, ClipboardCheck, ClipboardList, Settings2, type LucideIcon } from "lucide-react";
 
 import { fetchAwaitingCount } from "@/lib/api/service-requests";
 import { useMe, type Me } from "@/lib/use-me";
 import { cn } from "@/lib/utils";
 
-type Tab = { href: string; label: string; icon: LucideIcon; shown: (me: Me) => boolean; badge?: boolean };
+type Tab = { href: string; label: string | ((me: Me) => string); icon: LucideIcon; shown: (me: Me) => boolean; badge?: boolean };
 
 // Every part of the service request feature is a tab of this section; each
 // person sees only the parts they take part in.
@@ -22,8 +22,14 @@ const TABS: Tab[] = [
     shown: (me) => Boolean(me.can_approve_requests),
     badge: true,
   },
-  { href: "/service-requests/review", label: "Daily review", icon: CalendarCheck2, shown: (me) => Boolean(me.can_see_review) },
+  {
+    href: "/service-requests/review",
+    label: (me) => (me.reviewed_tab_only ? "Reviewed" : "Daily review"),
+    icon: CalendarCheck2,
+    shown: (me) => Boolean(me.can_see_review),
+  },
   { href: "/service-requests/clients", label: "Clients", icon: Briefcase, shown: (me) => Boolean(me.can_view_clients || me.can_view_cash_clients) },
+  { href: "/service-requests/setup", label: "Approval setup", icon: Settings2, shown: (me) => Boolean(me.can_set_up_requests) },
 ];
 
 /**
@@ -32,8 +38,8 @@ const TABS: Tab[] = [
  * when the person has more than one part: a single tab would just repeat the
  * page heading.
  */
-function SectionNav({ pathname, tabs, awaiting }: { pathname: string; tabs: Tab[]; awaiting: number }) {
-  if (tabs.length < 2) return null;
+function SectionNav({ pathname, tabs, me, awaiting }: { pathname: string; tabs: Tab[]; me: Me | null; awaiting: number }) {
+  if (!me || tabs.length < 2) return null;
   return (
     <nav aria-label="Service Requests" className="flex">
       <div className="inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-border bg-muted/60 p-1">
@@ -53,7 +59,7 @@ function SectionNav({ pathname, tabs, awaiting }: { pathname: string; tabs: Tab[
               )}
             >
               <Icon className="size-3.5" aria-hidden="true" />
-              {label}
+              {typeof label === "string" ? label : label(me)}
               {badge && awaiting > 0 ? (
                 <span
                   className={cn(
@@ -93,7 +99,7 @@ export default function ServiceRequestsLayout({ children }: { children: React.Re
 
   return (
     <div className="space-y-5">
-      <SectionNav pathname={pathname} tabs={tabs} awaiting={awaiting} />
+      <SectionNav pathname={pathname} tabs={tabs} me={me} awaiting={awaiting} />
       {children}
     </div>
   );

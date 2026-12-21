@@ -3,6 +3,7 @@ from django.contrib import admin
 from .models import (
     ApprovalDecision,
     Audience,
+    EmailGroup,
     EvidenceFile,
     HotelDetails,
     OtherServiceDetails,
@@ -12,19 +13,73 @@ from .models import (
     ReferenceCounter,
     RequestEvent,
     ReviewDay,
+    SupervisorBackup,
     ServiceRequest,
     TicketDetails,
     VisaDetails,
 )
 
+from .setup_access import AuditedSettingsAdmin
+
 
 @admin.register(Audience)
 class AudienceAdmin(admin.ModelAdmin):
-    """Who submits, views, is notified of and approves each service's requests."""
+    """Who submits, views, is notified of and approves each service's requests.
+    Superusers set most of this on the portal's Approval setup page."""
 
-    list_display = ('service', 'purpose', 'kind', 'unit', 'department', 'role', 'is_active')
+    list_display = ('service', 'purpose', 'kind', 'unit', 'department', 'role', 'person', 'is_active')
     list_filter = ('service', 'purpose', 'kind', 'is_active')
-    autocomplete_fields = ()
+    autocomplete_fields = ('person',)
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        self._audit(request, obj, added=obj.is_active)
+
+    def delete_model(self, request, obj):
+        self._audit(request, obj, added=False)
+        super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        for obj in queryset:
+            self._audit(request, obj, added=False)
+        super().delete_queryset(request, queryset)
+
+    def _audit(self, request, obj, *, added):
+        from audit.actions import AuditAction
+
+        from . import setup
+
+        setup.audit_group(
+            AuditAction.SERVICE_REQUESTS_STAGE_GROUP_ADDED if added
+            else AuditAction.SERVICE_REQUESTS_STAGE_GROUP_REMOVED,
+            obj, user=request.user, request=request,
+        )
+
+
+@admin.register(EmailGroup)
+class EmailGroupAdmin(AuditedSettingsAdmin, admin.ModelAdmin):
+    """Shared mailboxes: a unit's people are emailed here instead of one by one.
+    Superusers set these on the portal's Approval setup page too."""
+
+    list_display = ('name', 'address', 'unit', 'every_request', 'is_active')
+    list_filter = ('every_request', 'is_active')
+
+
+@admin.register(SupervisorBackup)
+class SupervisorBackupAdmin(admin.ModelAdmin):
+    """Backups for a unit's supervisor (the head of Operations' backup): they
+    review, send on or back, grant edits and payments, and approve wherever
+    the supervisor does, at any time."""
+
+    list_display = ('person', 'unit', 'is_active', 'updated_at')
+    list_filter = ('is_active',)
+    autocomplete_fields = ('person', 'unit')
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        from . import setup
+
+        setup.audit_backup(obj, user=request.user, request=request)
 
 
 class TicketDetailsInline(admin.StackedInline):

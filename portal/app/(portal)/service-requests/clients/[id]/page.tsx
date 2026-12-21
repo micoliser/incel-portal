@@ -5,8 +5,11 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { ArrowLeft, Pencil } from "lucide-react";
 
+import { ClientFigures } from "@/components/clients/client-figures";
 import { ClientFormDialog } from "@/components/clients/client-form-dialog";
 import { ClientHistory, formatWhen } from "@/components/clients/client-history";
+import { ClientRepayments } from "@/components/clients/client-repayments";
+import { ClientTransactions } from "@/components/clients/client-transactions";
 import { personName } from "@/components/clients/staff-picker";
 import { PageErrorCard } from "@/components/page-error-card";
 import { Badge } from "@/components/ui/badge";
@@ -31,7 +34,9 @@ export default function ClientDetailPage() {
   const { id } = useParams<{ id: string }>();
   const [client, setClient] = useState<CreditClient | null>(null);
   const [error, setError] = useState("");
-  const canManage = Boolean(useMe()?.can_manage_clients);
+  const me = useMe();
+  const canManage = Boolean(me?.can_manage_clients);
+  const canRecordRepayments = Boolean(me?.can_record_repayments);
   const [editOpen, setEditOpen] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const loadHistory = useCallback((page: number) => fetchClientHistory(id, page), [id]);
@@ -156,7 +161,18 @@ export default function ClientDetailPage() {
         </dl>
       </Card>
 
+      <ClientFigures id={client.id} kind="credit" reloadKey={reloadKey} />
+
+      <ClientRepayments
+        client={client}
+        canRecord={canRecordRepayments}
+        reloadKey={reloadKey}
+        onChanged={() => setReloadKey((key) => key + 1)}
+      />
+
       <ClientHistory load={loadHistory} currency={client.currency} reloadKey={reloadKey} />
+
+      <ClientTransactions id={client.id} kind="credit" />
 
       <ClientFormDialog
         open={editOpen}

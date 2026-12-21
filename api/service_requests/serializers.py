@@ -148,6 +148,8 @@ class ServiceRequestListSerializer(serializers.ModelSerializer):
             'client_name', 'selling_price', 'passengers', 'pnr', 'submitted_by', 'created_at', 'updated_at',
             'review_status', 'review_day', 'excess_received', 'edit_status', 'edited_after_review',
             'payment_status', 'balance_due', 'refund_status', 'refund_of',
+            # 2026-12-18: the day the client said it would pay the rest (cash, while owing).
+            'pay_by',
         ]
         read_only_fields = fields
 
@@ -240,13 +242,14 @@ class RefundDetailsSerializer(serializers.ModelSerializer):
     paid_out_by = UserSummarySerializer(read_only=True)
     original = serializers.SerializerMethodField()
     payout_files = serializers.SerializerMethodField()
+    client_approval_files = serializers.SerializerMethodField()
 
     class Meta:
         model = RefundDetails
         fields = [
             'original', 'payee_name', 'payment_purpose', 'vendor_refund', 'cancellation_charge', 'service_charge',
             'reason', 'client_approval', 'method', 'bank_name', 'account_number', 'account_name', 'credit_restored',
-            'payout_status', 'paid_out_at', 'paid_out_by', 'payout_name', 'payout_files',
+            'payout_status', 'paid_out_at', 'paid_out_by', 'payout_name', 'payout_files', 'client_approval_files',
         ]
         read_only_fields = fields
 
@@ -257,6 +260,14 @@ class RefundDetailsSerializer(serializers.ModelSerializer):
         extras = [item for item in obj.request.extra_files.all() if item.kind == EvidenceFile.Kind.PAYOUT]
         return [{'file_name': obj.payout_name, 'content_type': obj.payout_type}] + [
             {'file_name': item.file_name, 'content_type': item.content_type} for item in extras
+        ]
+
+    def get_client_approval_files(self, obj):
+        """The client approval document's files, in order (2026-12-21; none on
+        older refunds); open one with the evidence link, `approval` and `file` (1 to 5)."""
+        return [
+            {'object_key': item.object_key, 'file_name': item.file_name, 'content_type': item.content_type, 'size': item.size}
+            for item in obj.request.extra_files.all() if item.kind == EvidenceFile.Kind.APPROVAL
         ]
 
     def get_original(self, obj):
@@ -398,7 +409,7 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
         }
 
     def get_evidence_files(self, obj):
-        """Every payment evidence file (a refund: supporting document), in order;
+        """Every payment evidence file (a refund's too), in order;
         the first is `evidence`. Open one with the evidence link and `file` (1 to 5)."""
         first = self.get_evidence(obj)
         if first is None:
@@ -432,14 +443,15 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
         involved = access.involvement(user)
         recommend = refunds.can_recommend(user, obj, involved=involved)
         return {
+            # At the head of Operations' review (2026-12-18) "approve" sends it on for approval.
             'approve': decide,
-            'reject': decide,
+            'reject': services.can_reject(user, obj),
             'cancel': services.can_cancel(user, obj),
             'void': services.can_void(user, obj),
             'copy': mine and obj.status in ServiceRequest.CLOSED_STATUSES and obj.service != 'refund',
             'refund': refunds.can_refund(user, obj, involved=involved),
             'recommend': recommend,
-            'send_back': recommend,
+            'send_back': recommend or services.can_send_back(user, obj),
             'pay_out': refunds.can_pay_out(user, obj, involved=involved),
             'review': review.can_review(user, obj),
             'request_change': review.can_request_change(user, obj),
@@ -456,7 +468,7 @@ class RequestEventSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = RequestEvent
-        fields = ['id', 'action', 'actor', 'note', 'changes', 'created_at']
+        fields = ['id', 'action', 'actor', 'note', 'changes', 'urgent', 'created_at']
         read_only_fields = fields
 
 
@@ -479,12 +491,19 @@ class ReasonSerializer(serializers.Serializer):
     reason = PlainCharField(max_length=1000, trim_whitespace=True)
 
 
+class ApprovalCommentSerializer(serializers.Serializer):
+    # Optional (2026-12-18): shown in the history and the notices.
+    comment = PlainCharField(max_length=1000, trim_whitespace=True, required=False, allow_blank=True, default='')
+
+
 class NoteSerializer(serializers.Serializer):
     note = PlainCharField(max_length=1000, trim_whitespace=True, required=False, allow_blank=True)
 
 
 class CommentSerializer(serializers.Serializer):
     text = PlainCharField(max_length=2000, trim_whitespace=True)
+    # Optional (2026-12-18): also emailed to everyone involved.
+    urgent = serializers.BooleanField(required=False, default=False)
 
 
 class EvidenceUploadSerializer(serializers.Serializer):
@@ -501,6 +520,7 @@ class ExportChoiceSerializer(serializers.Serializer):
     fields = serializers.ListField(child=serializers.CharField(max_length=80), max_length=500, allow_empty=True)
 
     def validate(self, attrs):
+        attrs['fields'] = export.current_keys(attrs['fields'])
         problems = export.check_choice(self.context['services'], attrs['sheets'], attrs['fields'])
         if problems:
             raise serializers.ValidationError(problems)
@@ -511,8 +531,12 @@ class ExportChoiceSerializer(serializers.Serializer):
 
 
 class CustomExportSerializer(ExportChoiceSerializer):
-    start = serializers.DateField()
+    # `start` is required unless `all_time` (optional, 2026-12-18): everything to today.
+    start = serializers.DateField(required=False, allow_null=True)
     end = serializers.DateField(required=False, allow_null=True)
+    all_time = serializers.BooleanField(required=False, default=False)
+    # Optional (2026-12-21): "all" for every request submitted in the days.
+    scope = serializers.ChoiceField(choices=export.SCOPES, required=False, default=export.REVIEWED)
 
 
 class ExportPresetSerializer(ExportChoiceSerializer, serializers.ModelSerializer):
@@ -529,6 +553,12 @@ class ExportPresetSerializer(ExportChoiceSerializer, serializers.ModelSerializer
     def get_can_change(self, obj):
         request = self.context.get('request')
         return bool(request) and obj.created_by_id == request.user.id
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # A preset saved before a field was renamed shows it under its new key.
+        data['fields'] = list(dict.fromkeys(export.current_keys(data['fields'])))
+        return data
 
     def validate_name(self, value):
         name = ' '.join(value.split())

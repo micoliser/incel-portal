@@ -7,8 +7,11 @@ import Link from "next/link";
 import {
   AlertCircle,
   ArrowUpRight,
+  Banknote,
   Bell,
+  BellOff,
   BellRing,
+  Building2,
   Check,
   CheckCheck,
   CheckSquare2,
@@ -41,6 +44,15 @@ import {
 import { cn } from "@/lib/utils";
 
 const POLL_INTERVAL_MS = 30000;
+
+/** Where this browser stands on push, after trying to subscribe. */
+function currentPushState(subscribed: boolean): "on" | "off" | "blocked" | "unsupported" {
+  if (subscribed) return "on";
+  if (typeof window === "undefined" || !("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+    return "unsupported";
+  }
+  return Notification.permission === "denied" ? "blocked" : "off";
+}
 const PAGE_SIZE = 20;
 const PUSH_PROMPT_LAST_DATE_KEY = "notifications.push.prompt-last-date";
 
@@ -62,6 +74,8 @@ function getTodayKey() {
 function getNotificationIcon(type: string, title: string) {
   const t = `${type || ""} ${title || ""}`.toLowerCase();
   if (t.includes("service_request")) return ClipboardList;
+  if (t.includes("client_repayment")) return Banknote;
+  if (t.includes("client")) return Building2;
   if (t.includes("task") || t.includes("schedule") || t.includes("todo") || t.includes("reminder"))
     return CheckSquare2;
   if (t.includes("comment") || t.includes("mention") || t.includes("chat"))
@@ -87,8 +101,12 @@ export function NotificationCenter() {
   const [isMarkingAllRead, setIsMarkingAllRead] = useState(false);
   const [isClearingAll, setIsClearingAll] = useState(false);
   const [filterTab, setFilterTab] = useState<"all" | "unread">("all");
+  // This browser's push: on, off (can be turned on with a click), blocked in the browser, or not available.
+  const [pushState, setPushState] = useState<"unknown" | "on" | "off" | "blocked" | "unsupported">("unknown");
+  const [turningOnPush, setTurningOnPush] = useState(false);
 
   const hasUnread = unreadCount > 0;
+  const pushOff = pushState === "off" || pushState === "blocked";
 
   const ensurePushSubscription = useCallback(
     async (promptIfNeeded: boolean): Promise<boolean> => {
@@ -214,7 +232,9 @@ export function NotificationCenter() {
 
     const maybePromptAndSubscribe = async () => {
       const alreadySubscribed = await ensurePushSubscription(false);
-      if (cancelled || alreadySubscribed) return;
+      if (cancelled) return;
+      setPushState(currentPushState(alreadySubscribed));
+      if (alreadySubscribed) return;
 
       const today = getTodayKey();
       const lastPromptDate = window.localStorage.getItem(
@@ -223,13 +243,38 @@ export function NotificationCenter() {
       if (lastPromptDate === today) return;
 
       window.localStorage.setItem(PUSH_PROMPT_LAST_DATE_KEY, today);
-      await ensurePushSubscription(true);
+      const subscribed = await ensurePushSubscription(true);
+      if (!cancelled) setPushState(currentPushState(subscribed));
     };
 
     void maybePromptAndSubscribe();
 
     return () => {
       cancelled = true;
+    };
+  }, [ensurePushSubscription]);
+
+  // When the person allows (or blocks) notifications in the browser's site
+  // settings, follow it without a reload, and subscribe once allowed.
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !navigator.permissions?.query) return undefined;
+    let status: PermissionStatus | null = null;
+    let cancelled = false;
+    const onChange = async () => {
+      const subscribed = await ensurePushSubscription(false);
+      if (!cancelled) setPushState(currentPushState(subscribed));
+    };
+    navigator.permissions
+      .query({ name: "notifications" as PermissionName })
+      .then((result) => {
+        if (cancelled) return;
+        status = result;
+        status.addEventListener("change", onChange);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      status?.removeEventListener("change", onChange);
     };
   }, [ensurePushSubscription]);
 
@@ -379,6 +424,20 @@ export function NotificationCenter() {
     void loadNotificationsPage(currentPage + 1, "append");
   };
 
+  // Browsers ask for permission reliably only after a click, so the panel offers one.
+  const handleTurnOnPush = async () => {
+    setTurningOnPush(true);
+    try {
+      const subscribed = await ensurePushSubscription(true);
+      const state = currentPushState(subscribed);
+      setPushState(state);
+      if (state === "on") toast.success("Browser notifications are on for this browser.");
+      else if (state === "off") toast.error("Browser notifications could not be turned on. Try again, or allow them in the browser's site settings.");
+    } finally {
+      setTurningOnPush(false);
+    }
+  };
+
   const unreadItems = useMemo(
     () => notifications.filter((item) => !item.is_read).length,
     [notifications],
@@ -399,10 +458,13 @@ export function NotificationCenter() {
         variant="outline"
         size="icon"
         onClick={() => setOpen((value) => !value)}
-        aria-label="Open notifications"
+        aria-label={pushOff ? "Open notifications (browser notifications are off)" : "Open notifications"}
+        title={pushOff ? "Browser notifications are off. Open to turn them on." : undefined}
         className="relative size-9 rounded-xl border-border/80 bg-card text-foreground shadow-xs transition-colors hover:bg-muted"
       >
-        {hasUnread ? (
+        {pushOff ? (
+          <BellOff className="size-4 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+        ) : hasUnread ? (
           <BellRing className="size-4 text-[#0d47a1] dark:text-[#38bdf8]" aria-hidden="true" />
         ) : (
           <Bell className="size-4" aria-hidden="true" />
@@ -507,6 +569,36 @@ export function NotificationCenter() {
                 </Button>
               </div>
             </div>
+
+            {pushState === "off" || pushState === "blocked" ? (
+              <div className="mx-4 mt-3 rounded-lg border border-border bg-muted/50 p-3 text-xs text-muted-foreground sm:mx-5">
+                {pushState === "off" ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span>Browser notifications are off on this browser.</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={turningOnPush}
+                      onClick={handleTurnOnPush}
+                      className="h-8 gap-1.5 rounded-lg text-xs"
+                    >
+                      {turningOnPush ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : null}
+                      Turn on
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <p className="font-medium text-foreground">Browser notifications are blocked for this site.</p>
+                    <ol className="list-decimal space-y-0.5 pl-4">
+                      <li>Click the icon to the left of the address (a padlock or sliders).</li>
+                      <li>Set Notifications to Allow (in Chrome or Edge: Site settings, then Notifications).</li>
+                      <li>Come back here. The bell turns back on by itself; if not, reload the page.</li>
+                    </ol>
+                  </div>
+                )}
+              </div>
+            ) : null}
 
             {/* Blue Modal Tabs: All vs Unread */}
             <div className="px-4 pt-3 sm:px-5">

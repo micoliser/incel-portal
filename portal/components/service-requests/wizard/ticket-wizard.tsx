@@ -31,6 +31,8 @@ import {
   checkRequest,
   checkResubmit,
   describeProofs,
+  formatPayBy,
+  lagosToday,
   proofFields,
   resubmitRequest,
   submitRequest,
@@ -417,6 +419,7 @@ export function TicketWizard({
       payment_currency: cash && !f.nothingPaid ? payment.currency : "",
       payment_rate: cash && !f.nothingPaid ? payment.rate : null,
       part_payment_reason: cash && f.partPaid ? values.part_payment_reason.trim() : "",
+      pay_by: cash && f.partPaid ? values.pay_by || null : null,
     };
     if (values.service === "travel_package") {
       return {
@@ -1421,7 +1424,8 @@ export function TicketWizard({
                             {f.owed !== null
                               ? `: ${currencyOf(f.paymentFx) === currencyOf(f.pricingFx) ? inCurrency(f.owed, f.pricingFx) : naira(f.owed)} still owed`
                               : ""}
-                            . It needs a first approval and then the ED&apos;s. Later payments are added once it is reviewed.
+                            . The head of Operations reviews it, then it needs a first approval and the ED&apos;s. Later payments
+                            are added once it is reviewed.
                           </p>
                           <Field id="ticket-part_payment_reason" label="Why the client paid less" required error={err("part_payment_reason")}>
                             <Textarea
@@ -1432,6 +1436,15 @@ export function TicketWizard({
                               onChange={(event) => set("part_payment_reason", event.target.value)}
                               {...invalid("part_payment_reason")}
                             />
+                          </Field>
+                          <Field
+                            id="ticket-pay_by"
+                            label="Client will pay by"
+                            required
+                            error={err("pay_by")}
+                            hint="Everyone told about it is reminded on that day."
+                          >
+                            {text("pay_by", { type: "date", min: editing ? undefined : lagosToday() })}
                           </Field>
                         </div>
                       ) : null}
@@ -1508,9 +1521,12 @@ export function TicketWizard({
                               ...((f.paymentFx ? [["Payment currency", rateText(f.paymentFx)]] : []) as Array<[string, string]>),
                               ["Amount received", withNaira(f.paid, f.paymentFx)],
                               ["Evidence", f.nothingPaid ? "Not needed: nothing received" : values.proofs.map((item) => item.name).join(", ") || "—"],
-                              ...((f.partPaid ? [["Why the client paid less", values.part_payment_reason.trim()]] : []) as Array<
-                                [string, string]
-                              >),
+                              ...((f.partPaid
+                                ? [
+                                    ["Why the client paid less", values.part_payment_reason.trim()],
+                                    ["Client will pay by", values.pay_by ? formatPayBy(values.pay_by) : "—"],
+                                  ]
+                                : []) as Array<[string, string]>),
                             ]
                           : [
                               ["Requested", f.requested === null || !values.client ? "—" : formatMoney(f.requested, values.client.currency)],

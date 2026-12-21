@@ -92,16 +92,16 @@ class CommentTests(ReviewTestBase):
         self.assertEqual(self.comment(created['id'], '', self.agent).status_code, 400)
         self.assertEqual(self.comment(created['id'], 'x' * 2001, self.agent).status_code, 400)
 
-    def test_the_submitter_and_earlier_commenters_are_told_in_app(self):
+    def test_everyone_involved_is_told_in_app(self):
+        # Since 2026-12-18 every comment tells everyone involved (in the portal
+        # and by push); only an urgent one is emailed. Never the author.
         created = self.submit(self.ticket()).data
+        involved = {'agent@example.com', 'ctl@example.com', 'head@example.com', 'tm@example.com', 'admin@example.com'}
         self.comment(created['id'], 'First note', self.controller)
-        self.assertEqual(self.told('service_request_commented'), {'agent@example.com'})
-        Notification.objects.all().delete()
-        self.comment(created['id'], 'Second note', self.ops_head)
-        self.assertEqual(self.told('service_request_commented'), {'agent@example.com', 'ctl@example.com'})
+        self.assertEqual(self.told('service_request_commented'), involved - {'ctl@example.com'})
         Notification.objects.all().delete()
         self.comment(created['id'], 'Thanks', self.agent)  # the author is not told of their own
-        self.assertEqual(self.told('service_request_commented'), {'ctl@example.com', 'head@example.com'})
+        self.assertEqual(self.told('service_request_commented'), involved - {'agent@example.com'})
 
     def test_comments_on_a_reviewed_past_day(self):
         created = self.submit(self.ticket()).data

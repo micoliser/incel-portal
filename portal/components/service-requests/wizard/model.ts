@@ -209,6 +209,8 @@ export type TicketValues = {
   proofs: ProofFile[];
   /** Cash received below the selling price (nothing included): why. It then needs the approvals. */
   part_payment_reason: string;
+  /** ...and the day the client will pay the rest (YYYY-MM-DD, 2026-12-18). */
+  pay_by: string;
   confirm_zero_revenue: boolean;
 };
 
@@ -263,6 +265,7 @@ export const EMPTY_VALUES: TicketValues = {
   amount_paid: "",
   proofs: [],
   part_payment_reason: "",
+  pay_by: "",
   confirm_zero_revenue: false,
 };
 
@@ -363,6 +366,7 @@ export function valuesFrom(request: ServiceRequestDetail, client: CreditClient |
     amount_paid: typed(paymentFx, request.foreign_amount_paid, request.amount_paid),
     proofs: proofsOf(request.evidence, request.evidence_files),
     part_payment_reason: request.part_payment_reason,
+    pay_by: request.pay_by ?? "",
   };
 }
 
@@ -982,6 +986,9 @@ export function checkStep(step: StepId, values: TicketValues): Errors {
     else if (paid !== null && f.partPaid && !values.part_payment_reason.trim()) {
       errors.part_payment_reason = "Say why the client paid less than the selling price.";
     }
+    if (paid !== null && paid >= 0 && f.partPaid && !values.pay_by) {
+      errors.pay_by = "Enter the day the client will pay the rest.";
+    }
     if (paid !== 0 && !values.proofs.length) {
       errors.evidence = "Attach the payment evidence (an image or a PDF).";
     }
@@ -1165,5 +1172,6 @@ export const FIELD_STEP: Record<string, StepId> = {
   payment_rate: "settlement",
   evidence: "settlement",
   part_payment_reason: "settlement",
+  pay_by: "settlement",
   confirm_zero_revenue: "review",
 };

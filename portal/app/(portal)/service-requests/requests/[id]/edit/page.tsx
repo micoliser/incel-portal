@@ -33,7 +33,7 @@ export default function EditRequestPage() {
         if (!request.allowed.resubmit) {
           if (!cancelled)
             setError(
-              "This request can be changed only by its submitter, after the reviewer asks for changes or grants an edit the submitter asked for.",
+              "This request can be changed only by its submitter, after it is sent back, the reviewer asks for changes or grants an edit the submitter asked for.",
             );
           return;
         }
@@ -44,8 +44,9 @@ export default function EditRequestPage() {
           return;
         }
         let client = request.payment_type === "credit" && request.client_id ? await fetchClient(request.client_id) : null;
-        if (client && request.credit) {
-          // The client's credit already includes this request; show what it would be without it.
+        if (client && request.credit && request.status !== "sent_back") {
+          // The client's credit already includes this request (it went through); show what it would be without it.
+          // A request sent back was never charged.
           const used = Number(client.credit_utilization) - Number(request.credit.requested_amount);
           client = { ...client, credit_utilization: used.toFixed(2) };
         }
@@ -80,14 +81,16 @@ export default function EditRequestPage() {
         </h1>
         {loaded ? (
           <div className="mt-1 space-y-1 text-sm text-muted-foreground">
-            {loaded.refund ? (
+            {loaded.request.status === "sent_back" ? (
               <p>
-                Internal Control sent it back: <span className="text-foreground">{loaded.request.closed_reason}</span>
+                Sent back for changes: <span className="text-foreground">{loaded.request.closed_reason}</span>
               </p>
             ) : loaded.request.edit_status === "granted" ? (
               <p>
                 Edit granted. You asked: <span className="text-foreground">{loaded.request.edit_reason}</span>
-                {" Tourism Accounts and everyone told about it hear of the change."}
+                {loaded.request.review_status === "reviewed"
+                  ? " Tourism Accounts and everyone told about it hear of the change."
+                  : ""}
               </p>
             ) : (
               <p>
@@ -96,7 +99,8 @@ export default function EditRequestPage() {
             )}
             {loaded.refund ? (
               <p>
-                The transaction refunded stays as it is. Everything else can be changed; it then starts again at the first approval.
+                The transaction refunded stays as it is. Everything else can be changed; it then starts again at the head of
+                Operations&apos; review.
               </p>
             ) : (
             <p>

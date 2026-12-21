@@ -40,6 +40,8 @@ class WorkflowTests(ReviewTestBase):
         self.assertEqual(self.client.get(f'{BASE}/export', {'start': created['review_day'] or '2026-12-10'}).status_code, 403)
         # A request over the limit: the first approval is theirs to give.
         over = self.submit(self.credit_ticket(pnr='OVER01', selling_price='900000', cost_price='800000')).data
+        self.assertFalse(self.get(over['id'], self.sales_head)['allowed']['approve'])  # the head of Operations first
+        self.send_for_approval(over['id'])
         self.assertTrue(self.get(over['id'], self.sales_head)['allowed']['approve'])
 
     def test_the_head_of_sales_views_clients_and_sales_members_do_not(self):

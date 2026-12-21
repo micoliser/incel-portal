@@ -81,6 +81,7 @@ function checkLocally(values: ClientFormValues) {
   if (!values.phone.trim()) errors.phone = "Phone is required.";
   if (!values.email.trim()) errors.email = "Email is required.";
   else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(values.email.trim())) errors.email = "Email must be a valid email address.";
+  if (!values.address.trim()) errors.address = "Address is required for a credit client.";
   if (!values.credit_limit.trim()) errors.credit_limit = "Credit limit is required.";
   else if (!(Number(values.credit_limit.replace(/,/g, "")) > 0)) errors.credit_limit = "Credit limit must be more than 0.";
   if (!values.credit_days.trim()) errors.credit_days = "Credit days is required.";
@@ -225,7 +226,9 @@ export function ClientFormDialog({ open, onOpenChange, client, onSaved }: Props)
             {field("phone", "Phone", { maxLength: 30, type: "tel", placeholder: "+234 803 123 4567" }, true)}
             {field("email", "Email", { maxLength: 254, type: "email" }, true)}
             <div className="sm:col-span-2 space-y-1.5">
-              <Label htmlFor="client-address">Address</Label>
+              <Label htmlFor="client-address">
+                Address<span className="text-destructive-text"> *</span>
+              </Label>
               <Textarea
                 id="client-address"
                 value={values.address}
