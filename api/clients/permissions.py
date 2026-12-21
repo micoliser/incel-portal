@@ -5,7 +5,8 @@ Rights come from organization records, not from names or codes:
   ("supervisor_manages": members view, the unit's supervisor manages;
   "supervisor_views": only the unit's supervisor views, members get nothing);
 - a department's `manager_views_credit_clients` lets its line manager view;
-- global access (ED, MD and superusers) can always view; superusers can also manage.
+- global access (ED, MD and superusers) can always view; superusers can also manage;
+- whoever records repayments (Tourism Accounts) can view, however they were named (2026-12-21).
 
 Salespeople with none of these rights open their own clients only, read only
 (2026-12-21): the ones that name them as the relationship manager.
@@ -22,15 +23,17 @@ def _profile(user):
     return getattr(user, 'staff_profile', None)
 
 
-def client_rights(user):
+def client_rights(user, *, involved=None):
     """Every client right at once, in at most three queries (the `/me` page asks
-    for all four): {'view', 'manage', 'view_cash', 'manage_cash'}."""
+    for all four): {'view', 'manage', 'view_cash', 'manage_cash'}. `involved`: the
+    user's service request audiences, if already worked out."""
     rights = dict.fromkeys(('view', 'manage', 'view_cash', 'manage_cash'), False)
     if not user or not user.is_authenticated or not user.is_active:
         return rights
     if user.is_superuser:
         return dict.fromkeys(rights, True)
     from organization.models import Department, Unit
+    from service_requests import access
 
     Access = Unit.CreditClientAccess
     profile = _profile(user)
@@ -52,6 +55,7 @@ def client_rights(user):
         or bool(profile and profile.is_active and Department.objects.filter(
             line_manager=user, is_active=True, manager_views_credit_clients=True,
         ).exists())
+        or access.can_pay_out(user, involved=involved)
     )
     rights['manage_cash'] = rights['manage'] or cash_access == Access.MANAGE or any(
         cash == Access.SUPERVISOR_MANAGES for _credit, cash in supervised

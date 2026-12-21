@@ -340,7 +340,9 @@ def visible_condition(user, *, involved=None):
         from .models import ApprovalDecision
 
         full = [service for service in full if service != Service.REFUND]
-        condition = Q(service=Service.REFUND, pk__in=ApprovalDecision.objects.filter(stage='recommend').values('request_id'))
+        condition = Q(service=Service.REFUND, pk__in=ApprovalDecision.objects.filter(
+            stage='recommend', decision=ApprovalDecision.Decision.APPROVED,
+        ).values('request_id'))
     condition |= Q(service__in=full) | Q(submitted_by=user)
     if reviewed_only:
         condition |= Q(service__in=reviewed_only, reviewed_at__isnull=False)

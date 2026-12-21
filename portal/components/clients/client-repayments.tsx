@@ -24,17 +24,12 @@ import {
   type CreditClient,
   type Repayment,
 } from "@/lib/api/clients";
-import { uploadProofs, type ProofFile } from "@/lib/api/service-requests";
+import { lagosToday, uploadProofs, type ProofFile } from "@/lib/api/service-requests";
 import { extractApiErrorMessage } from "@/lib/api-errors";
 import { hasNextPage } from "@/lib/api/types";
 import { cn } from "@/lib/utils";
 
 type Errors = Record<string, string>;
-
-function today() {
-  const now = new Date();
-  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-}
 
 function formatDay(day: string) {
   return new Date(`${day}T12:00:00`).toLocaleDateString("en-GB", { dateStyle: "medium" });
@@ -57,7 +52,7 @@ function RecordRepaymentDialog({
   onRecorded: () => void;
 }) {
   const [amount, setAmount] = useState("");
-  const [paidOn, setPaidOn] = useState(today());
+  const [paidOn, setPaidOn] = useState(lagosToday());
   const [note, setNote] = useState("");
   const [files, setFiles] = useState<ProofFile[]>([]);
   const [errors, setErrors] = useState<Errors>({});
@@ -66,7 +61,7 @@ function RecordRepaymentDialog({
 
   function reset() {
     setAmount("");
-    setPaidOn(today());
+    setPaidOn(lagosToday());
     setNote("");
     setFiles([]);
     setErrors({});
@@ -81,7 +76,7 @@ function RecordRepaymentDialog({
       problems.amount = `The client owes ${formatMoney(client.credit_utilization, client.currency)}: the repayment cannot be more.`;
     }
     if (!paidOn) problems.paid_on = "Enter the day it was paid.";
-    else if (paidOn > today()) problems.paid_on = "The day it was paid cannot be in the future.";
+    else if (paidOn > lagosToday()) problems.paid_on = "The day it was paid cannot be in the future.";
     if (!files.length) problems.proof = "Attach the proof of repayment (an image or a PDF).";
     return problems;
   }
@@ -140,7 +135,7 @@ function RecordRepaymentDialog({
                 id="repayment-paid-on"
                 type="date"
                 value={paidOn}
-                max={today()}
+                max={lagosToday()}
                 onChange={(event) => setPaidOn(event.target.value)}
                 aria-invalid={Boolean(errors.paid_on)}
                 className={cn(errors.paid_on && "border-destructive")}
@@ -148,7 +143,7 @@ function RecordRepaymentDialog({
             </Field>
           </div>
           <Field id="repayment-note" label="Note" hint="Optional: a transfer reference, who paid…" error={errors.note}>
-            <Textarea id="repayment-note" value={note} maxLength={1000} rows={2} onChange={(event) => setNote(event.target.value)} />
+            <Textarea id="repayment-note" value={note} maxLength={500} rows={2} onChange={(event) => setNote(event.target.value)} />
           </Field>
           <div>
             <p className="mb-2 text-sm font-medium text-foreground">
@@ -233,7 +228,7 @@ function ReverseDialog({
           <Textarea
             id="reverse-reason"
             value={reason}
-            maxLength={1000}
+            maxLength={500}
             rows={3}
             onChange={(event) => {
               setReason(event.target.value);

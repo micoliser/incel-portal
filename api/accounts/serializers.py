@@ -319,7 +319,7 @@ class MeSerializer(UserWithProfileSerializer):
 
         cache = self.__dict__.setdefault('_client_rights_cache', {})
         if obj.pk not in cache:
-            cache[obj.pk] = client_rights(obj)
+            cache[obj.pk] = client_rights(obj, involved=self._involved(obj))
         return cache[obj.pk]
 
     def get_can_view_clients(self, obj):

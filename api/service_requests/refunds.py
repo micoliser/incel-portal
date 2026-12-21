@@ -791,6 +791,22 @@ class PayoutSerializer(serializers.Serializer):
         return values
 
 
+def _check_still_paid(details):
+    """The original's payment may have changed, or been marked not received,
+    since the ED approved the refund (audit 2026-12-21 S-2). Refunds still
+    waiting for approval do not count: they are checked at their own approval."""
+    original = _locked(details.original_id)
+    amount, currency = paid(original)
+    approved_refunds = _in(live_refunds(original).filter(status__in=ServiceRequest.THROUGH_STATUSES), currency)
+    if approved_refunds > amount:
+        raise Conflict(
+            f'Tourism Accounts has confirmed {label(amount, currency)} on {original.reference}, less than the '
+            f'{label(approved_refunds, currency)} approved to be refunded. It can be paid out once the payment is confirmed.'
+            if original.payment_type == ServiceRequest.PaymentType.CASH
+            else f'More is approved to be refunded on {original.reference} than was charged. Check it before paying out.'
+        )
+
+
 def pay_out(refund, evidence, *, user, request=None, extras=None):
     """Tourism Accounts marks a transfer paid out, with the proof (up to five files)."""
     from .services import _audit, check_files, check_new_proof, file_names, notify, recheck_files, save_extra_files
@@ -807,6 +823,7 @@ def pay_out(refund, evidence, *, user, request=None, extras=None):
         refund.refund = details
         if not can_pay_out(user, refund):
             raise Conflict('This refund is not waiting to be paid out.')
+        _check_still_paid(details)
         recheck_files([evidence, *extras], message='This file is already the proof for something else.')
         details.payout_status = Payout.PAID_OUT
         details.paid_out_at = timezone.now()

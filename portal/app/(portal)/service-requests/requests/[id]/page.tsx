@@ -1385,7 +1385,7 @@ export default function RequestDetailPage() {
           <p className="mt-2 text-sm text-foreground/80">
             {allowed.resubmit
               ? "Make the changes and resubmit it. It is then reviewed again."
-              : "The submitter makes the changes and resubmits it. The day cannot be closed until it is reviewed again."}
+              : "The submitter makes the changes and resubmits it. It is then reviewed again."}
           </p>
         </div>
       ) : null}

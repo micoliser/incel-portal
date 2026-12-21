@@ -598,7 +598,7 @@ The same shapes as credit clients, without the credit fields.
 | POST | `/service-requests/{pk}/approve` | at stage `review` the head of Operations (or their backup) sends it on for approval; at `first`/`final` the approvers; never the submitter. Optional `{comment}` (up to 1,000 characters; 2026-12-18) |
 | POST | `/service-requests/{pk}/reject` | `{reason}`; not at stage `review` (409) |
 | POST | `/service-requests/{pk}/cancel` | submitter only, `{reason}`, any open status, never once it has been reviewed (`reviewed_at` set, edits included) |
-| POST | `/service-requests/{pk}/void` | submitter only, `{reason}`: submitted or approved, on the Lagos day it was submitted, reviewed or not; 409 otherwise |
+| POST | `/service-requests/{pk}/void` | submitter only, `{reason}`: submitted or approved, on the Lagos day it was submitted, reviewed or not, with no payment confirmed; 409 otherwise |
 | POST | `/service-requests/{pk}/request-edit` | submitter, `{reason}`: a transaction awaiting review or reviewed (2026-12-18), with no edit asked for or granted, no changes asked for and no change held for approval |
 | POST | `/service-requests/{pk}/request-payment` | always 409 since 2026-12-21: a payment is added without asking |
 | POST | `/service-requests/{pk}/confirm-payment` | Tourism Accounts, once reviewed: `{payment, amount}`; `payment` is a later payment's id, null for the one made at submission; `amount` in Naira as shown (409 if it changed) |
@@ -866,7 +866,8 @@ allowlist).
   `clients_imported`, `client_repayment` (migration `notifications/0013`).
 - Repayments (2026-12-18, `CreditClientRepayment`, `clients/repayments.py`,
   migration `clients/0005`): Tourism Accounts (`access.can_pay_out`; `/me`
-  `can_record_repayments`) records an amount (> 0, at most the current
+  `can_record_repayments`; whoever is named there can also view credit and
+  cash clients) records an amount (> 0, at most the current
   utilization, in the client's currency), `paid_on` (not in the future), a
   required proof (uploaded with `POST /service-requests/evidence-upload-url`,
   checked by `check_new_proof`; a file is proof of one repayment or request
@@ -1108,7 +1109,8 @@ allowlist).
 - **Void** (team review of 2026-12-07; separate from Cancel): the submitter
   undoes a transaction that went through (submitted or approved), any service,
   only on the Lagos day it was **submitted** (`created_at`, not the approval
-  day), reviewed or not (`services.can_void`). A
+  day), reviewed or not, but not once Tourism Accounts confirmed a payment on
+  it (`services.can_void`, 2026-12-21; use a refund). A
   reason is required. It frees the PNR and evidence, gives a credit amount
   back (client history note "… voided"), leaves the day's review and its
   totals, records a `voided` event and `SERVICE_REQUEST_VOIDED` audit entry,
@@ -1168,21 +1170,25 @@ allowlist).
     edit that changes the submission's payment (amount, currency, rate or first
     proof) clears its confirmation. `review.tell_accounts_to_pay` tells
     Accounts after any review (one notice for a whole day reviewed at once).
-    `0036` marks payments already reviewed as confirmed, with no name or date,
-    and clears open requests to add a payment.
+    `0036` marks payments on transactions that are reviewed as confirmed, with
+    no name or date (not one edited since and awaiting review again), and
+    clears open requests to add a payment. `refunds.pay_out` refuses (409) while
+    the original's approved refunds are more than its confirmed money.
   - `ServiceRequest.pay_by` (2026-12-18, migration `0032`): the day the
     client will pay the rest, required on a part-paid or unpaid cash request
     (today or later; an edit may keep the date it had) and on a later
     payment that still leaves something owed (`services.check_pay_by`).
     `pay_by_reminded_on` records the due-day reminder; it is cleared when
-    `pay_by` changes.
+    `pay_by` changes. Marking a payment not received sets it to that day when
+    the request had none, and an edit keeps it while money is still owed. A
+    held change is checked against the day it was made.
   - Reminders (`services._send_payment_list`, one list per person in-app and
     one email per address; each submitter their own, the reviewers, Tourism
     Accounts and Internal Control all of them): daily at 9am
     `remind_payments_due` lists those with `pay_by` today, once each
     (notification `service_request_payment_due`); Mondays at 9am
     `remind_unpaid_balances` lists only the overdue ones (`pay_by` before
-    today). Requests with no `pay_by` (before 2026-12-18) are in neither.
+    today). Requests with no `pay_by` (part paid before 2026-12-18) are in neither.
 - **Refunds** (team review of 2026-12-07, stage G; `refunds.py`): a refund
   is its own request (service `refund`, `RFD-`, details in `RefundDetails`)
   linked to one transaction that went through (`RefundDetails.original`).

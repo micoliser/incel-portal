@@ -497,7 +497,8 @@ something (for example a PNR already used), you are taken back to that step.
 - **Void** is for a transaction that was undone the same day it was submitted,
   at no charge (for example, the airline voided the ticket). Only the
   submitter can void, and only on the day it was submitted, even after it is
-  reviewed. Click "Void" and give a
+  reviewed, but not once Tourism Accounts has confirmed a payment on it: that
+  money goes back through a refund. Click "Void" and give a
   reason. It leaves the day's review and the totals; a credit amount goes back
   to the client. Voiding is not the same as cancelling. After that day, a
   refund is the way back.
@@ -548,7 +549,9 @@ something (for example a PNR already used), you are taken back to that step.
   submission and to every later one. A payment not received stays in the
   history but no longer counts: the amount is owed again, the submitter and
   the head of Operations are told, and the submitter can add the payment
-  again. If an edit changes the payment made at submission, it is confirmed
+  again. If the request has no day the client will pay by, it gets that day's
+  date, so it is overdue from the next day and in the Monday reminder. A
+  refund is not paid out while the money it returns is no longer confirmed. If an edit changes the payment made at submission, it is confirmed
   again. Nobody confirms a payment on their own transaction. Payments on
   transactions reviewed before this began count as confirmed.
 - **Reminders:** every day at 9am, a list of the payments the clients said

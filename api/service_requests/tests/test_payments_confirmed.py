@@ -242,7 +242,8 @@ class MigrationTests(ConfirmTestBase):
         self.assertEqual(rows[old['id']].payment_confirmation, 'confirmed')
         self.assertEqual((rows[old['id']].edit_kind, rows[old['id']].edit_status), ('', ''))
         self.assertEqual(rows[new['id']].payment_confirmation, '')
-        self.assertEqual(rows[part['id']].payment_confirmation, 'confirmed')
+        # Awaiting review again (a payment was added): Accounts confirms it by hand (audit 2026-12-21 S-1).
+        self.assertEqual(rows[part['id']].payment_confirmation, '')
         self.assertEqual(
             dict(RequestPayment.objects.values_list('amount', 'payment_confirmation')),
             {Decimal('10000.00'): 'confirmed', Decimal('20000.00'): ''},

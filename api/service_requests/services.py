@@ -691,17 +691,20 @@ def _approve_change(service_request, user, request, comment=''):
     even over the limit, as it is approved) and back in the review."""
     held = HeldChange.objects.select_for_update().get(request=service_request)
     data, names = _validated_change(service_request, held)
+    # As it is now, not when the change was made: it may have been reviewed since,
+    # and an edit granted before the review is used up too (audit 2026-12-21 S-4).
+    editing = service_request.edit_status == ServiceRequest.EditStatus.GRANTED
+    after_review = editing and _was_reviewed(service_request)
     service_request.approval_stage = ServiceRequest.ApprovalStage.NONE
     try:
         changes, moves = _apply_change(
-            service_request, data, user=held.created_by, names=names, editing=held.after_review, approved_by=user,
+            service_request, data, user=held.created_by, names=names, editing=editing, approved_by=user,
         )
     except ValidationError as error:
         raise Conflict(
             f'This change can no longer be saved as it was made: {_first_message(error.detail)} '
             'Reject it so the submitter can make it again.'
         )
-    after_review = held.after_review
     held.delete()
     counted = review.count_early_review(service_request)
     RequestEvent.objects.create(
@@ -885,6 +888,8 @@ def can_void(user, service_request):
         and service_request.service != Service.REFUND
         and service_request.status in ServiceRequest.THROUGH_STATUSES
         and timezone.localdate(service_request.created_at) == review.today()
+        # Confirmed money goes back through a refund (2026-12-21).
+        and not payments.any_confirmed(service_request)
         and not refunds.live_refunds(service_request).exists()
     )
 
@@ -906,6 +911,11 @@ def void(service_request, *, user, reason, request=None):
             )
         if refunds.live_refunds(service_request).exists():
             raise Conflict('This transaction has a refund request. Cancel the refund before voiding it.')
+        if payments.any_confirmed(service_request):
+            raise Conflict(
+                'Tourism Accounts has confirmed a payment on this transaction, so it can no longer be voided. '
+                'Make a refund request to give the money back.'
+            )
         _drop_held_change(service_request)
         moved = None
         if service_request.utilization_applied:
@@ -1331,6 +1341,9 @@ def _apply_change(service_request, data, *, user, names, editing, approved_by=No
         _set_check(service_request, payments.Confirmation.WAITING)
     service_request.part_payment_reason = data.get('part_payment_reason') or ''
     pay_by = data.get('pay_by') if data.get('part_paid') else None
+    if pay_by is None and (payments.balance(service_request)[1] or 0) > 0:
+        # Still owed because Accounts did not receive a payment: its day stays (audit 2026-12-21 S-3).
+        pay_by = service_request.pay_by
     if pay_by != service_request.pay_by:
         service_request.pay_by = pay_by
         service_request.pay_by_reminded_on = None
@@ -1449,11 +1462,13 @@ def _validated_change(service_request, held):
     """The held form, checked again by the same rules as when it was made."""
     from .validation import SERIALIZERS
 
-    serializer = SERIALIZERS[service_request.service](data=held.data, context={'editing': service_request})
+    serializer = SERIALIZERS[service_request.service](
+        data=held.data, context={'editing': service_request, 'made_on': timezone.localdate(held.created_at)},
+    )
     if not serializer.is_valid():
         raise Conflict(
-            'This change can no longer be saved as it was made (something it relies on has changed since). '
-            'Reject it so the submitter can make it again.'
+            f'This change can no longer be saved as it was made: {_first_message(serializer.errors)} '
+            'Send it back so the submitter can make it again.'
         )
     data = serializer.validated_data
     _check_unchangeable(service_request, data)
@@ -1544,10 +1559,14 @@ def edit_deciders(service_request):
     reviewers = [person for person in access.users_for(service, Audience.Purpose.REVIEW) if person.is_active]
     if not access.can_review(submitter, service):
         return reviewers
-    if SupervisorBackup.objects.filter(person=submitter, is_active=True).exists():
+    # Backups of the supervisors who review this service, not of other units (audit 2026-12-21 S-14).
+    backing = SupervisorBackup.objects.filter(is_active=True, unit__in=Audience.objects.filter(
+        service=service, purpose=Audience.Purpose.REVIEW, kind=Audience.Kind.UNIT_SUPERVISOR, is_active=True,
+    ).values('unit'))
+    if backing.filter(person=submitter).exists():
         # The head of Operations' backup asked: the head of Operations decides
         # (2026-12-21), not another backup.
-        backups = set(SupervisorBackup.objects.filter(is_active=True).values_list('person_id', flat=True))
+        backups = set(backing.values_list('person_id', flat=True))
         heads = [person for person in reviewers if person.pk != submitter.pk and person.pk not in backups]
         if heads:
             return heads
@@ -1792,6 +1811,11 @@ def _check_payment(service_request, *, user, payment, amount, received, reason='
         item.save(update_fields=CHECK_FIELDS)
         service_request = ServiceRequest.objects.get(pk=service_request.pk)
         payments.refresh_balance(service_request)
+        if not received and service_request.pay_by is None and (service_request.balance_due or 0) > 0:
+            # Owed again with no day to pay by: today, so it is overdue from tomorrow and the
+            # Monday reminder lists it (2026-12-21). Not in today's "due today" reminder.
+            service_request.pay_by = service_request.pay_by_reminded_on = review.today()
+            service_request.save(update_fields=['pay_by', 'pay_by_reminded_on', 'updated_at'])
         described = payments.describe(naira, currency, rate, typed)
         note = f'{described}. {_balance_text(service_request)}' if received else f'{described}: {reason}'
         RequestEvent.objects.create(

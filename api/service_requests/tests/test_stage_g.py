@@ -269,6 +269,9 @@ class FlowTests(RefundTestBase):
         self.assertEqual(self.post(f'{original["id"]}/void', {'reason': 'x'}).status_code, 409)
         self.assertFalse(self.get(refund['id'], self.agent)['allowed']['void'])
         self.post(f'{refund["id"]}/cancel', {'reason': 'Not needed'})
+        # Its payment is confirmed, so still no void (2026-12-21); without that it could be.
+        self.assertFalse(self.get(original['id'], self.agent)['allowed']['void'])
+        ServiceRequest.objects.filter(pk=original['id']).update(payment_confirmation='')
         self.assertTrue(self.get(original['id'], self.agent)['allowed']['void'])
 
     def test_rejected_by_the_first_approver_reaches_nobody_else(self):

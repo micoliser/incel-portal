@@ -116,6 +116,13 @@ def waiting(service_request):
     return [item for item in found if item.payment_confirmation == Confirmation.WAITING]
 
 
+def any_confirmed(service_request):
+    """Whether Tourism Accounts confirmed any money on a cash transaction."""
+    if service_request.payment_type != ServiceRequest.PaymentType.CASH or service_request.service == 'refund':
+        return False
+    return bool(received(service_request, confirmed_only=True))
+
+
 def to_confirm():
     """A filter: transactions with a payment to confirm now (once reviewed)."""
     later = RequestPayment.objects.filter(request=OuterRef('pk'), payment_confirmation=Confirmation.WAITING)

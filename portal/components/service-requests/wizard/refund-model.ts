@@ -10,6 +10,8 @@ import {
   type ServiceRequestDetail,
 } from "@/lib/api/service-requests";
 
+import { moneyMinus, toNaira } from "./model";
+
 /* The refund wizard's steps, values and checks. The server checks everything
    again (refunds.py); these only catch what can be seen before sending. */
 
@@ -103,7 +105,7 @@ export function refundAmount(values: RefundValues): number | null {
   const vendor = amountOf(values.vendor_refund);
   const charge = amountOf(values.service_charge);
   if (vendor === null || charge === null) return null;
-  return Math.round((vendor - charge) * 100) / 100;
+  return moneyMinus(vendor, charge);
 }
 
 /** The amount in Naira, for a refund in another currency (at the original's rate). */
@@ -111,7 +113,7 @@ export function nairaOf(values: RefundValues): number | null {
   const info = values.info;
   const amount = refundAmount(values);
   if (!info?.currency || !info.original.pricing_rate || amount === null) return null;
-  return Math.round(amount * Number(info.original.pricing_rate) * 100) / 100;
+  return toNaira(amount, { currency: info.currency, rate: Number(info.original.pricing_rate), locked: true });
 }
 
 /** Fills the payee and purpose from the transaction the first time one is picked. */

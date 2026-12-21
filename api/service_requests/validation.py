@@ -925,7 +925,11 @@ class RequestSerializer(serializers.Serializer):
                     "approval and the ED's."
                 )
             editing = self.context.get('editing')
-            problem = pay_by_problem(data.get('pay_by'), kept=editing.pay_by if editing is not None else None)
+            problem = pay_by_problem(
+                data.get('pay_by'), kept=editing.pay_by if editing is not None else None,
+                # A change held for approval: the day it was made (audit 2026-12-21 S-6).
+                made_on=self.context.get('made_on'),
+            )
             if problem and 'pay_by' not in field_errors:
                 errors['pay_by'] = problem
         else:
@@ -933,15 +937,15 @@ class RequestSerializer(serializers.Serializer):
             data['pay_by'] = None
 
 
-def pay_by_problem(pay_by, *, kept=None):
+def pay_by_problem(pay_by, *, kept=None, made_on=None):
     """The day the client will pay what it still owes (2026-12-18): required,
-    and not in the past, unless it is the date already on the request (an edit
-    that leaves it as it was)."""
+    and not in the past (on `made_on`, today if not given), unless it is the
+    date already on the request (an edit that leaves it as it was)."""
     from django.utils import timezone
 
     if pay_by is None:
         return 'Enter the day the client will pay the rest.'
-    if pay_by < timezone.localdate() and pay_by != kept:
+    if pay_by < (made_on or timezone.localdate()) and pay_by != kept:
         return 'The day the client will pay cannot be in the past.'
     return ''
 
@@ -1054,9 +1058,10 @@ class ComponentPricing(serializers.Serializer):
             errors['selling_price'] = 'Selling price must be more than 0.'
         put_naira(data, errors, fx, ['selling_price', 'cost_price'])
         # No item is sold at a loss, whatever the package makes (2026-12-21).
-        if not errors and not field_errors:
+        # Not when the package's currency or rate is wrong: that is reported instead (audit 2026-12-21 S-8).
+        if not errors and not field_errors and fx is not INVALID:
             shown = data['selling_price'] - data['cost_price']
-            if fx and fx is not INVALID:
+            if fx:
                 shown = data['foreign_selling_price'] - data['foreign_cost_price']
             if shown < 0 or data['selling_price'] < data['cost_price']:
                 errors['selling_price'] = (
@@ -1155,6 +1160,8 @@ class TravelPackageSerializer(RequestSerializer):
             cleaned.append((kind, values))
         if problems:
             errors['components'] = problems
+            return fx
+        if fx is INVALID:
             return fx
 
         def total(field):
