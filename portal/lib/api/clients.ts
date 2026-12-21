@@ -1,6 +1,7 @@
 import axios from "axios";
 
 import { apiClient } from "@/lib/api-client";
+import type { Evidence, ServiceRequestSummary } from "@/lib/api/service-requests";
 import type { Paginated, UserSummary } from "@/lib/api/types";
 
 export const CURRENCIES = ["NGN", "USD", "AED", "GBP", "EUR"] as const;
@@ -65,7 +66,8 @@ export type ClientField = keyof ClientFormValues | PersonKind;
 
 export type ClientChange = {
   id: string;
-  source: "created" | "edited" | "imported" | "request";
+  /** "repayment" and "reversal": a repayment recorded or reversed by Tourism Accounts (2026-12-18). */
+  source: "created" | "edited" | "imported" | "request" | "repayment" | "reversal";
   changed_by: UserSummary | null;
   /** {field: [old, new]} */
   changes: Record<string, [string, string]>;
@@ -315,3 +317,88 @@ export const CASH_CLIENT_FIELDS: ClientField[] = [
   "relationship_manager",
   "referrer",
 ];
+
+
+// A client's figures, transactions and repayments (2026-12-18) ----------------
+
+/** All time: transactions that went through, what they sold for and earned (Naira). */
+export type ClientSummary = {
+  transactions: number;
+  sold: string;
+  revenue: string;
+  pending_approval: number;
+  cancelled_or_voided: number;
+  last_transaction_at: string | null;
+  /** Credit clients: amounts in the client's currency. */
+  currency?: string;
+  charged?: string;
+  repayments?: number;
+  repaid?: string;
+  credit_notes?: string;
+  /** Cash clients: in Naira. */
+  received?: string;
+  owed?: string;
+  unpaid_transactions?: number;
+};
+
+export async function fetchClientSummary(id: string, kind: ClientKind = "credit") {
+  const response = await apiClient.get<ClientSummary>(`${KIND_BASE[kind]}/${id}/summary`);
+  return response.data;
+}
+
+/** The client's requests the viewer can see, newest first. */
+export async function fetchClientTransactions(id: string, page = 1, kind: ClientKind = "credit") {
+  const response = await apiClient.get<Paginated<ServiceRequestSummary>>(`${KIND_BASE[kind]}/${id}/transactions`, {
+    params: { page },
+  });
+  return response.data;
+}
+
+export type Repayment = {
+  id: string;
+  amount: string;
+  currency: string;
+  paid_on: string;
+  note: string;
+  proof_name: string;
+  proof_type: string;
+  recorded_by: UserSummary | null;
+  created_at: string;
+  utilization_before: string;
+  utilization_after: string;
+  reversed_at: string | null;
+  reversed_by: UserSummary | null;
+  reversal_reason: string;
+};
+
+export type RepaymentPayload = {
+  amount: string;
+  paid_on: string;
+  note: string;
+  proof?: Evidence | null;
+};
+
+export async function fetchRepayments(id: string, page = 1) {
+  const response = await apiClient.get<Paginated<Repayment>>(`/clients/${id}/repayments`, { params: { page } });
+  return response.data;
+}
+
+/** Checks the figures before the proof is uploaded (Tourism Accounts). */
+export async function checkRepayment(id: string, payload: RepaymentPayload) {
+  await apiClient.post(`/clients/${id}/repayments`, { ...payload, proof: null, check_only: true });
+}
+
+export async function recordRepayment(id: string, payload: RepaymentPayload) {
+  const response = await apiClient.post<Repayment>(`/clients/${id}/repayments`, payload);
+  return response.data;
+}
+
+export async function reverseRepayment(id: string, repaymentId: string, reason: string) {
+  const response = await apiClient.post<Repayment>(`/clients/${id}/repayments/${repaymentId}/reverse`, { reason });
+  return response.data;
+}
+
+export async function repaymentProofUrl(id: string, repaymentId: string) {
+  const response = await apiClient.get<{ url: string }>(`/clients/${id}/repayments/${repaymentId}/proof`);
+  return response.data.url;
+}

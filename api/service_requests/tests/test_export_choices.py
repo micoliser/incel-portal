@@ -32,7 +32,7 @@ class ChoicesTests(ExportChoiceTestBase):
         data = self.client.get(CHOICES).data
         self.assertEqual([sheet['key'] for sheet in data['sheets']], [
             'tickets', 'visas', 'hotels', 'other_services', 'travel_packages',
-            'people', 'summary', 'voided', 'later_payments', 'refunds',
+            'people', 'summary', 'voided', 'later_payments', 'refunds', 'credit_clients', 'cash_clients', 'repayments',
         ])
         fields = [field for group in data['groups'] for field in group['fields']]
         keys = [field['key'] for field in fields]
@@ -46,7 +46,10 @@ class ChoicesTests(ExportChoiceTestBase):
     def test_only_the_services_it_exports(self):
         self.as_user(self.controller)  # tickets only
         sheets = [sheet['key'] for sheet in self.client.get(CHOICES).data['sheets']]
-        self.assertEqual(sheets, ['tickets', 'people', 'summary', 'voided', 'later_payments', 'refunds'])
+        self.assertEqual(sheets, [
+            'tickets', 'people', 'summary', 'voided', 'later_payments', 'refunds', 'credit_clients', 'cash_clients',
+            'repayments',
+        ])
         response = self.custom(self.controller, sheets=['hotels'], fields=[])
         self.assertEqual(response.status_code, 400)
         self.assertIn('sheets', response.data['error']['details'])

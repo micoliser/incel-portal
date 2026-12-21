@@ -7,33 +7,47 @@ transaction is priced in another currency and every payment was made in that
 currency (compared as typed, so no rounding through Naira); otherwise in
 Naira. A balance of 0 or less is paid; below 0 is the excess received (a
 label only).
+
+Tourism Accounts confirms each payment once the head of Operations reviewed
+the transaction (2026-12-21). A payment counts until they say it was not
+received; only confirmed money can be refunded (refunds.paid).
 """
 
 from decimal import Decimal
 
-from .models import ServiceRequest
+from django.db.models import Exists, OuterRef, Q
+
+from .models import PaymentCheck, RequestPayment, ServiceRequest
 
 PaymentStatus = ServiceRequest.PaymentStatus
+Confirmation = PaymentCheck.Confirmation
 NAIRA = 'NGN'
 
 
-def received(service_request, payments=None):
+def received(service_request, payments=None, *, confirmed_only=False):
     """[(naira, currency or '', amount as typed or None), ...] of every payment
-    that brought money in."""
+    that brought money in (not one Accounts said did not arrive;
+    `confirmed_only`: only those they confirmed)."""
     if payments is None:
         payments = list(service_request.payments.all()) if service_request.pk else []
+
+    def counts(item):
+        if confirmed_only:
+            return item.payment_confirmation == Confirmation.CONFIRMED
+        return item.payment_confirmation != Confirmation.NOT_RECEIVED
+
     rows = []
-    if service_request.amount_paid:
+    if service_request.amount_paid and counts(service_request):
         rows.append((service_request.amount_paid, service_request.payment_currency, service_request.foreign_amount_paid))
-    rows += [(payment.amount, payment.currency, payment.foreign_amount) for payment in payments]
+    rows += [(payment.amount, payment.currency, payment.foreign_amount) for payment in payments if counts(payment)]
     return rows
 
 
-def balance(service_request, payments=None):
+def balance(service_request, payments=None, *, confirmed_only=False):
     """(status, balance due, its currency); ('', None, '') for credit and refunds."""
     if service_request.payment_type != ServiceRequest.PaymentType.CASH or service_request.service == 'refund':
         return PaymentStatus.NONE, None, ''
-    rows = received(service_request, payments)
+    rows = received(service_request, payments, confirmed_only=confirmed_only)
     pricing = service_request.pricing_currency
     as_typed = (
         pricing
@@ -88,3 +102,39 @@ def unpaid():
         status__in=ServiceRequest.THROUGH_STATUSES,
         payment_status__in=[PaymentStatus.NOT_PAID, PaymentStatus.PARTIALLY_PAID],
     )
+
+
+# Confirmed by Tourism Accounts (2026-12-21) ----------------------------------
+
+def waiting(service_request):
+    """The payments not confirmed yet: the request itself for the one made at
+    submission, then the later ones."""
+    if service_request.payment_type != ServiceRequest.PaymentType.CASH or service_request.service == 'refund':
+        return []
+    found = [service_request] if service_request.amount_paid else []
+    found += list(service_request.payments.all())
+    return [item for item in found if item.payment_confirmation == Confirmation.WAITING]
+
+
+def any_confirmed(service_request):
+    """Whether Tourism Accounts confirmed any money on a cash transaction."""
+    if service_request.payment_type != ServiceRequest.PaymentType.CASH or service_request.service == 'refund':
+        return False
+    return bool(received(service_request, confirmed_only=True))
+
+
+def to_confirm():
+    """A filter: transactions with a payment to confirm now (once reviewed)."""
+    later = RequestPayment.objects.filter(request=OuterRef('pk'), payment_confirmation=Confirmation.WAITING)
+    return Q(
+        Q(amount_paid__gt=0, payment_confirmation=Confirmation.WAITING) | Exists(later),
+        payment_type=ServiceRequest.PaymentType.CASH, status__in=ServiceRequest.THROUGH_STATUSES,
+        review_status=ServiceRequest.ReviewStatus.REVIEWED,
+    ) & ~Q(service='refund')
+
+
+def as_paid(item):
+    """(naira, currency, rate, amount as typed) of the submission's payment (the request) or a later one."""
+    if isinstance(item, ServiceRequest):
+        return item.amount_paid, item.payment_currency, item.payment_rate, item.foreign_amount_paid
+    return item.amount, item.currency, item.rate, item.foreign_amount

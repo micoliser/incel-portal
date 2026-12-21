@@ -5,15 +5,16 @@ from django.db.models import Q
 from django.http import HttpResponse
 from django.utils.dateparse import parse_datetime
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from django.core.exceptions import ValidationError as DjangoValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.parsers import MultiPartParser
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from audit import log_audit
 from audit.actions import AuditAction
-from common.exceptions import Conflict
+from common.exceptions import Conflict, ServiceUnavailable
 from common.pagination import StandardPagination, paginate
 from common.params import choice_param
 from common.viewsets import (
@@ -25,18 +26,26 @@ from common.viewsets import (
 )
 
 from common.serializers import UserSummarySerializer
+from common.storage import presigned_download_url
 
-from . import importer, people
+from . import importer, notify, people, repayments
 from .models import (
-    CashClient, CashClientChange, CashClientImport, CreditClient, CreditClientChange, CreditClientImport, Currency,
+    CashClient, CashClientChange, CashClientImport, CreditClient, CreditClientChange, CreditClientImport,
+    CreditClientRepayment, Currency,
 )
 from .permissions import (
     CanManageCashClients,
     CanManageClients,
-    CanViewOrManageCashClients,
+    CanOpenCashClients,
+    CanOpenClients,
     CanViewOrManageClients,
+    can_search_cash_clients,
     can_view_cash_clients,
     can_view_clients,
+    is_salesperson,
+)
+from .repayment_serializers import (
+    CreditClientRepaymentSerializer, RecordRepaymentSerializer, ReverseRepaymentSerializer,
 )
 from .serializers import (
     CashClientChangeSerializer,
@@ -78,16 +87,34 @@ def _check_unchanged(client, data, sent_updated_at):
         raise Conflict(STALE_MESSAGE)
 
 
+class CanViewClients(BasePermission):
+    """Anyone who opens credit clients (salespeople: their own), whatever the
+    method: the action checks its own right (repayments: Tourism Accounts)."""
+
+    def has_permission(self, request, _view):
+        return can_view_clients(request.user) or is_salesperson(request.user)
+
+
+def _transactions(view, request, client, kind):
+    """The client's requests this user can see (2026-12-18)."""
+    from service_requests.serializers import ServiceRequestListSerializer
+
+    return paginate(repayments.transactions(client, kind, request.user), request, ServiceRequestListSerializer, view=view)
+
+
 class CreditClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, PartialUpdateModelMixin, GenericViewSet):
     """Credit clients. Viewers can list and open them; managers can also add and edit.
+    A salesperson without those rights sees only the clients they manage.
     There is no delete: a client that is no longer used is set to inactive."""
 
-    permission_classes = [IsAuthenticated, CanViewOrManageClients]
+    permission_classes = [IsAuthenticated, CanOpenClients]
     pagination_class = StandardPagination
     lookup_value_converter = 'uuid'
 
     def get_queryset(self):
         queryset = CreditClient.objects.select_related('created_by', 'updated_by', 'relationship_manager', 'referrer')
+        if not can_view_clients(self.request.user):
+            queryset = queryset.filter(relationship_manager=self.request.user)
         params = self.request.query_params
         search = (params.get('search') or '').strip()
         if search:
@@ -123,6 +150,7 @@ class CreditClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, 
             action=AuditAction.CREDIT_CLIENT_CREATED, request=request, target_type='credit_client',
             target_id=client.id, metadata={'name': client.name, 'credit_limit': client.credit_limit},
         )
+        notify.created(client, notify.CREDIT, request.user)
         return Response(CreditClientSerializer(client).data, status=201)
 
     def partial_update(self, request, *args, **kwargs):
@@ -143,6 +171,9 @@ class CreditClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, 
                 before = importer.client_values(client)
                 for field, value in data.items():
                     setattr(client, field, value)
+                if not client.address:
+                    # Required since 2026-12-18: a client without one adds it at its next edit.
+                    raise ValidationError({'address': ['Address is required for a credit client. Add it to save.']})
                 client.updated_by = request.user
                 # Only the fields that were sent: nothing else is written back.
                 client.save(update_fields=[*data, 'updated_by', 'updated_at'])
@@ -159,6 +190,7 @@ class CreditClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, 
                 action=AuditAction.CREDIT_CLIENT_UPDATED, request=request, target_type='credit_client',
                 target_id=client.id, metadata={'name': client.name, 'changes': changes},
             )
+            notify.updated(client, notify.CREDIT, request.user, changes)
         return Response(CreditClientSerializer(client).data)
 
     @action(detail=True, methods=['get'])
@@ -166,6 +198,72 @@ class CreditClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, 
         client = self.get_object()
         queryset = client.changes.select_related('changed_by', 'client_import')
         return paginate(queryset, request, CreditClientChangeSerializer, view=self)
+
+    # Figures, transactions and repayments (2026-12-18) -----------------------
+
+    @action(detail=True, methods=['get'])
+    def summary(self, request, pk=None):
+        return Response(repayments.summary(self.get_object(), notify.CREDIT))
+
+    @action(detail=True, methods=['get'])
+    def transactions(self, request, pk=None):
+        return _transactions(self, request, self.get_object(), notify.CREDIT)
+
+    @action(
+        detail=True, methods=['get', 'post'], url_path='repayments',
+        permission_classes=[IsAuthenticated, CanViewClients],
+    )
+    def repayments(self, request, pk=None):
+        """GET: the client's repayments, newest first. POST (Tourism Accounts):
+        record one; `check_only` checks the figures before the proof is uploaded."""
+        client = self.get_object()
+        if request.method == 'GET':
+            queryset = client.repayments.select_related('recorded_by', 'reversed_by')
+            return paginate(queryset, request, CreditClientRepaymentSerializer, view=self)
+        body = RecordRepaymentSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        data = body.validated_data
+        if data['check_only']:
+            repayments.check(client, user=request.user, amount=data['amount'], paid_on=data['paid_on'])
+            return Response({'ok': True})
+        entry = repayments.record(
+            client, user=request.user, amount=data['amount'], paid_on=data['paid_on'], proof=data['proof'],
+            note=data['note'], request=request,
+        )
+        return Response(CreditClientRepaymentSerializer(entry).data, status=201)
+
+    def _repayment(self, client, repayment_id):
+        try:
+            return client.repayments.select_related('client').get(pk=repayment_id)
+        except (CreditClientRepayment.DoesNotExist, ValueError, DjangoValidationError):
+            raise NotFound('This repayment is not on this client.')
+
+    @action(
+        detail=True, methods=['post'], url_path=r'repayments/(?P<repayment_id>[0-9a-f-]+)/reverse',
+        permission_classes=[IsAuthenticated, CanViewClients],
+    )
+    def reverse_repayment(self, request, pk=None, repayment_id=None):
+        """Tourism Accounts undoes a repayment recorded by mistake, with a reason."""
+        client = self.get_object()
+        body = ReverseRepaymentSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        entry = repayments.reverse(
+            self._repayment(client, repayment_id), user=request.user, reason=body.validated_data['reason'],
+            request=request,
+        )
+        return Response(CreditClientRepaymentSerializer(entry).data)
+
+    @action(
+        detail=True, methods=['get'], url_path=r'repayments/(?P<repayment_id>[0-9a-f-]+)/proof',
+        permission_classes=[IsAuthenticated, CanViewClients],
+    )
+    def repayment_proof(self, request, pk=None, repayment_id=None):
+        """A short-lived link to open a repayment's proof."""
+        entry = self._repayment(self.get_object(), repayment_id)
+        url = presigned_download_url(entry.proof_key, file_name=entry.proof_name, content_type=entry.proof_type)
+        if not url:
+            raise ServiceUnavailable('The file cannot be opened right now. Please try again.')
+        return Response({'url': url})
 
 
 def _decisions(request):
@@ -233,6 +331,8 @@ class CreditClientImportConfirmView(APIView):
                 'updated': record.updated_count, 'rejected': record.rejected_count,
             },
         )
+        if record.created_count or record.updated_count:
+            notify.imported(record, notify.CASH if self.kind is importer.CASH else notify.CREDIT, request.user)
         return Response(self.serializer_class(record).data, status=201)
 
 
@@ -301,15 +401,18 @@ CASH_DUPLICATE_MESSAGE = 'A cash client with this name or TIN already exists.'
 
 class CashClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, PartialUpdateModelMixin, GenericViewSet):
     """Cash clients. Viewers, and whoever submits service requests (to pick one),
-    can list and open them; managers can also add and edit. No delete: a client
-    no longer used is set to inactive."""
+    can list and open them; managers can also add and edit. A salesperson without
+    those rights sees only the clients they manage. No delete: a client no
+    longer used is set to inactive."""
 
-    permission_classes = [IsAuthenticated, CanViewOrManageCashClients]
+    permission_classes = [IsAuthenticated, CanOpenCashClients]
     pagination_class = StandardPagination
     lookup_value_converter = 'uuid'
 
     def get_queryset(self):
         queryset = CashClient.objects.select_related('created_by', 'updated_by', 'relationship_manager', 'referrer')
+        if not can_search_cash_clients(self.request.user):
+            queryset = queryset.filter(relationship_manager=self.request.user)
         params = self.request.query_params
         search = (params.get('search') or '').strip()
         if search:
@@ -342,6 +445,7 @@ class CashClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, Pa
             action=AuditAction.CASH_CLIENT_CREATED, request=request, target_type='cash_client',
             target_id=client.id, metadata={'name': client.name},
         )
+        notify.created(client, notify.CASH, request.user)
         return Response(CashClientSerializer(client).data, status=201)
 
     def partial_update(self, request, *args, **kwargs):
@@ -370,6 +474,7 @@ class CashClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, Pa
                 action=AuditAction.CASH_CLIENT_UPDATED, request=request, target_type='cash_client',
                 target_id=client.id, metadata={'name': client.name, 'changes': changes},
             )
+            notify.updated(client, notify.CASH, request.user, changes)
         return Response(CashClientSerializer(client).data)
 
     @action(detail=True, methods=['get'])
@@ -377,6 +482,14 @@ class CashClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, Pa
         client = self.get_object()
         queryset = client.changes.select_related('changed_by', 'client_import')
         return paginate(queryset, request, CashClientChangeSerializer, view=self)
+
+    @action(detail=True, methods=['get'])
+    def summary(self, request, pk=None):
+        return Response(repayments.summary(self.get_object(), notify.CASH))
+
+    @action(detail=True, methods=['get'])
+    def transactions(self, request, pk=None):
+        return _transactions(self, request, self.get_object(), notify.CASH)
 
 
 class CashClientImportPreviewView(CreditClientImportPreviewView):

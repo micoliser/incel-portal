@@ -1,7 +1,8 @@
 """Credit clients: companies the business lets take services on credit, up to a limit.
 
 Available balance is never stored: it is always credit limit minus credit
-utilization (`CreditClient.available_balance`). Repayments are not recorded yet.
+utilization (`CreditClient.available_balance`). Tourism Accounts records what a
+client pays back (`CreditClientRepayment`, 2026-12-18), which lowers the utilization.
 """
 
 import uuid
@@ -111,6 +112,10 @@ class CreditClientChange(CreatedAtModel):
         # Utilization moved by a service request (taken when a credit request
         # goes through, given back when it is cancelled).
         REQUEST = 'request', 'Service request'
+        # Utilization lowered by a repayment Tourism Accounts recorded, and raised
+        # again when one is reversed (2026-12-18).
+        REPAYMENT = 'repayment', 'Repayment'
+        REVERSAL = 'reversal', 'Repayment reversed'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     client = models.ForeignKey(CreditClient, on_delete=models.CASCADE, related_name='changes')
@@ -128,6 +133,43 @@ class CreditClientChange(CreatedAtModel):
 
     class Meta:
         ordering = ['-created_at']
+
+
+class CreditClientRepayment(CreatedAtModel):
+    """Money a credit client paid back, recorded by Tourism Accounts with its
+    proof (2026-12-18). It lowers the utilization, so the available balance goes
+    up. It cannot be changed or deleted: a mistake is reversed (with a reason),
+    which puts the amount back on the utilization."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    client = models.ForeignKey(CreditClient, on_delete=models.PROTECT, related_name='repayments')
+    # In the client's currency at the time.
+    amount = models.DecimalField(**MONEY, validators=[MinValueValidator(Decimal('0.01'))])
+    currency = models.CharField(max_length=3, choices=Currency.choices)
+    paid_on = models.DateField()
+    note = models.TextField(max_length=500, blank=True, default='')
+    proof_key = models.CharField(max_length=500, db_index=True)
+    proof_name = models.CharField(max_length=255)
+    proof_type = models.CharField(max_length=100)
+    proof_size = models.PositiveIntegerField()
+    recorded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='+')
+    utilization_before = models.DecimalField(**MONEY)
+    utilization_after = models.DecimalField(**MONEY)
+    reversed_at = models.DateTimeField(null=True, blank=True)
+    reversed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name='+',
+    )
+    reversal_reason = models.TextField(max_length=500, blank=True, default='')
+
+    class Meta:
+        ordering = ['-paid_on', '-created_at']
+        constraints = [
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name='credit_client_repayment_positive'),
+            models.UniqueConstraint(fields=['proof_key'], name='credit_client_repayment_unique_proof'),
+        ]
+
+    def __str__(self):
+        return f'{self.client} repaid {self.currency} {self.amount:,.2f} on {self.paid_on}'
 
 
 class CreditClientImport(CreatedAtModel):

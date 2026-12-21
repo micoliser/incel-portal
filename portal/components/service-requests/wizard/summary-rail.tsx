@@ -2,6 +2,7 @@ import { AlertTriangle, ChevronDown } from "lucide-react";
 
 import { formatMoney } from "@/lib/api/clients";
 import { SERVICES } from "@/lib/api/service-requests";
+import { routeOf } from "@/lib/flights";
 import { cn } from "@/lib/utils";
 
 import {
@@ -49,7 +50,7 @@ export function SummaryRail({ values }: { values: TicketValues }) {
     [values.party_type === "affiliate" ? "Affiliate" : "Client", name || "—"],
     ["Service", SERVICES[values.service].label],
     ...(people ? ([[people.many, passengers.length ? String(passengers.length) : "—"]] as Array<[string, string]>) : []),
-    ...(values.service === "ticket" ? ([["Route", values.route.trim().toUpperCase() || "—"]] as Array<[string, string]>) : []),
+    ...(values.service === "ticket" ? ([["Route", routeOf(values) || "—"]] as Array<[string, string]>) : []),
     ...(values.service === "visa" ? ([["Visa", values.country.trim() || "—"]] as Array<[string, string]>) : []),
     ...(values.service === "hotel" ? ([["Hotel", values.hotel_name.trim() || "—"]] as Array<[string, string]>) : []),
     ...(values.service === "other_service" ? ([["Service type", values.service_type.trim() || "—"]] as Array<[string, string]>) : []),

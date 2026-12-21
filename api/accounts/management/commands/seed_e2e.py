@@ -99,6 +99,10 @@ class Seeder:
 
         self.unit_logistics = Unit.objects.create(department=self.dept_ops, name='Logistics', code='OPS-LOG')
         self.unit_warehouse = Unit.objects.create(department=self.dept_ops, name='Warehouse', code='OPS-WH')
+        # Femi's unit, standing in for Sales: he sees only his own clients (2026-12-21).
+        self.unit_sales = Unit.objects.create(
+            department=self.dept_finance, name='Client Sales', code='FIN-SALES', provides_relationship_managers=True,
+        )
         self.team_dispatch = Team.objects.create(unit=self.unit_logistics, name='Dispatch', code='OPS-LOG-DSP')
 
     def _user(self, key, first, last, role, department, unit=None, team=None, is_active=True,
@@ -145,7 +149,7 @@ class Seeder:
         self._user('hrmanager', 'Hana', 'Hrmanager', self.role_staff, hr)
         # Femi and Chidi are the "sandbox" pair: tests that create or change data act as
         # them, so the records the read-only tests rely on (mostly Stan's) never move.
-        self._user('finance', 'Femi', 'Finance', self.role_staff, fin)
+        self._user('finance', 'Femi', 'Finance', self.role_staff, fin, unit=self.unit_sales)
         self._user('clerk', 'Chidi', 'Clerk', self.role_staff, fin)
         # Receives the seeded notifications that the notification tests read and clear.
         self._user('inbox', 'Ina', 'Inbox', self.role_staff, fin)
@@ -589,10 +593,14 @@ class Seeder:
             client = CreditClient.objects.create(
                 name=name, tin=tin, credit_limit=Decimal(limit), credit_utilization=Decimal(used),
                 credit_days=30, currency=currency, status=status, contact_person='Kemi Lawal',
-                phone='+234 803 000 0000', email=f'accounts@{tin}.example.com', created_by=self.users['warehouse'],
+                phone='+234 803 000 0000', email=f'accounts@{tin}.example.com', address='12 Marina, Lagos',
+                created_by=self.users['warehouse'],
                 updated_by=self.users['warehouse'],
                 # Lagoon Tours has both people, for the service request tests.
-                relationship_manager=self.users['warehouse'] if name == 'Lagoon Tours' else None,
+                # Tight Budget is Femi's client, for the Sales tests.
+                relationship_manager={
+                    'Lagoon Tours': self.users['warehouse'], 'Tight Budget Ltd': self.users['finance'],
+                }.get(name),
                 referrer=self.users['manager'] if name == 'Lagoon Tours' else None,
             )
             CreditClientChange.objects.create(
@@ -608,7 +616,7 @@ class Seeder:
         submits; Sam, Mary and the ED are told; Sam or Mary gives the first
         approval and the ED the final one. Sam reviews each day's transactions
         (as the head of Operations); Warehouse (Wale) stands in for Tourism
-        Accounts: it sees reviewed transactions only, closes days and exports them;
+        Accounts: it sees every request, pays out refunds and exports;
         Logistics exports too, as Operations does. Refunds involve the same people; Hana (the HR line manager) stands in for
         Internal Control, who recommends them to the ED."""
         from service_requests.models import Audience

@@ -30,10 +30,12 @@ import { cn } from "@/lib/utils";
 import { EvidenceDrop } from "./evidence-drop";
 import { Field, Group, Segmented } from "./parts";
 import {
+  NO_APPROVAL,
   REFUND_FIELD_STEP,
   REFUND_STEPS,
   amountOf,
   checkRefundStep,
+  refundAmount,
   isCredit,
   methodOf,
   nairaOf,
@@ -163,7 +165,10 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
     const token = clientToken.current;
     try {
       // 1. Check the whole refund first; new files are only described, not sent.
-      const checked = await checkRefund(refundPayload(values, describeProofs(values.proofs), token), editing ?? undefined);
+      const checked = await checkRefund(
+        refundPayload(values, describeProofs(values.proofs), describeProofs(values.approval_files), token),
+        editing ?? undefined,
+      );
       if ("id" in checked) {
         // Already submitted by an earlier attempt whose response never arrived.
         submitted.current = true;
@@ -171,7 +176,13 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
         return;
       }
       // 2. Only now upload the chosen files, each kept so a retry does not upload it again.
-      if (values.proofs.some((item) => !item.kept)) setSubmitStage("uploading");
+      if ([...values.approval_files, ...values.proofs].some((item) => !item.kept)) setSubmitStage("uploading");
+      const approval = await uploadProofs(values.approval_files, (id, evidence) =>
+        setValues((current) => ({
+          ...current,
+          approval_files: current.approval_files.map((item) => (item.id === id ? { ...item, file: null, kept: evidence } : item)),
+        })),
+      );
       const uploaded = await uploadProofs(values.proofs, (id, evidence) =>
         setValues((current) => ({
           ...current,
@@ -180,7 +191,7 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
       );
       // 3. Save.
       setSubmitStage("saving");
-      const saved = await submitRefund(refundPayload(values, uploaded, token), editing ?? undefined);
+      const saved = await submitRefund(refundPayload(values, uploaded, approval, token), editing ?? undefined);
       submitted.current = true;
       onSubmitted(saved);
     } catch (error) {
@@ -218,6 +229,7 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
     return info?.currency ? formatMoney(amount, info.currency) : naira(amount);
   };
   const inNaira = nairaOf(values);
+  const amount = refundAmount(values);
   const invalid = (field: string) => ({
     "aria-invalid": Boolean(errors[field]),
     "aria-describedby": errors[field] ? `refund-${field}-error` : undefined,
@@ -232,19 +244,22 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
       {...invalid(field)}
     />
   );
-  const money = (field: "amount" | "vendor_refund" | "cancellation_charge" | "service_charge") => (
+  const money = (field: "vendor_refund" | "service_charge") => (
     <Input id={`refund-${field}`} value={values[field]} inputMode="decimal" onChange={(event) => set(field, event.target.value)} {...invalid(field)} />
   );
 
   const intro: Record<StepId, string> = {
     service: "What is the request for?",
     transaction: "The transaction the client is refunded on. Only one that went through can be refunded.",
-    details: "Who is paid, why, and whether the client agreed.",
-    amount: `What is refunded, in ${info?.currency || "Naira"}, as on the airline's or vendor's notice.`,
+    details: "Who is paid, and why.",
+    approval: "A refund goes ahead only once the client has approved it. Attach the document that shows it.",
+    amount: `The charges, in ${info?.currency || "Naira"}, as on the airline's or vendor's notice. The amount to refund is worked out from them.`,
     method: credit
       ? "A credit note comes off what the client owes; a transfer is paid to their account."
       : "A cash client is refunded by transfer to their account.",
-    document: "The airline's or vendor's refund notice, or other proof. It is uploaded only when you submit.",
+    document: credit
+      ? "Proof the client paid us. Optional for credit clients: attach it if the client has paid. It is uploaded only when you submit."
+      : "Proof the client paid us. It is uploaded only when you submit.",
     review: "Check everything once more. Each section can be changed.",
   };
 
@@ -319,74 +334,107 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
                     </Field>
                   </div>
                 </Group>
-                <Group title="Reason and approval">
-                  <div className="space-y-5">
-                    <Field id="refund-reason" label="Reason" required error={errors.reason}>
-                      <Textarea
-                        id="refund-reason"
-                        value={values.reason}
-                        maxLength={1000}
-                        rows={3}
-                        onChange={(event) => set("reason", event.target.value)}
-                        {...invalid("reason")}
-                      />
-                    </Field>
-                    <div className="space-y-1.5">
-                      <p className="text-sm font-medium">
-                        Client approval obtained <span className="text-destructive-text">*</span>
-                      </p>
-                      <Segmented
-                        name="Client approval obtained"
-                        value={values.client_approval}
-                        options={[
-                          { value: "yes", label: "Yes" },
-                          { value: "no", label: "No" },
-                        ]}
-                        onChange={(value) => set("client_approval", value)}
-                      />
-                      {errors.client_approval ? <p className="text-xs text-destructive-text">{errors.client_approval}</p> : null}
-                    </div>
-                  </div>
+                <Group title="Reason">
+                  <Field id="refund-reason" label="Reason" required error={errors.reason}>
+                    <Textarea
+                      id="refund-reason"
+                      value={values.reason}
+                      maxLength={1000}
+                      rows={3}
+                      onChange={(event) => set("reason", event.target.value)}
+                      {...invalid("reason")}
+                    />
+                  </Field>
                 </Group>
               </div>
             ) : null}
 
-            {/* 4. The amount and charges */}
+            {/* 4. Client approval, then its document */}
+            {step === "approval" ? (
+              <div className="space-y-6">
+                <div className="space-y-1.5">
+                  <p className="text-sm font-medium">
+                    Client approval obtained <span className="text-destructive-text">*</span>
+                  </p>
+                  <Segmented
+                    name="Client approval obtained"
+                    value={values.client_approval}
+                    options={[
+                      { value: "yes", label: "Yes" },
+                      { value: "no", label: "No" },
+                    ]}
+                    onChange={(value) => set("client_approval", value)}
+                  />
+                  {values.client_approval === "no" ? (
+                    <p role="alert" className="mt-2 flex gap-2 rounded-lg bg-[#dc2626]/[0.06] px-3 py-2.5 text-sm text-destructive-text">
+                      <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                      {NO_APPROVAL}
+                    </p>
+                  ) : errors.client_approval ? (
+                    <p className="text-xs text-destructive-text">{errors.client_approval}</p>
+                  ) : null}
+                </div>
+                {values.client_approval === "yes" ? (
+                  <div>
+                    <EvidenceDrop
+                      files={values.approval_files}
+                      onChange={(files) => set("approval_files", files)}
+                      label="Client approval document"
+                      prompt="Drop the client approval document here"
+                      error={errors.client_approval_files}
+                      onError={(message) => setErrors((current) => ({ ...current, client_approval_files: message }))}
+                    />
+                    {errors.client_approval_files ? (
+                      <p id="refund-client_approval_files-error" className="mt-2 text-xs text-destructive-text">
+                        {errors.client_approval_files}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* 5. The charges, then the amount worked out from them */}
             {step === "amount" ? (
               <div className="space-y-6">
-                <Field
-                  id="refund-amount"
-                  label={`Amount to refund (${unit})`}
-                  required
-                  error={errors.amount}
-                  hint={
-                    inNaira !== null
-                      ? `= ${naira(inNaira)} at ₦${Number(info?.original.pricing_rate).toLocaleString("en-NG")} per ${info?.currency}.`
-                      : info
-                        ? `At most ${formatMoney(info.refundable, info.compared_in)}.`
-                        : undefined
-                  }
-                  className="max-w-xs"
-                >
-                  {money("amount")}
-                </Field>
-                <Group title="Charges (optional)">
-                  <div className="grid gap-x-4 gap-y-5 sm:grid-cols-3">
-                    <Field id="refund-vendor_refund" label={`Airline / vendor refund (${unit})`} error={errors.vendor_refund}>
+                <Group title="Charges">
+                  <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
+                    <Field id="refund-vendor_refund" label={`Airline / vendor refund (${unit})`} required error={errors.vendor_refund}>
                       {money("vendor_refund")}
                     </Field>
-                    <Field id="refund-cancellation_charge" label={`Cancellation charge (${unit})`} error={errors.cancellation_charge}>
-                      {money("cancellation_charge")}
-                    </Field>
-                    <Field id="refund-service_charge" label={`Service charge (${unit})`} error={errors.service_charge}>
+                    <Field
+                      id="refund-service_charge"
+                      label={`Service charge (${unit})`}
+                      required
+                      error={errors.service_charge}
+                      hint="Enter 0 if there is none."
+                    >
                       {money("service_charge")}
                     </Field>
                   </div>
                 </Group>
+                <div className="max-w-sm rounded-lg bg-muted/60 px-4 py-3" aria-live="polite">
+                  <p className="text-xs text-muted-foreground">Amount to refund (airline / vendor refund less service charge)</p>
+                  <p className="mt-1 text-xl font-semibold tabular-nums text-foreground">
+                    {amount === null ? "—" : info?.currency ? formatMoney(amount, info.currency) : naira(amount)}
+                  </p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {inNaira !== null
+                      ? `= ${naira(inNaira)} at ₦${Number(info?.original.pricing_rate).toLocaleString("en-NG")} per ${info?.currency}.`
+                      : info
+                        ? `At most ${formatMoney(info.refundable, info.compared_in)}.`
+                        : null}
+                  </p>
+                  {errors.amount ? (
+                    <p id="refund-amount-error" className="mt-1 text-xs text-destructive-text">
+                      {errors.amount}
+                    </p>
+                  ) : null}
+                </div>
               </div>
             ) : null}
 
-            {/* 5. Credit note or transfer */}
+            {/* 6. Credit note or transfer */}
             {step === "method" ? (
               <div className="space-y-6">
                 {credit ? (
@@ -438,14 +486,14 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
               </div>
             ) : null}
 
-            {/* 6. Supporting document */}
+            {/* 7. Payment evidence */}
             {step === "document" ? (
               <div>
                 <EvidenceDrop
                   files={values.proofs}
                   onChange={(proofs) => set("proofs", proofs)}
-                  label="Supporting documents"
-                  prompt="Drop the supporting documents here"
+                  label={credit ? "Payment evidence (optional)" : "Payment evidence"}
+                  prompt="Drop the payment evidence here"
                   error={errors.evidence}
                   onError={(message) => setErrors((current) => ({ ...current, evidence: message }))}
                 />
@@ -457,7 +505,7 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
               </div>
             ) : null}
 
-            {/* 7. Review */}
+            {/* 8. Review */}
             {step === "review" ? (
               <div className="space-y-6">
                 {(
@@ -481,17 +529,23 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
                         ["Payee", values.payee_name],
                         ["Payment purpose", values.payment_purpose],
                         ["Reason", values.reason],
+                      ],
+                    },
+                    {
+                      title: "Client approval",
+                      step: "approval",
+                      rows: [
                         ["Client approval obtained", values.client_approval === "yes" ? "Yes" : values.client_approval === "no" ? "No" : ""],
+                        [values.approval_files.length > 1 ? "Documents" : "Document", values.approval_files.map((item) => item.name).join(", ")],
                       ],
                     },
                     {
                       title: "Amount",
                       step: "amount",
                       rows: [
-                        ["Amount to refund", inNaira !== null ? `${typed(values.amount)} (${naira(inNaira)})` : typed(values.amount)],
                         ["Airline / vendor refund", typed(values.vendor_refund)],
-                        ["Cancellation charge", typed(values.cancellation_charge)],
                         ["Service charge", typed(values.service_charge)],
+                        ["Amount to refund", amount === null ? "" : inNaira !== null ? `${typed(String(amount))} (${naira(inNaira)})` : typed(String(amount))],
                       ],
                     },
                     {
@@ -507,7 +561,11 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
                           : []),
                       ],
                     },
-                    { title: "Supporting document", step: "document", rows: [[values.proofs.length > 1 ? "Files" : "File", values.proofs.map((item) => item.name).join(", ")]] },
+                    {
+                      title: "Payment evidence",
+                      step: "document",
+                      rows: [[values.proofs.length > 1 ? "Files" : "File", values.proofs.map((item) => item.name).join(", ") || (credit ? "None (optional for credit clients)" : "")]],
+                    },
                   ] as Array<{ title: string; step: StepId; rows: Array<[string, string]> }>
                 ).map((section) => (
                   <section key={section.step} className="border-t border-border pt-5 first:border-t-0 first:pt-0">
@@ -533,8 +591,8 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
                 <p className="flex gap-2 rounded-lg bg-amber-500/10 px-3 py-2.5 text-sm text-amber-900 dark:text-amber-100">
                   <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
                   {editing
-                    ? "It starts again at the first approval, then Internal Control, then the ED."
-                    : "A first approver approves it, Internal Control checks it, then the ED approves it."}
+                    ? "It starts again at the head of Operations' review, then a first approval, Internal Control and the ED."
+                    : "The head of Operations reviews it, a first approver approves it, Internal Control checks it, then the ED approves it."}
                 </p>
               </div>
             ) : null}
@@ -556,7 +614,7 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
                   {submitting ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : null}
                   {submitting
                     ? submitStage === "uploading"
-                      ? "Uploading document…"
+                      ? "Uploading files…"
                       : submitStage === "saving"
                         ? editing
                           ? "Saving…"
@@ -570,7 +628,7 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
                 <Button
                   type="button"
                   onClick={next}
-                  disabled={step === "transaction" && !info}
+                  disabled={(step === "transaction" && !info) || (step === "approval" && values.client_approval === "no")}
                   className="min-w-32 bg-[#0d47a1] text-white hover:bg-[#0a3880]"
                 >
                   Continue
@@ -743,7 +801,7 @@ function OriginalCard({ info, onChange }: { info: RefundInfo; onChange?: () => v
 /** The refund as it stands, beside every step: its title, the amount, then the rest. */
 function RefundRail({ values }: { values: RefundValues }) {
   const info = values.info;
-  const amount = amountOf(values.amount);
+  const amount = refundAmount(values);
   const inNaira = nairaOf(values);
   const nairaAmount = info?.currency ? inNaira : amount;
   const method = methodOf(values);

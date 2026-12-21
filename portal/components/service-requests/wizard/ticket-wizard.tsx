@@ -31,6 +31,8 @@ import {
   checkRequest,
   checkResubmit,
   describeProofs,
+  formatPayBy,
+  lagosToday,
   proofFields,
   resubmitRequest,
   submitRequest,
@@ -40,6 +42,7 @@ import {
   type RequestPayload,
 } from "@/lib/api/service-requests";
 import { extractApiErrorMessage } from "@/lib/api-errors";
+import { tripPayload, tripRows, type TripValues } from "@/lib/flights";
 import { cn } from "@/lib/utils";
 
 import { CreditMeter } from "./credit-meter";
@@ -80,6 +83,7 @@ import {
 } from "./model";
 import { Stepper } from "./stepper";
 import { SummaryRail } from "./summary-rail";
+import { TripFields } from "./trip-fields";
 
 const naira = (value: number | null) => (value === null ? "—" : formatMoney(value, "NGN"));
 const stepIndex = (step: StepId) => STEPS.findIndex((s) => s.id === step);
@@ -141,6 +145,17 @@ function serverErrors(error: unknown, values: TicketValues): Errors {
     delete flat.participant_prices;
     people("", peopleOf(values), details.participant_prices);
   }
+  /** Several flights, each with its problems: `flights.<n>.<field>`. A list has one entry per flight. */
+  const flights = (prefix: string, problems: unknown) => {
+    const rows = isNested(problems) || Array.isArray(problems) ? Object.entries(problems) : [];
+    for (const [n, fields] of rows) {
+      for (const [field, value] of Object.entries(isNested(fields) ? fields : {})) {
+        const message = messageOf(value);
+        if (typeof message === "string") flat[`${prefix}flights.${n}.${field}`] = message;
+      }
+    }
+  };
+  flights("", details?.flights);
   const components = details?.components;
   if (isNested(components)) {
     delete flat.components;
@@ -151,6 +166,7 @@ function serverErrors(error: unknown, values: TicketValues): Errors {
           people(`components.${index}.`, component ? component[COMPONENT_PEOPLE[component.kind].field] : [], value);
           continue;
         }
+        if (field === "flights") flights(`components.${index}.`, value);
         const message = messageOf(value);
         if (typeof message === "string") flat[`components.${index}.${field}`] = message;
       }
@@ -255,6 +271,14 @@ export function TicketWizard({
       return next;
     });
   }, []);
+
+  /** The trip type, route, dates or flights; clears the message of the field changed, or every flight's. */
+  const setTrip = (changes: Partial<TripValues>, field?: string) => {
+    setValues((current) => ({ ...current, ...changes }));
+    setErrors((current) =>
+      Object.fromEntries(Object.entries(current).filter(([key]) => (field ? key !== field : !key.startsWith("flights")))),
+    );
+  };
 
   /** One person's price field (their row in the people list). */
   const setPrice = (row: number, field: keyof PersonPrice, value: string) => {
@@ -403,9 +427,7 @@ export function TicketWizard({
         passengers: names(c.passengers),
         airline: c.airline.trim(),
         pnr: c.pnr.replace(/\s/g, "").toUpperCase(),
-        departure_date: c.departure_date,
-        return_date: c.return_date || null,
-        route: c.route.replace(/\s/g, "").toUpperCase(),
+        ...tripPayload(c),
         discount_currency: fxFields(parts[index]?.discountFx ?? null, c.discount_rate).currency,
         discount_rate: fxFields(parts[index]?.discountFx ?? null, c.discount_rate).rate,
       };
@@ -417,6 +439,7 @@ export function TicketWizard({
       payment_currency: cash && !f.nothingPaid ? payment.currency : "",
       payment_rate: cash && !f.nothingPaid ? payment.rate : null,
       part_payment_reason: cash && f.partPaid ? values.part_payment_reason.trim() : "",
+      pay_by: cash && f.partPaid ? values.pay_by || null : null,
     };
     if (values.service === "travel_package") {
       return {
@@ -464,9 +487,7 @@ export function TicketWizard({
                 passengers: names(values.passengers),
                 airline: values.airline.trim(),
                 pnr: values.pnr.replace(/\s/g, "").toUpperCase(),
-                departure_date: values.departure_date,
-                return_date: values.return_date || null,
-                route: values.route.replace(/\s/g, "").toUpperCase(),
+                ...tripPayload(values),
               };
     return {
       payment_type: values.payment_type ?? "cash",
@@ -543,7 +564,7 @@ export function TicketWizard({
           if (field.startsWith("components.") || field.startsWith("prices")) return "pricing";
           // A package's currency and rate are set on its own step.
           if (values.service === "travel_package" && (field === "pricing_currency" || field === "pricing_rate")) return "details";
-          return FIELD_STEP[field];
+          return FIELD_STEP[field.startsWith("flights.") ? "flights" : field];
         };
         const first = STEPS.find((s) => fields.some((field) => stepOf(field) === s.id))?.id ?? "review";
         go(first);
@@ -651,8 +672,7 @@ export function TicketWizard({
       ["Passengers", list(values.passengers)],
       ["Airline", values.airline],
       ["PNR", values.pnr.toUpperCase()],
-      ["Travel", [values.departure_date, values.return_date].filter(Boolean).map(day).join(" to ")],
-      ["Route", values.route.toUpperCase()],
+      ...tripRows(values, day),
       ["Vendor", values.vendor],
     ];
   };
@@ -697,8 +717,7 @@ export function TicketWizard({
               ["Passengers", list(component.passengers)],
               ["Airline", component.airline],
               ["PNR", component.pnr.toUpperCase()],
-              ["Travel", [component.departure_date, component.return_date].filter(Boolean).map(day).join(" to ")],
-              ["Route", component.route.toUpperCase()],
+              ...tripRows(component, day),
             ]
           : component.kind === "hotel"
             ? [
@@ -1086,15 +1105,7 @@ export function TicketWizard({
                     <Field id="ticket-pnr" label="PNR / booking reference" required error={err("pnr")} hint="5 to 8 letters and numbers.">
                       {text("pnr", { maxLength: 8, placeholder: "e.g. AB3ZKB", className: "font-mono uppercase placeholder:normal-case" })}
                     </Field>
-                    <Field id="ticket-departure_date" label="Departure date" required error={err("departure_date")}>
-                      {text("departure_date", { type: "date" })}
-                    </Field>
-                    <Field id="ticket-return_date" label="Return date" error={err("return_date")} hint="Leave empty for a one-way ticket.">
-                      {text("return_date", { type: "date", min: values.departure_date || undefined })}
-                    </Field>
-                    <Field id="ticket-route" label="Route" required error={err("route")} hint="Airport codes joined by hyphens.">
-                      {text("route", { maxLength: 100, placeholder: "e.g. LOS-ABV or LOS-SEZ-LOS", className: "font-mono uppercase placeholder:normal-case" })}
-                    </Field>
+                    <TripFields values={values} id={(name) => `ticket-${name}`} error={err} onChange={setTrip} />
                     <Field id="ticket-vendor" label="Vendor / processing agent" required error={err("vendor")}>
                       <SuggestInput
                         id="ticket-vendor"
@@ -1421,7 +1432,8 @@ export function TicketWizard({
                             {f.owed !== null
                               ? `: ${currencyOf(f.paymentFx) === currencyOf(f.pricingFx) ? inCurrency(f.owed, f.pricingFx) : naira(f.owed)} still owed`
                               : ""}
-                            . It needs a first approval and then the ED&apos;s. Later payments are added once it is reviewed.
+                            . The head of Operations reviews it, then it needs a first approval and the ED&apos;s. Later payments
+                            are added once it is reviewed.
                           </p>
                           <Field id="ticket-part_payment_reason" label="Why the client paid less" required error={err("part_payment_reason")}>
                             <Textarea
@@ -1432,6 +1444,15 @@ export function TicketWizard({
                               onChange={(event) => set("part_payment_reason", event.target.value)}
                               {...invalid("part_payment_reason")}
                             />
+                          </Field>
+                          <Field
+                            id="ticket-pay_by"
+                            label="Client will pay by"
+                            required
+                            error={err("pay_by")}
+                            hint="Everyone told about it is reminded on that day."
+                          >
+                            {text("pay_by", { type: "date", min: editing ? undefined : lagosToday() })}
                           </Field>
                         </div>
                       ) : null}
@@ -1508,9 +1529,12 @@ export function TicketWizard({
                               ...((f.paymentFx ? [["Payment currency", rateText(f.paymentFx)]] : []) as Array<[string, string]>),
                               ["Amount received", withNaira(f.paid, f.paymentFx)],
                               ["Evidence", f.nothingPaid ? "Not needed: nothing received" : values.proofs.map((item) => item.name).join(", ") || "—"],
-                              ...((f.partPaid ? [["Why the client paid less", values.part_payment_reason.trim()]] : []) as Array<
-                                [string, string]
-                              >),
+                              ...((f.partPaid
+                                ? [
+                                    ["Why the client paid less", values.part_payment_reason.trim()],
+                                    ["Client will pay by", values.pay_by ? formatPayBy(values.pay_by) : "—"],
+                                  ]
+                                : []) as Array<[string, string]>),
                             ]
                           : [
                               ["Requested", f.requested === null || !values.client ? "—" : formatMoney(f.requested, values.client.currency)],
@@ -1534,7 +1558,7 @@ export function TicketWizard({
                       {section.rows.map(([label, value]) => (
                         <div key={label} className="min-w-0">
                           <dt className="text-xs text-muted-foreground">{label}</dt>
-                          <dd className="mt-0.5 break-words text-sm text-foreground">{value || "—"}</dd>
+                          <dd className="mt-0.5 break-words whitespace-pre-line text-sm text-foreground">{value || "—"}</dd>
                         </div>
                       ))}
                     </dl>

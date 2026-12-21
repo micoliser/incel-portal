@@ -31,8 +31,10 @@ class EditTestBase(ReviewTestBase):
 class AskingTests(EditTestBase):
     def test_only_the_submitter_asks_once_it_is_reviewed(self):
         created = self.submit(self.ticket()).data
-        self.assertFalse(created['allowed']['request_edit'])
-        self.assertEqual(self.ask(created['id']).status_code, 409)  # not reviewed: the reviewer asks for changes
+        # Before its review too (2026-12-18): the head of Operations grants it.
+        self.assertTrue(created['allowed']['request_edit'])
+        self.post(f'{created["id"]}/request-change', {'reason': 'Fix the route'}, user=self.ops_head)
+        self.assertEqual(self.ask(created['id']).status_code, 409)  # changes asked for: make them instead
         reviewed = self.reviewed(self.ticket(pnr='EDIT01', evidence=self.evidence(key='e1.pdf')))
         self.assertTrue(self.get(reviewed['id'], self.agent)['allowed']['request_edit'])
         self.assertFalse(self.get(reviewed['id'], self.agent2)['allowed']['request_edit'])
@@ -148,12 +150,13 @@ class EditingTests(EditTestBase):
         )
         self.assertEqual(response.status_code, 200, response.data)
         data = response.data
-        self.assertEqual((data['status'], data['review_status'], data['approval_stage']), ('submitted', 'reviewed', 'first'))
+        self.assertEqual((data['status'], data['review_status'], data['approval_stage']), ('submitted', 'reviewed', 'review'))
         self.assertEqual(data['selling_price'], '100000.00')
         self.assertIn('Selling price', [label for label, _old, _new in data['held_change']['changes']])
         self.client_ngn.refresh_from_db()
         self.assertEqual(self.client_ngn.credit_utilization, Decimal('300000.00'))  # the old charge stays
         self.assertFalse(data['allowed']['resubmit'])  # one change at a time
+        self.send_for_approval(reviewed['id'])
         self.as_user(self.manager)
         queue = self.client.get(BASE, {'awaiting_me': 'true'}).data['results']
         self.assertIn(reviewed['id'], [str(row['id']) for row in queue])
@@ -161,17 +164,18 @@ class EditingTests(EditTestBase):
         response = self.post(f'{reviewed["id"]}/approve', user=self.ed)
         self.assertEqual(response.status_code, 200, response.data)
         data = response.data
-        self.assertEqual((data['review_status'], data['review_day'], data['approval_stage']), ('awaiting', str(PAST), ''))
+        # The head of Operations' review of the change counts as its review again (2026-12-18).
+        self.assertEqual((data['review_status'], data['review_day'], data['approval_stage']), ('reviewed', str(PAST), ''))
         self.assertEqual((data['selling_price'], data['held_change'], data['edit_status']), ('900000.00', None, ''))
         self.client_ngn.refresh_from_db()
         self.assertEqual(self.client_ngn.credit_utilization, Decimal('1100000.00'))  # approved over the limit
-        self.assertEqual(self.post(f'{reviewed["id"]}/review', user=self.ops_head).status_code, 200)
 
     def test_rejecting_a_held_edit_keeps_the_transaction(self):
         reviewed = self.reviewed(self.credit_ticket(selling_price='100000', cost_price='90000'))
         self.ask(reviewed['id'])
         self.grant(reviewed['id'])
         self.post(f'{reviewed["id"]}/resubmit', self.credit_ticket(selling_price='900000', cost_price='800000'), user=self.agent)
+        self.send_for_approval(reviewed['id'])
         response = self.post(f'{reviewed["id"]}/reject', {'reason': 'Too much'}, user=self.manager)
         self.assertEqual(response.status_code, 200, response.data)
         data = response.data

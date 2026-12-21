@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { formatMoney } from "@/lib/api/clients";
 import { type ComponentKind, type SuggestedField } from "@/lib/api/service-requests";
+import { type TripValues } from "@/lib/flights";
 import { cn } from "@/lib/utils";
 
 import { CurrencyFields } from "./currency-fields";
@@ -27,6 +28,7 @@ import {
 } from "./model";
 import { PersonPrices } from "./person-prices";
 import { Field, Toggle } from "./parts";
+import { TripFields } from "./trip-fields";
 
 const ICONS = { ticket: Plane, hotel: BedDouble, visa: FileCheck2, other_service: Sparkles } as const;
 const KINDS: ComponentKind[] = ["ticket", "hotel", "visa", "other_service"];
@@ -60,6 +62,15 @@ export function PackageComponents({ values, errors, pricingFx, onChange }: Props
         // Each person's prices follow them when the list changes.
         return withComponentPeople(component, { ...component, [field]: value, edited });
       }),
+    );
+  };
+
+  /** A flight's trip type, route, dates or flights: fields changed here no longer follow the package. */
+  const updateTrip = (index: number, changes: Partial<TripValues>) => {
+    onChange(
+      components.map((component, i) =>
+        i === index ? { ...component, ...changes, edited: [...new Set([...component.edited, ...Object.keys(changes)])] } : component,
+      ),
     );
   };
 
@@ -238,14 +249,14 @@ export function PackageComponents({ values, errors, pricingFx, onChange }: Props
                     text("pnr", { maxLength: 8, placeholder: "e.g. AB3ZKB", className: "font-mono uppercase placeholder:normal-case" }),
                     { required: true, hint: "5 to 8 letters and numbers." },
                   )}
-                  {field("departure_date", "Departure date", text("departure_date", { type: "date" }), { required: true })}
-                  {field("return_date", "Return date", text("return_date", { type: "date", min: component.departure_date || undefined }))}
-                  {field(
-                    "route",
-                    "Route",
-                    text("route", { maxLength: 100, placeholder: "e.g. LOS-ABV or LOS-SEZ-LOS", className: "font-mono uppercase placeholder:normal-case" }),
-                    { required: true, hint: "Airport codes joined by hyphens." },
-                  )}
+                  <TripFields
+                    values={component}
+                    id={id}
+                    within={label}
+                    error={err}
+                    hint={filledIn}
+                    onChange={(changes) => updateTrip(index, changes)}
+                  />
                   {field("vendor", "Vendor / processing agent", suggest("vendor", 150), { required: true })}
                 </>
               ) : null}

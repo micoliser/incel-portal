@@ -274,11 +274,36 @@ def build_message(action, metadata, target_type='', target_id=''):
         what = {'SAVED': 'Saved', 'CHANGED': 'Changed', 'DELETED': 'Deleted'}.get(action.rsplit('_', 1)[-1], 'Changed')
         return f'{what} the export preset "{name}".'
 
+    if action in ('SERVICE_REQUESTS_STAGE_GROUP_ADDED', 'SERVICE_REQUESTS_STAGE_GROUP_REMOVED'):
+        group = _clean_text(payload.get('group'), fallback='A group')
+        stage = _clean_text(payload.get('stage'), fallback='a stage')
+        service = _clean_text(payload.get('service'), fallback='service')
+        done = 'was added to' if action.endswith('_ADDED') else 'was removed from'
+        return f'{group} {done} "{stage}" for {service.lower()} requests.'
+
+    if action == 'SERVICE_REQUESTS_SETTING_CHANGED':
+        setting = _clean_text(payload.get('setting'), fallback='A setting')
+        target = _clean_text(payload.get('target'), fallback='a record')
+        after = _clean_text(payload.get('after'), fallback='nothing')
+        before = payload.get('before')
+        changed = f'from "{before}" to "{after}"' if before else f'to "{after}"'
+        return f'"{setting}" was set {changed} for {target}.'
+
+    if action == 'SERVICE_REQUESTS_BACKUP_SET':
+        person = _clean_text(payload.get('person'), fallback='Someone')
+        unit = _clean_text(payload.get('unit'), fallback='a unit')
+        state = 'stands in' if payload.get('is_active') else 'no longer stands in'
+        return f'{person} {state} for the supervisor of {unit} on service requests.'
+
     if action == 'SERVICE_REQUESTS_EXPORTED':
         start = _clean_text(payload.get('start'), fallback='a day')
         end = _clean_text(payload.get('end'), fallback=start)
         count = payload.get('count')
-        days = start if start == end else f'{start} to {end}'
+        days = f'all time (to {end})' if payload.get('all_time') else start if start == end else f'{start} to {end}'
+        if payload.get('own_clients'):
+            return f'Exported {count} service request{"" if count == 1 else "s"} of their own clients, submitted {days}.'
+        if payload.get('scope') == 'all':
+            return f'Exported {count} service request{"" if count == 1 else "s"} of every status, submitted {days}.'
         return f'Exported {count} reviewed service request transaction{"" if count == 1 else "s"} of {days}.'
 
     if action.startswith('SERVICE_REQUEST_'):
@@ -304,8 +329,12 @@ def build_message(action, metadata, target_type='', target_id=''):
             'SERVICE_REQUEST_PAYMENT_GRANTED': 'had a later payment granted',
             'SERVICE_REQUEST_PAYMENT_DECLINED': 'had a later payment declined',
             'SERVICE_REQUEST_PAYMENT_ADDED': 'had a payment added',
+            'SERVICE_REQUEST_PAYMENT_CONFIRMED': 'had a payment confirmed as received',
+            'SERVICE_REQUEST_PAYMENT_NOT_RECEIVED': 'had a payment marked not received',
             'SERVICE_REQUEST_REFUND_RECOMMENDED': 'was recommended to the ED by Internal Control',
             'SERVICE_REQUEST_REFUND_SENT_BACK': 'was sent back by Internal Control',
+            'SERVICE_REQUEST_REVIEW_PASSED': 'was reviewed and sent for approval',
+            'SERVICE_REQUEST_SENT_BACK': 'was sent back for changes',
             'SERVICE_REQUEST_REFUND_PAID_OUT': 'was paid out',
             'SERVICE_REQUEST_REFUND_STATUS_CHANGED': (
                 'is now ' + _humanize_token(payload.get('refund_status') or 'not refunded').lower()
@@ -331,6 +360,13 @@ def build_message(action, metadata, target_type='', target_id=''):
         fields = ', '.join(_humanize_token(field).lower() for field in changes) if isinstance(changes, dict) else ''
         name = _clean_text(payload.get('name'), fallback='a client')
         return f'{kind} client {name} updated' + (f' ({fields}).' if fields else '.')
+
+    if action in ('CREDIT_CLIENT_REPAYMENT_RECORDED', 'CREDIT_CLIENT_REPAYMENT_REVERSED'):
+        name = _clean_text(payload.get('name'), fallback='a client')
+        amount = f'{_clean_text(payload.get("currency"), fallback="")} {_clean_text(payload.get("amount"), "")}'.strip()
+        if action.endswith('REVERSED'):
+            return f'Repayment of {amount} by {name} reversed: {_clean_text(payload.get("reason"), fallback="")}'.rstrip(': ') + '.'
+        return f'Repayment of {amount} by {name} recorded (paid {_clean_text(payload.get("paid_on"), "")}).'
 
     if action in ('CREDIT_CLIENTS_IMPORTED', 'CASH_CLIENTS_IMPORTED'):
         kind = 'Cash' if action.startswith('CASH') else 'Credit'

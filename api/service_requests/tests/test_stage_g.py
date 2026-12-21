@@ -18,7 +18,7 @@ from service_requests.tests.test_review import PAST, ReviewTestBase
 class RefundTestBase(ReviewTestBase):
     def setUp(self):
         super().setUp()
-        # As in production: Tourism Accounts sees reviewed transactions only.
+        # As in production (and in Tourism Accounts' own audience, which shows it everything).
         Audience.objects.filter(purpose='view', unit=self.accounts).update(purpose='view_reviewed')
         for row in list(Audience.objects.filter(service='ticket')):
             Audience.objects.create(
@@ -30,6 +30,7 @@ class RefundTestBase(ReviewTestBase):
     def original(self, data=None, user=None):
         response = self.submit(data or self.ticket(), user=user)
         self.assertEqual(response.status_code, 201, response.data)
+        self.confirm(response.data['id'])  # only confirmed money is refunded (2026-12-21)
         return response.data
 
     def refund_data(self, original_id, key='support.pdf', **overrides):
@@ -40,6 +41,12 @@ class RefundTestBase(ReviewTestBase):
             'bank_name': 'GTBank', 'account_number': '0123456789', 'account_name': 'Afriwings Ltd',
             'evidence': self.evidence(key=key),
         }
+        # The amount is worked out as vendor refund - service charge (2026-12-21):
+        # an amount given alone sets the vendor refund to match.
+        if overrides.get('amount') not in (None, ...) and 'vendor_refund' not in overrides:
+            charge = Decimal(str(overrides.get('service_charge', data['service_charge'])))
+            data['vendor_refund'] = str(Decimal(str(overrides['amount'])) + charge)
+        data.setdefault('client_approval_files', [self.evidence(key=f'approval-{key}')])
         data.update(overrides)
         return {key: value for key, value in data.items() if value is not ...}
 
@@ -49,6 +56,7 @@ class RefundTestBase(ReviewTestBase):
         return response.data
 
     def to_final(self, refund_id):
+        self.send_for_approval(refund_id)
         self.assertEqual(self.post(f'{refund_id}/approve', user=self.manager).status_code, 200)
         response = self.post(f'{refund_id}/recommend', {'note': 'Figures checked against the airline.'}, user=self.controller)
         self.assertEqual(response.status_code, 200, response.data)
@@ -90,9 +98,10 @@ class FormTests(RefundTestBase):
         self.assertEqual(details['client_approval'], ['Say whether the client approved this refund.'])
         self.assertEqual(details['bank_name'], ['Bank name is required for a transfer.'])
         self.assertEqual(details['account_number'], ['Account number must be 10 digits.'])
-        self.assertIn('supporting document', details['evidence'][0])
+        self.assertIn('payment evidence', details['evidence'][0])
         self.assertIn('reason', details)
-        self.assertIn('amount', self.errors(self.refund_data(original['id'], amount='0')))
+        details = self.errors(self.refund_data(original['id'], amount='0'))
+        self.assertIn('must be less than the airline / vendor refund', details['service_charge'][0])
         # Checking only saves nothing.
         response = self.post('refunds', {**self.refund_data(original['id']), 'check_only': True})
         self.assertEqual(response.data, {'ok': True})
@@ -103,6 +112,7 @@ class FormTests(RefundTestBase):
         self.post(f'{cancelled["id"]}/cancel', {'reason': 'Typo'})
         self.assertIn('only a transaction that went through', self.errors(self.refund_data(cancelled['id']))['original_id'][0])
         nothing = self.original(self.ticket(pnr='NOPAY1', amount_paid='0', evidence=None, part_payment_reason='Later'))
+        self.send_for_approval(nothing['id'])
         self.post(f'{nothing["id"]}/approve', user=self.manager)
         self.post(f'{nothing["id"]}/approve', user=self.ed)
         self.assertIn('Nothing has been paid', self.errors(self.refund_data(nothing['id']))['original_id'][0])
@@ -141,13 +151,15 @@ class FlowTests(RefundTestBase):
         original = self.original()
         refund = self.refund(original['id'])
         self.assertTrue(refund['reference'].startswith('RFD-'))
-        self.assertEqual((refund['status'], refund['approval_stage'], refund['review_status']), ('pending_approval', 'first', ''))
+        self.assertEqual((refund['status'], refund['approval_stage'], refund['review_status']), ('pending_approval', 'review', ''))
         self.assertEqual(refund['refund']['original']['reference'], original['reference'])
         self.assertEqual(refund['refund']['method'], 'transfer')
         self.assertEqual(refund['payment_status'], '')
         self.assertTrue(RequestEvent.objects.filter(request_id=original['id'], action='refund_requested').exists())
-        # The first approvers are asked; the ED neither hears of it nor sees it yet.
-        told = self.told('service_request_approval_needed')
+        # The head of Operations reviews it first (2026-12-18); the first approvers hear of it;
+        # the ED neither hears of it nor sees it yet.
+        told = self.told('service_request_review_needed')
+        self.assertIn('head@example.com', told)
         self.assertIn('saleshead@example.com', told)
         self.assertNotIn(self.ed.username, told)
         self.assertFalse(self.visible_to(self.ed, refund['id']))
@@ -157,6 +169,7 @@ class FlowTests(RefundTestBase):
 
         # Internal Control cannot approve; the ED cannot approve before it.
         self.assertEqual(self.post(f'{refund["id"]}/recommend', {'note': 'ok'}, user=self.controller).status_code, 409)
+        self.send_for_approval(refund['id'])
         self.assertEqual(self.post(f'{refund["id"]}/approve', user=self.manager).status_code, 200)
         detail = self.get(refund['id'], self.controller)
         self.assertEqual(detail['approval_stage'], 'recommend')
@@ -182,7 +195,8 @@ class FlowTests(RefundTestBase):
         self.assertEqual(info['refundable'], '149300.00')
         response = self.post(f'{refund["id"]}/resubmit', self.refund_data(original['id'], key='notice.pdf', amount='15000'), user=self.agent)
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual((response.data['status'], response.data['approval_stage']), ('pending_approval', 'first'))
+        # It starts again at the head of Operations' review (2026-12-18).
+        self.assertEqual((response.data['status'], response.data['approval_stage']), ('pending_approval', 'review'))
         changes = RequestEvent.objects.get(request_id=refund['id'], action='resubmitted').changes
         self.assertIn(['Amount to refund', '12,000.00', '15,000.00'], changes)
 
@@ -190,12 +204,13 @@ class FlowTests(RefundTestBase):
         self.to_final(refund['id'])
         self.assertTrue(self.visible_to(self.ed, refund['id']))
         self.assertIn(self.ed.username, self.told('service_request_approval_needed'))
-        response = self.post(f'{refund["id"]}/approve', user=self.ed)
-        self.assertEqual((response.data['status'], response.data['review_status']), ('approved', 'awaiting'))
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.post(f'{refund["id"]}/approve', user=self.ed)
+        # The head of Operations' review before the approvals counts: Accounts is asked to pay at once.
+        self.assertEqual((response.data['status'], response.data['review_status']), ('approved', 'reviewed'))
         self.assertEqual(response.data['refund']['payout_status'], 'awaiting')
         self.assertFalse(response.data['allowed']['request_change'])
-        # Accounts is asked to pay it only once it is reviewed.
-        self.assertNotIn('acc@example.com', self.told('service_request_refund_to_pay'))
+        self.assertIn('acc@example.com', self.told('service_request_refund_to_pay'))
         original_now = self.get(original['id'], self.agent)
         self.assertEqual(original_now['refund_status'], 'partly_refunded')
         self.assertEqual([row['reference'] for row in original_now['refunds']], [refund['reference']])
@@ -203,22 +218,15 @@ class FlowTests(RefundTestBase):
         # Approved: it can no longer be cancelled, voided or sent back by the reviewer.
         self.assertEqual(self.post(f'{refund["id"]}/cancel', {'reason': 'x'}, user=self.agent).status_code, 409)
         self.assertEqual(self.post(f'{refund["id"]}/request-change', {'reason': 'x'}, user=self.ops_head).status_code, 409)
-        self.assertEqual(self.post(f'{refund["id"]}/review', user=self.ops_head).status_code, 200)
-        self.assertIn('acc@example.com', self.told('service_request_refund_to_pay'))
 
     def test_accounts_pays_a_transfer_out(self):
         original = self.original()
         refund = self.refund(original['id'], amount='149300')
         self.approved(refund['id'])
         self.assertEqual(self.get(original['id'], self.agent)['refund_status'], 'refunded')
-        # Not paid out before the head of Operations reviews it: Accounts does not see it yet.
-        self.assertFalse(self.visible_to(self.accountant, refund['id']))
-        self.assertEqual(
-            self.post(f'{refund["id"]}/pay-out', {'evidence': self.evidence(self.accountant, 'early.pdf')}, user=self.accountant).status_code,
-            404,
-        )
+        # Reviewed by the head of Operations before the approvals (2026-12-18): Accounts sees it at once.
+        self.assertTrue(self.visible_to(self.accountant, refund['id']))
         self.assertFalse(self.get(refund['id'], self.ops_head)['allowed']['pay_out'])
-        self.assertEqual(self.post(f'{refund["id"]}/review', user=self.ops_head).status_code, 200)
         detail = self.get(refund['id'], self.accountant)
         self.assertTrue(detail['allowed']['pay_out'])
         self.assertFalse(self.get(refund['id'], self.agent)['allowed']['pay_out'])
@@ -261,11 +269,15 @@ class FlowTests(RefundTestBase):
         self.assertEqual(self.post(f'{original["id"]}/void', {'reason': 'x'}).status_code, 409)
         self.assertFalse(self.get(refund['id'], self.agent)['allowed']['void'])
         self.post(f'{refund["id"]}/cancel', {'reason': 'Not needed'})
+        # Its payment is confirmed, so still no void (2026-12-21); without that it could be.
+        self.assertFalse(self.get(original['id'], self.agent)['allowed']['void'])
+        ServiceRequest.objects.filter(pk=original['id']).update(payment_confirmation='')
         self.assertTrue(self.get(original['id'], self.agent)['allowed']['void'])
 
     def test_rejected_by_the_first_approver_reaches_nobody_else(self):
         original = self.original()
         refund = self.refund(original['id'])
+        self.send_for_approval(refund['id'])
         Notification.objects.all().delete()
         response = self.post(f'{refund["id"]}/reject', {'reason': 'No airline notice.'}, user=self.manager)
         self.assertEqual(response.data['status'], 'rejected')
@@ -288,7 +300,8 @@ class RefundExportTests(RefundTestBase, ExportTestBase):
         self.approved(refund['id'])
         for request_id in (original['id'], refund['id']):
             self.move_to(request_id, PAST)
-            self.assertEqual(self.post(f'{request_id}/review', user=self.ops_head).status_code, 200)
+        # The refund is reviewed already: its early review counts (2026-12-18).
+        self.assertEqual(self.post(f'{original["id"]}/review', user=self.ops_head).status_code, 200)
         workbook = self.workbook(self.export(start=PAST.isoformat()))
         transactions = self.records(workbook['Tickets'])
         self.assertEqual([row['Reference'] for row in transactions], [original['reference']])

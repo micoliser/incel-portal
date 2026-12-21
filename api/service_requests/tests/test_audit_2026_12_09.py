@@ -142,16 +142,17 @@ class LatestApprovalTests(ExportTestBase):
 
     def test_l5_the_latest_approval_is_exported(self):
         created = self.submit(self.credit_ticket(selling_price='900000', cost_price='850000')).data  # over the limit
+        self.send_for_approval(created['id'])
         self.post(f'{created["id"]}/approve', user=self.manager)
         self.post(f'{created["id"]}/approve', user=self.ed)
-        self.post(f'{created["id"]}/review', user=self.ops_head)
         self.post(f'{created["id"]}/request-edit', {'reason': 'Fare went up'}, user=self.agent)
         self.post(f'{created["id"]}/grant-edit', user=self.ops_head)
         held = self.post(
             f'{created["id"]}/resubmit', self.credit_ticket(selling_price='950000', cost_price='900000'), user=self.agent,
         )
         self.assertEqual(held.status_code, 200, held.data)
-        self.assertEqual(held.data['approval_stage'], 'first', held.data)
+        self.assertEqual(held.data['approval_stage'], 'review', held.data)
+        self.send_for_approval(created['id'])
         self.assertEqual(self.post(f'{created["id"]}/approve', user=self.sales_head).status_code, 200)
         self.assertEqual(self.post(f'{created["id"]}/approve', user=self.ed).status_code, 200)
         self.post(f'{created["id"]}/review', user=self.ops_head)
@@ -166,6 +167,8 @@ class DecidedAlreadyTests(PartPaymentTestBase):
     def test_l6_a_decision_made_already_is_a_conflict(self):
         created = self.submit(self.part_paid()).data
         url = created['id']
+        self.send_for_approval(url)
+        self.assertEqual(self.post(f'{url}/send-back', {'reason': 'x'}, user=self.agent).status_code, 403)  # their own
         self.assertEqual(self.post(f'{url}/approve', user=self.manager).status_code, 200)
         self.assertEqual(self.post(f'{url}/approve', user=self.manager).status_code, 409)  # a double click
         self.assertEqual(self.post(f'{url}/reject', {'reason': 'No'}, user=self.sales_head).status_code, 409)  # beaten to it
@@ -179,7 +182,6 @@ class RetryTests(PartPaymentTestBase):
 
     def test_l7_a_retried_payment_is_not_added_twice(self):
         reviewed = self.reviewed(self.part_paid())
-        self.granted(reviewed['id'])
         token = str(uuid.uuid4())
         first = self.post(f'{reviewed["id"]}/payments', {**self.payment(), 'client_token': token}, user=self.agent)
         self.assertEqual(first.status_code, 200, first.data)
@@ -190,7 +192,7 @@ class RetryTests(PartPaymentTestBase):
             f'{reviewed["id"]}/payments', {**self.payment(), 'client_token': token, 'check_only': True}, user=self.agent,
         )
         self.assertEqual(checked.data, {'ok': True})
-        # Without the token it is still refused: nothing was granted.
+        # Without the token it is refused: the first is not reviewed and confirmed yet.
         self.assertEqual(self.post(f'{reviewed["id"]}/payments', self.payment(key='c.pdf'), user=self.agent).status_code, 409)
 
     def test_l7_a_retried_change_returns_what_was_saved(self):
@@ -353,6 +355,7 @@ class ConcurrencyTests(PartPaymentTestBase):
 
     def test_i4_two_first_approvals_at_once(self):
         created = self.submit(self.part_paid()).data
+        self.send_for_approval(created['id'])
         results = self.at_once(
             (self.manager, f'{created["id"]}/approve', None),
             (self.sales_head, f'{created["id"]}/approve', None),

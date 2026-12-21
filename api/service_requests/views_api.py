@@ -6,6 +6,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Count, Q, TextField
 from django.db.models.functions import Cast
 from django.http import HttpResponse
+from django.utils import timezone
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.permissions import BasePermission, IsAuthenticated
@@ -20,16 +21,22 @@ from common.params import bool_param, choice_param, date_param, int_param
 from common.storage import file_suffix, presigned_download_url, s3_client
 from common.viewsets import GenericViewSet, ListModelMixin, RetrieveModelMixin
 
-from . import access, export, refunds, review, services
+from organization.models import Department, Role, Unit
+
+from . import access, export, refunds, review, services, setup, setup_access
+from . import payments as payment_rules
 from .models import (
-    EvidenceFile, ExportPreset, HotelDetails, OtherServiceDetails, RequestEvent, RequestPayment, Service, ServiceRequest, TicketDetails, VisaDetails,
+    Audience, EmailGroup, EvidenceFile, ExportPreset, HotelDetails, OtherServiceDetails, RequestEvent, RequestPayment, Service,
+    ServiceRequest, SupervisorBackup, TicketDetails, VisaDetails,
 )
 from .serializers import (
+    ApprovalCommentSerializer,
     CommentSerializer,
     CustomExportSerializer,
     EvidenceUploadSerializer,
     ExportPresetSerializer,
-    NoteSerializer,
+    PaymentConfirmationSerializer,
+    PaymentNotReceivedSerializer,
     ReasonSerializer,
     RequestEventSerializer,
     ReviewAllSerializer,
@@ -54,9 +61,14 @@ class CanViewRequests(BasePermission):
 
 
 def awaiting(user):
-    """Requests at a stage this user approves (per service), not their own."""
+    """Requests at a stage this user decides (per service), not their own: the
+    head of Operations' review before the approvals (2026-12-18), the approvals,
+    and Internal Control's check of refunds. Not the first approval of one they
+    reviewed themselves (2026-12-21)."""
     condition = Q()
     involved = access.involvement(user)
+    for service in access.reviewable_services(user, involved=involved):
+        condition |= Q(service=service, approval_stage='review')
     for service in Service.values:
         for stage in ('first', 'final'):
             if access.can_approve(user, stage, service, involved=involved):
@@ -68,7 +80,18 @@ def awaiting(user):
         return ServiceRequest.objects.none()
     # A transaction that went through can wait for approval of a change to it (HeldChange).
     waiting = (ServiceRequest.Status.PENDING_APPROVAL, *ServiceRequest.THROUGH_STATUSES)
-    return ServiceRequest.objects.filter(condition, status__in=waiting).exclude(submitted_by=user)
+    return ServiceRequest.objects.filter(condition, status__in=waiting).exclude(submitted_by=user).exclude(
+        pk__in=review.sent_to_first_approval_by(user),
+    )
+
+
+def payments_to_confirm(user):
+    """Transactions with a payment this user (Tourism Accounts) confirms now (2026-12-21)."""
+    involved = access.involvement(user)
+    mine = [service for service in Service.values if access.can_confirm_payments(user, service, involved=involved)]
+    if not mine:
+        return ServiceRequest.objects.none()
+    return ServiceRequest.objects.filter(payment_rules.to_confirm(), service__in=mine).exclude(submitted_by=user)
 
 
 DETAILS = ('ticket', 'visa', 'hotel', 'other_service', 'package', 'refund')
@@ -96,6 +119,8 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         params = self.request.query_params
         queryset = visible & awaiting(self.request.user) if bool_param(params, 'awaiting_me') else visible
         queryset = queryset.select_related('submitted_by', *DETAILS, 'refund__original')  # L-10
+        if bool_param(params, 'to_confirm'):
+            queryset = queryset.filter(pk__in=payments_to_confirm(self.request.user).values('pk'))
         search = (params.get('search') or '').strip()
         if search:
             # Every passenger, applicant, guest and beneficiary, not only the first
@@ -135,12 +160,20 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         edit_status = choice_param(params, 'edit_status', {value for value in ServiceRequest.EditStatus.values if value})
         if edit_status:
             queryset = queryset.filter(edit_status=edit_status)
-        # Cash payment status (stage F); "unpaid" is not paid or partially paid.
+        # Cash payment status (stage F); "unpaid" is not paid or partially paid;
+        # "overdue" and "due_today" (2026-12-18): unpaid, past or on the day the client said it would pay.
         payment_status = choice_param(
-            params, 'payment_status', {*(value for value in ServiceRequest.PaymentStatus.values if value), 'unpaid'},
+            params, 'payment_status',
+            {*(value for value in ServiceRequest.PaymentStatus.values if value), 'unpaid', 'overdue', 'due_today'},
         )
-        if payment_status == 'unpaid':
-            queryset = queryset.filter(payment_status__in=['not_paid', 'partially_paid'])
+        if payment_status in ('unpaid', 'overdue', 'due_today'):
+            queryset = queryset.filter(
+                payment_status__in=['not_paid', 'partially_paid'], status__in=ServiceRequest.THROUGH_STATUSES,
+            ) if payment_status != 'unpaid' else queryset.filter(payment_status__in=['not_paid', 'partially_paid'])
+            if payment_status == 'overdue':
+                queryset = queryset.filter(pay_by__lt=review.today())
+            elif payment_status == 'due_today':
+                queryset = queryset.filter(pay_by=review.today())
         elif payment_status:
             queryset = queryset.filter(payment_status=payment_status)
         refund_status = choice_param(
@@ -159,9 +192,9 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
 
     def _detail(self, obj):
         obj = ServiceRequest.objects.select_related(
-            'submitted_by', 'client', 'cash_client', 'held_change__created_by', *PEOPLE, *DETAILS, 'refund__original', 'refund__paid_out_by',
+            'submitted_by', 'client', 'cash_client', 'held_change__created_by', *PEOPLE, *DETAILS, 'refund__original', 'refund__paid_out_by', 'payment_checked_by',
         ).prefetch_related(
-            'decisions__decided_by', 'components', 'payments__recorded_by', 'refunds__request',
+            'decisions__decided_by', 'components', 'payments__recorded_by', 'payments__payment_checked_by', 'refunds__request',
         ).get(pk=obj.pk)
         return Response(ServiceRequestDetailSerializer(obj, context={'request': self.request}).data)
 
@@ -211,7 +244,7 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
     @action(detail=False, methods=['post'])
     def refunds(self, request):
         """A refund of a transaction that went through (stage G); `check_only`
-        checks it before the supporting document is uploaded."""
+        checks it before the files are uploaded."""
         if not access.can_submit(request.user, Service.REFUND):
             raise PermissionDenied('Only Tourism / Operations can make refund requests.')
         earlier = services.submitted_with_token(request.user, _token(request.data.get('client_token')))
@@ -254,12 +287,15 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
 
     @action(detail=True, methods=['post'], url_path='send-back', url_name='send-back')
     def send_back(self, request, pk=None):
-        """Internal Control sends the refund back to its submitter for changes."""
+        """Back to its submitter for changes: Internal Control from its check of a
+        refund; since 2026-12-18 also the head of Operations from the review
+        before the approvals, and any approver."""
         body = ReasonSerializer(data=request.data)
         body.is_valid(raise_exception=True)
-        return self._detail(refunds.send_back(
-            self.get_object(), user=request.user, reason=body.validated_data['reason'], request=request,
-        ))
+        obj = self.get_object()
+        if obj.service == Service.REFUND and obj.approval_stage == ServiceRequest.ApprovalStage.RECOMMEND:
+            return self._detail(refunds.send_back(obj, user=request.user, reason=body.validated_data['reason'], request=request))
+        return self._detail(services.send_back(obj, user=request.user, reason=body.validated_data['reason'], request=request))
 
     @action(detail=True, methods=['post'], url_path='pay-out', url_name='pay-out')
     def pay_out(self, request, pk=None):
@@ -281,7 +317,13 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
 
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
-        return self._detail(services.approve(self.get_object(), user=request.user, request=request))
+        """Approve, or (the head of Operations' review) send on for approval, with
+        an optional `comment` (2026-12-18)."""
+        body = ApprovalCommentSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        return self._detail(services.approve(
+            self.get_object(), user=request.user, comment=body.validated_data['comment'], request=request,
+        ))
 
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
@@ -306,7 +348,7 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
             return Response({'ok': True}) if request.data.get('check_only') is True else self._detail(obj)
         if obj.service == Service.REFUND:
             if not refunds.can_change(request.user, obj):
-                raise Conflict('A refund can be changed only after Internal Control sends it back.')
+                raise Conflict('A refund can be changed only after it is sent back.')
             serializer = refunds.RefundSerializer(data=request.data, context={'user': request.user, 'editing': obj})
             serializer.is_valid(raise_exception=True)
             if serializer.validated_data.get('check_only'):
@@ -314,7 +356,7 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
             return self._detail(refunds.resubmit(obj, serializer.validated_data, user=request.user, request=request))
         if not services.can_resubmit(request.user, obj):
             raise Conflict(
-                'This request can be changed only after the reviewer asks for changes, '
+                'This request can be changed only after the reviewer asks for changes or sends it back, '
                 'or once the reviewer grants an edit you asked for.'
             )
         serializer = SERIALIZERS[obj.service](data=request.data, context={'editing': obj})
@@ -369,17 +411,32 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
 
     @action(detail=True, methods=['post'], url_path='request-payment', url_name='request-payment')
     def request_payment(self, request, pk=None):
-        """The submitter asks to add a later payment (an optional `note`)."""
-        body = NoteSerializer(data=request.data)
+        """No longer needed (2026-12-21): a payment is added without asking. Kept
+        so that a page opened before then is told so."""
+        self.get_object()
+        raise Conflict('You no longer need to ask: refresh the page and use "Add payment".')
+
+    @action(detail=True, methods=['post'], url_path='confirm-payment', url_name='confirm-payment')
+    def confirm_payment(self, request, pk=None):
+        """Tourism Accounts: a payment arrived."""
+        body = PaymentConfirmationSerializer(data=request.data)
         body.is_valid(raise_exception=True)
-        return self._detail(services.request_payment(
-            self.get_object(), user=request.user, note=body.validated_data.get('note', ''), request=request,
+        return self._detail(services.confirm_payment(
+            self.get_object(), user=request.user, request=request, **body.validated_data,
+        ))
+
+    @action(detail=True, methods=['post'], url_path='payment-not-received', url_name='payment-not-received')
+    def payment_not_received(self, request, pk=None):
+        """Tourism Accounts: a payment did not arrive (`reason`); it is owed again."""
+        body = PaymentNotReceivedSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        return self._detail(services.payment_not_received(
+            self.get_object(), user=request.user, request=request, **body.validated_data,
         ))
 
     @action(detail=True, methods=['post'])
     def payments(self, request, pk=None):
-        """Add the later payment the head of Operations granted (`check_only`
-        checks it before the proof is uploaded)."""
+        """Add a later payment (`check_only` checks it before the proof is uploaded)."""
         obj = self.get_object()
         if obj.submitted_by_id != request.user.pk:
             raise PermissionDenied('Only the person who submitted this transaction can add a payment.')
@@ -388,9 +445,10 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         if token and not services.can_add_payment(request.user, obj) and obj.payments.filter(client_token=token).exists():
             return Response({'ok': True}) if request.data.get('check_only') is True else self._detail(obj)
         if not services.can_add_payment(request.user, obj):
-            raise Conflict('A payment can be added once the head of Operations grants it.')
+            raise Conflict(services.payment_refusal(obj))
         serializer = PaymentSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        services.check_pay_by(obj, serializer.validated_data)
         if serializer.validated_data.get('check_only'):
             return Response({'ok': True})
         return self._detail(services.add_payment(obj, serializer.validated_data, user=request.user, request=request))
@@ -412,19 +470,25 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         """Anyone who can see the request may comment on it, closed days included."""
         body = CommentSerializer(data=request.data)
         body.is_valid(raise_exception=True)
-        event = services.comment(self.get_object(), user=request.user, text=body.validated_data['text'], request=request)
+        event = services.comment(
+            self.get_object(), user=request.user, text=body.validated_data['text'],
+            urgent=body.validated_data['urgent'], request=request,
+        )
         return Response(RequestEventSerializer(event).data, status=201)
 
     @action(detail=True, methods=['get'])
     def history(self, request, pk=None):
         obj = self.get_object()
-        events = RequestEvent.objects.filter(request=obj).select_related('actor')
+        events = RequestEvent.objects.filter(request=obj).select_related('actor').exclude(
+            action=RequestEvent.Action.REVIEWED, note=review.EARLY_REVIEW_NOTE,  # said twice before 2026-12-21
+        )
         return paginate(events, request, RequestEventSerializer, view=self)
 
     @action(detail=True, methods=['get'])
     def evidence(self, request, pk=None):
         """A link to open a proof file: the request's evidence, a later payment's
-        (`payment`) or a refund's payout proof (`payout`). `file` (1 to 5, by
+        (`payment`), a refund's payout proof (`payout`) or its client approval
+        document (`approval`, 2026-12-21). `file` (1 to 5, by
         default 1) picks one of several (2026-12-09)."""
         obj = self.get_object()
         payment_id = request.query_params.get('payment')
@@ -432,6 +496,15 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
             number = int(request.query_params.get('file') or 1)
         except ValueError:
             raise ValidationError({'file': 'Give the file number, 1 to 5.'})
+        if bool_param(request.query_params, 'approval'):
+            # A refund's client approval document (2026-12-21): every file is a row.
+            extra = obj.extra_files.filter(kind=EvidenceFile.Kind.APPROVAL, position=number).first()
+            if extra is None:
+                raise ValidationError({'file': 'There is no such file.'})
+            url = presigned_download_url(extra.object_key, file_name=extra.file_name, content_type=extra.content_type)
+            if not url:
+                raise ServiceUnavailable('The file cannot be opened right now. Please try again.')
+            return Response({'url': url})
         if bool_param(request.query_params, 'payout'):
             # A refund transfer's proof (stage G).
             details = getattr(obj, 'refund', None) if obj.service == Service.REFUND else None
@@ -477,7 +550,10 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
 
     @action(detail=False, methods=['get'], url_path='awaiting-count')
     def awaiting_count(self, request):
-        return Response({'count': awaiting(request.user).count()})
+        # `payments` (2026-12-21): payments for Tourism Accounts to confirm.
+        return Response({
+            'count': awaiting(request.user).count(), 'payments': payments_to_confirm(request.user).count(),
+        })
 
 
 class CanSeeReview(BasePermission):
@@ -522,32 +598,60 @@ class ReviewDayAllView(APIView):
 
 
 class CanExport(BasePermission):
-    message = 'Only Tourism Accounts and Internal Control export transactions.'
+    """Exporters, and salespeople for their own clients (export.rights)."""
+
+    message = 'You cannot export service requests.'
 
     def has_permission(self, request, _view):
-        return export.can_export(request.user)
+        return bool(export.rights(request.user)[0])
 
 
 class ExportView(APIView):
     """The reviewed transactions of a day (`start`) or of up to a year
-    (`start` to `end`), as an .xlsx workbook. Every export is audit-logged."""
+    (`start` to `end`), as an .xlsx workbook; `scope=all` (2026-12-21): every
+    request submitted in the days. A salesperson always gets every request of
+    their own clients (2026-12-21). Every export is audit-logged."""
 
     permission_classes = [IsAuthenticated, CanExport]
 
     def get(self, request):
+        scope = _scope(request)
+        if bool_param(request.query_params, 'all_time'):
+            return _workbook(request, *_all_time(), all_time=True, scope=scope)
         start = date_param(request.query_params, 'start')
         end = date_param(request.query_params, 'end') or start
         problems = export.check_range(start, end)
         if problems:
             raise ValidationError(problems)
-        return _workbook(request, start, end)
+        return _workbook(request, start, end, scope=scope)
 
 
-def _workbook(request, start, end, sheets=None, fields=None):
+def _scope(request):
+    scope = choice_param(request.query_params, 'scope', set(export.SCOPES)) or export.REVIEWED
+    return export.ALL if export.rights(request.user)[1] is not None else scope
+
+
+def _all_time():
+    """(first day with data, today): `all_time` (2026-12-18), with no one-year limit."""
+    today = timezone.localdate()
+    return export.all_time_start(today), today
+
+
+def _workbook(request, start, end, sheets=None, fields=None, all_time=False, scope=export.REVIEWED):
     """The export as a download, recorded in the audit log."""
-    exported = export.exportable_services(request.user)
-    content, count = export.build(start, end, user=request.user, services=exported, sheets=sheets, fields=fields)
+    exported, own = export.rights(request.user)
+    if own is not None:
+        scope = export.ALL
+    content, count = export.build(
+        start, end, user=request.user, services=exported, sheets=sheets, fields=fields, scope=scope, own=own,
+    )
     metadata = {'start': start.isoformat(), 'end': end.isoformat(), 'count': count, 'services': exported}
+    if all_time:
+        metadata['all_time'] = True
+    if scope == export.ALL:
+        metadata['scope'] = scope
+    if own is not None:
+        metadata['own_clients'] = True
     if sheets is not None:
         metadata.update(sheets=sheets, fields=fields)
     log_audit(
@@ -556,7 +660,7 @@ def _workbook(request, start, end, sheets=None, fields=None):
         metadata=metadata,
     )
     response = HttpResponse(content, content_type=export.CONTENT_TYPE)
-    response['Content-Disposition'] = f'attachment; filename="{export.file_name(start, end)}"'
+    response['Content-Disposition'] = f'attachment; filename="{export.file_name(start, end, all_time, scope, own)}"'
     response['Cache-Control'] = 'no-store'
     return response
 
@@ -567,7 +671,7 @@ class ExportChoicesView(APIView):
     permission_classes = [IsAuthenticated, CanExport]
 
     def get(self, request):
-        return Response(export.choices(export.exportable_services(request.user)))
+        return Response(export.choices(export.rights(request.user)[0], _scope(request)))
 
 
 class CustomExportView(APIView):
@@ -578,15 +682,19 @@ class CustomExportView(APIView):
 
     def post(self, request):
         body = CustomExportSerializer(
-            data=request.data, context={'services': export.exportable_services(request.user)},
+            data=request.data, context={'services': export.rights(request.user)[0]},
         )
         body.is_valid(raise_exception=True)
-        start = body.validated_data['start']
+        sheets, fields = body.validated_data['sheets'], body.validated_data['fields']
+        scope = body.validated_data['scope']
+        if body.validated_data.get('all_time'):
+            return _workbook(request, *_all_time(), sheets, fields, all_time=True, scope=scope)
+        start = body.validated_data.get('start')
         end = body.validated_data.get('end') or start
         problems = export.check_range(start, end)
         if problems:
             raise ValidationError(problems)
-        return _workbook(request, start, end, body.validated_data['sheets'], body.validated_data['fields'])
+        return _workbook(request, start, end, sheets, fields, scope=scope)
 
 
 class ExportPresetsView(APIView):
@@ -595,7 +703,7 @@ class ExportPresetsView(APIView):
     permission_classes = [IsAuthenticated, CanExport]
 
     def context(self, request):
-        return {'request': request, 'services': export.exportable_services(request.user)}
+        return {'request': request, 'services': export.rights(request.user)[0]}
 
     def get(self, request):
         presets = ExportPreset.objects.select_related('created_by')
@@ -633,7 +741,7 @@ class ExportPresetView(APIView):
     http_method_names = ['patch', 'delete', 'options']
 
     def context(self, request):
-        return {'request': request, 'services': export.exportable_services(request.user)}
+        return {'request': request, 'services': export.rights(request.user)[0]}
 
     def preset(self, request, pk):
         preset = ExportPreset.objects.select_related('created_by').filter(pk=pk).first()
@@ -656,6 +764,134 @@ class ExportPresetView(APIView):
         _log_preset(request, AuditAction.SERVICE_REQUESTS_EXPORT_PRESET_DELETED, preset)
         preset.delete()
         return Response(status=204)
+
+
+class IsSuperuser(BasePermission):
+    message = 'Only superusers change the approval setup.'
+
+    def has_permission(self, request, _view):
+        return bool(request.user and request.user.is_authenticated and request.user.is_superuser)
+
+
+class SetupView(APIView):
+    """The Approval setup page: who is in each stage of each service (setup.py).
+    Every change answers with the whole page again, as it now stands."""
+
+    permission_classes = [IsAuthenticated, IsSuperuser]
+
+    def get(self, request):
+        return Response(setup.describe())
+
+
+class SetupGroupsView(APIView):
+    permission_classes = [IsAuthenticated, IsSuperuser]
+
+    def post(self, request):
+        body = setup.AddGroupSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        setup.add_group(body.validated_data, user=request.user, request=request)
+        return Response(setup.describe(), status=201)
+
+
+class SetupGroupView(APIView):
+    """Remove a group from its stage; `?every_service=true` from the same stage of every service."""
+
+    permission_classes = [IsAuthenticated, IsSuperuser]
+
+    def delete(self, request, pk):
+        audience = Audience.objects.filter(pk=pk).first()
+        if audience is None:
+            raise NotFound('No such group.')
+        setup.remove_group(
+            audience, user=request.user, every_service=bool_param(request.query_params, 'every_service'), request=request,
+        )
+        return Response(setup.describe())
+
+
+class SetupBackupsView(APIView):
+    permission_classes = [IsAuthenticated, IsSuperuser]
+
+    def post(self, request):
+        body = setup.BackupSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        setup.add_backup(body.validated_data, user=request.user, request=request)
+        return Response(setup.describe(), status=201)
+
+
+class SetupBackupView(APIView):
+    permission_classes = [IsAuthenticated, IsSuperuser]
+
+    def delete(self, request, pk):
+        backup = SupervisorBackup.objects.filter(pk=pk).first()
+        if backup is None:
+            raise NotFound('No such backup.')
+        setup.remove_backup(backup, user=request.user, request=request)
+        return Response(setup.describe())
+
+
+class SetupSettingView(APIView):
+    """Settings of a unit, a department or a role (setup_access.py): only the ones sent change."""
+
+    permission_classes = [IsAuthenticated, IsSuperuser]
+    model = None
+    serializer_class = None
+
+    def patch(self, request, pk):
+        obj = self.model.objects.filter(pk=pk, is_active=True).first()
+        if obj is None:
+            raise NotFound(f'No such {self.model._meta.verbose_name}.')
+        body = self.serializer_class(obj, data=request.data, partial=True)
+        body.is_valid(raise_exception=True)
+        if not body.validated_data:
+            raise ValidationError('Choose a setting to change.')
+        setup_access.change(obj, body.validated_data, user=request.user, request=request)
+        return Response(setup.describe())
+
+
+class SetupUnitView(SetupSettingView):
+    model = Unit
+    serializer_class = setup_access.UnitSerializer
+
+
+class SetupDepartmentView(SetupSettingView):
+    model = Department
+    serializer_class = setup_access.DepartmentSerializer
+
+
+class SetupRoleView(SetupSettingView):
+    model = Role
+    serializer_class = setup_access.RoleSerializer
+
+
+class SetupEmailGroupsView(APIView):
+    permission_classes = [IsAuthenticated, IsSuperuser]
+
+    def post(self, request):
+        body = setup_access.EmailGroupSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        setup_access.save_email_group(body.validated_data, user=request.user, request=request)
+        return Response(setup.describe(), status=201)
+
+
+class SetupEmailGroupView(APIView):
+    permission_classes = [IsAuthenticated, IsSuperuser]
+
+    def _group(self, pk):
+        group = EmailGroup.objects.filter(pk=pk).first()
+        if group is None:
+            raise NotFound('No such shared address.')
+        return group
+
+    def patch(self, request, pk):
+        group = self._group(pk)
+        body = setup_access.EmailGroupSerializer(group, data=request.data, partial=True)
+        body.is_valid(raise_exception=True)
+        setup_access.save_email_group(body.validated_data, group=group, user=request.user, request=request)
+        return Response(setup.describe())
+
+    def delete(self, request, pk):
+        setup_access.remove_email_group(self._group(pk), user=request.user, request=request)
+        return Response(setup.describe())
 
 
 class EvidenceUploadUrlView(APIView):

@@ -14,6 +14,7 @@ import { fieldErrors, formatMoney } from "@/lib/api/clients";
 import {
   addPayment,
   checkPayment,
+  lagosToday,
   describeProofs,
   FOREIGN_CURRENCIES,
   proofFields,
@@ -30,7 +31,7 @@ import { cn } from "@/lib/utils";
 type Errors = Record<string, string>;
 
 /**
- * Adds the later payment the head of Operations granted: the amount (in Naira
+ * Adds a later payment: the amount (in Naira
  * or another currency with that day's rate) and its proof. The payment is
  * checked first, the proof uploaded only then, and the payment saved last.
  */
@@ -50,6 +51,8 @@ export function AddPaymentDialog({
   const [currency, setCurrency] = useState(request.pricing_currency);
   const [rate, setRate] = useState(request.pricing_rate ?? "");
   const [files, setFiles] = useState<ProofFile[]>([]);
+  // The new day the client will pay, when this payment still leaves something owed (2026-12-18).
+  const [payBy, setPayBy] = useState("");
   const [errors, setErrors] = useState<Errors>({});
   const [stage, setStage] = useState<"" | "checking" | "uploading" | "saving">("");
   const owed = request.balance_due;
@@ -82,6 +85,7 @@ export function AddPaymentDialog({
       amount: amount.replace(/,/g, "").trim(),
       currency: foreign ? currency : "",
       rate: foreign ? rate.replace(/,/g, "").trim() : null,
+      pay_by: payBy || null,
     };
     try {
       setStage("checking");
@@ -159,6 +163,22 @@ export function AddPaymentDialog({
               onChange={(event) => setAmount(event.target.value)}
               aria-invalid={Boolean(errors.amount)}
               className={cn("max-w-xs", errors.amount && "border-destructive")}
+            />
+          </Field>
+          <Field
+            id="payment-pay_by"
+            label="Client will pay the rest by"
+            error={errors.pay_by}
+            hint="Needed if something is still owed after this payment. Everyone told about it is reminded on that day."
+          >
+            <Input
+              id="payment-pay_by"
+              type="date"
+              value={payBy}
+              min={lagosToday()}
+              onChange={(event) => setPayBy(event.target.value)}
+              aria-invalid={Boolean(errors.pay_by)}
+              className={cn("max-w-xs", errors.pay_by && "border-destructive")}
             />
           </Field>
           <div>

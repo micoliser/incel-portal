@@ -105,7 +105,9 @@ export default function CashClientsPage() {
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-foreground">Cash clients</h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              Clients who pay cash. Pick one on a cash request, or type a name that is not on the list.
+              {me?.own_clients_only && !me.can_submit_requests
+                ? "Your clients who pay cash."
+                : "Clients who pay cash. Pick one on a cash request, or type a name that is not on the list."}
             </p>
           </div>
         </div>

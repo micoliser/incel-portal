@@ -17,6 +17,7 @@ import {
   type WizardService,
   type ServiceRequestDetail,
 } from "@/lib/api/service-requests";
+import { EMPTY_TRIP, checkTrip, savedTrip, type Flight, type Trip } from "@/lib/flights";
 
 /** The API refuses a bigger rate (no currency is worth more Naira than this). */
 const MAX_EXCHANGE_RATE = 1_000_000;
@@ -154,9 +155,12 @@ export type TicketValues = {
   passengers: string[];
   airline: string;
   pnr: string;
+  trip: Trip;
   departure_date: string;
   return_date: string;
   route: string;
+  /** Multiple flights only, each with its route and date. */
+  flights: Flight[];
   vendor: string;
   // Visa
   applicants: string[];
@@ -209,6 +213,8 @@ export type TicketValues = {
   proofs: ProofFile[];
   /** Cash received below the selling price (nothing included): why. It then needs the approvals. */
   part_payment_reason: string;
+  /** ...and the day the client will pay the rest (YYYY-MM-DD, 2026-12-18). */
+  pay_by: string;
   confirm_zero_revenue: boolean;
 };
 
@@ -224,9 +230,7 @@ export const EMPTY_VALUES: TicketValues = {
   passengers: [""],
   airline: "",
   pnr: "",
-  departure_date: "",
-  return_date: "",
-  route: "",
+  ...EMPTY_TRIP,
   vendor: "",
   applicants: [""],
   country: "",
@@ -263,6 +267,7 @@ export const EMPTY_VALUES: TicketValues = {
   amount_paid: "",
   proofs: [],
   part_payment_reason: "",
+  pay_by: "",
   confirm_zero_revenue: false,
 };
 
@@ -325,7 +330,8 @@ export function valuesFrom(request: ServiceRequestDetail, client: CreditClient |
     pnr: text(ticket?.pnr),
     departure_date: text(ticket?.departure_date),
     return_date: text(ticket?.return_date),
-    route: text(ticket?.route),
+    route: ticket?.flights ? "" : text(ticket?.route),
+    ...savedTrip(ticket?.flights, ticket?.return_date),
     vendor: text(ticket?.vendor ?? visa?.vendor ?? hotel?.vendor ?? other?.vendor),
     applicants: people(visa?.applicants),
     country: text(visa?.country),
@@ -363,6 +369,7 @@ export function valuesFrom(request: ServiceRequestDetail, client: CreditClient |
     amount_paid: typed(paymentFx, request.foreign_amount_paid, request.amount_paid),
     proofs: proofsOf(request.evidence, request.evidence_files),
     part_payment_reason: request.part_payment_reason,
+    pay_by: request.pay_by ?? "",
   };
 }
 
@@ -396,9 +403,11 @@ export type ComponentValues = {
   passengers: string[];
   airline: string;
   pnr: string;
+  trip: Trip;
   departure_date: string;
   return_date: string;
   route: string;
+  flights: Flight[];
   applicants: string[];
   country: string;
   visa_type: string;
@@ -438,9 +447,7 @@ const BLANK_COMPONENT: Omit<ComponentValues, "key" | "kind"> = {
   passengers: [""],
   airline: "",
   pnr: "",
-  departure_date: "",
-  return_date: "",
-  route: "",
+  ...EMPTY_TRIP,
   applicants: [""],
   country: "",
   visa_type: "",
@@ -477,6 +484,10 @@ export function withPrefills(component: ComponentValues, values: TicketValues): 
   for (const [field, source] of Object.entries(PREFILLS[component.kind])) {
     if (source && !component.edited.includes(field)) next[field] = fromPackage(values, source);
   }
+  // A flight is a return when the package has an end date, until its trip type or return date is changed.
+  if (component.kind === "ticket" && !component.edited.includes("trip") && !component.edited.includes("return_date")) {
+    next.trip = next.return_date ? "return" : "one_way";
+  }
   return withComponentPeople(component, next as ComponentValues);
 }
 
@@ -506,8 +517,9 @@ function componentFrom(component: ServiceRequestDetail["components"][number], pr
   };
   const listOf = (name: string) => {
     const value = details[name];
-    return Array.isArray(value) && value.length ? [...value] : [""];
+    return Array.isArray(value) && value.length ? (value as string[]).slice() : [""];
   };
+  const flights = component.kind === "ticket" ? (details.flights as Flight[] | null | undefined) : null;
   const discount = component.kind === "ticket" && Boolean(textOf("published_fare"));
   const discountFx = discount && Boolean(textOf("discount_currency"));
   const discountAmount = (name: string) => textOf(discountFx ? `foreign_${name}` : name);
@@ -536,7 +548,8 @@ function componentFrom(component: ServiceRequestDetail["components"][number], pr
     pnr: textOf("pnr"),
     departure_date: textOf("departure_date"),
     return_date: textOf("return_date"),
-    route: textOf("route"),
+    route: flights ? "" : textOf("route"),
+    ...savedTrip(flights, textOf("return_date")),
     applicants: listOf("applicants"),
     country: textOf("country"),
     visa_type: textOf("visa_type"),
@@ -897,7 +910,6 @@ export function followDiscount(next: TicketValues, field: keyof TicketValues): T
 }
 
 const PNR = /^[A-Z0-9]{5,8}$/;
-const ROUTE = /^[A-Z]{3}(-[A-Z]{3})+$/;
 
 export type Errors = Record<string, string>;
 
@@ -971,7 +983,7 @@ export function checkStep(step: StepId, values: TicketValues): Errors {
       const putOn = (field: string, message: string) => {
         errors[`prices.${person.index}.${field}`] = message;
       };
-      checkPersonPrice(person.price, f.discountUsed, putOn, f.people[n], true);
+      checkPersonPrice(person.price, f.discountUsed, putOn, f.people[n]);
     });
   }
 
@@ -981,6 +993,9 @@ export function checkStep(step: StepId, values: TicketValues): Errors {
     if (paid !== null && paid < 0) errors.amount_paid = "Amount received cannot be negative.";
     else if (paid !== null && f.partPaid && !values.part_payment_reason.trim()) {
       errors.part_payment_reason = "Say why the client paid less than the selling price.";
+    }
+    if (paid !== null && paid >= 0 && f.partPaid && !values.pay_by) {
+      errors.pay_by = "Enter the day the client will pay the rest.";
     }
     if (paid !== 0 && !values.proofs.length) {
       errors.evidence = "Attach the payment evidence (an image or a PDF).";
@@ -1012,10 +1027,10 @@ function checkFx(fx: Fx, rate: string, section: "discount" | "pricing" | "paymen
 type Put = (field: string, message: string) => void;
 
 /**
- * One person's prices, by the rules a whole booking has. `eachRevenue`: refuse
- * a revenue below zero (a package's people are checked on its total only).
+ * One person's prices, by the rules a whole booking has. Nobody is priced at a
+ * loss, on a package's items too.
  */
-function checkPersonPrice(price: PersonPrice, discount: boolean, put: Put, figures: PersonFigures | undefined, eachRevenue: boolean) {
+function checkPersonPrice(price: PersonPrice, discount: boolean, put: Put, figures: PersonFigures | undefined) {
   const value = (field: keyof PersonPrice, label: string) => {
     const raw = price[field].trim();
     if (!raw) {
@@ -1042,11 +1057,11 @@ function checkPersonPrice(price: PersonPrice, discount: boolean, put: Put, figur
   }
   const selling = value("selling_price", "Selling price");
   if (selling !== null && selling <= 0) put("selling_price", "Selling price must be more than 0.");
-  else if (selling !== null && eachRevenue && figures && isNegative(figures)) put("selling_price", "Selling price is below the cost price.");
+  else if (selling !== null && figures && isNegative(figures)) put("selling_price", "Selling price is below the cost price.");
 }
 type DetailSource = Pick<
   ComponentValues,
-  | "passengers" | "airline" | "pnr" | "departure_date" | "return_date" | "route" | "applicants" | "country"
+  | "passengers" | "airline" | "pnr" | "departure_date" | "return_date" | "route" | "trip" | "flights" | "applicants" | "country"
   | "visa_type" | "guests" | "check_in" | "check_out" | "hotel_name" | "location" | "service_type" | "provider"
   | "service_date" | "duration" | "vendor" | "beneficiaries"
 >;
@@ -1083,13 +1098,7 @@ export function checkDetails(kind: ComponentKind, src: DetailSource, put: Put) {
     const pnr = src.pnr.replace(/\s/g, "").toUpperCase();
     if (!pnr) put("pnr", "PNR is required.");
     else if (!PNR.test(pnr)) put("pnr", "PNR must be 5 to 8 letters and numbers, e.g. AB3ZKB.");
-    if (!src.departure_date) put("departure_date", "Departure date is required.");
-    if (src.return_date && src.departure_date && src.return_date < src.departure_date) {
-      put("return_date", "Return date cannot be before the departure date.");
-    }
-    const route = src.route.replace(/\s/g, "").toUpperCase();
-    if (!route) put("route", "Route is required.");
-    else if (!ROUTE.test(route)) put("route", "Route must be airport codes separated by hyphens, e.g. LOS-ABV.");
+    checkTrip(src, put);
     required("vendor", "Vendor");
   }
 }
@@ -1104,7 +1113,7 @@ function checkComponentPricing(
   const discount = component.kind === "ticket" && component.discount;
   if (discount) checkFx(part.discountFx, component.discount_rate, "discount", put);
   pricedPeople(component[COMPONENT_PEOPLE[component.kind].field], component.prices).forEach((person, n) => {
-    checkPersonPrice(person.price, discount, (field, message) => put(`prices.${person.index}.${field}`, message), part.people[n], false);
+    checkPersonPrice(person.price, discount, (field, message) => put(`prices.${person.index}.${field}`, message), part.people[n]);
   });
   if (component.kind === "ticket") {
     const pnr = component.pnr.replace(/\s/g, "").toUpperCase();
@@ -1128,6 +1137,7 @@ export const FIELD_STEP: Record<string, StepId> = {
   departure_date: "details",
   return_date: "details",
   route: "details",
+  flights: "details",
   vendor: "details",
   applicants: "details",
   country: "details",
@@ -1165,5 +1175,6 @@ export const FIELD_STEP: Record<string, StepId> = {
   payment_rate: "settlement",
   evidence: "settlement",
   part_payment_reason: "settlement",
+  pay_by: "settlement",
   confirm_zero_revenue: "review",
 };

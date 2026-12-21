@@ -1,5 +1,5 @@
 """Up to five proof files per upload (2026-12-09): a request's payment evidence,
-a later payment's proof, a refund's supporting documents and its payout proof.
+a later payment's proof, a refund's payment evidence and its payout proof.
 The first file stays in the owner's own columns (and `evidence`); a form that
 sends only `evidence` works as before."""
 
@@ -99,7 +99,6 @@ class RequestEvidenceTests(ExportTestBase):
 class PaymentProofTests(PartPaymentTestBase):
     def test_a_later_payment_with_two_files(self):
         reviewed = self.reviewed(self.part_paid())
-        self.granted(reviewed['id'])
         files = [named(self.evidence(key='p1.pdf'), 'p1.pdf'), named(self.evidence(key='p2.pdf'), 'p2.pdf')]
         response = self.post(f'{reviewed["id"]}/payments', {'amount': '49300', 'evidence_files': files}, user=self.agent)
         self.assertIn(response.status_code, (200, 201), response.data)
@@ -114,7 +113,6 @@ class PaymentProofTests(PartPaymentTestBase):
 
     def test_a_payment_needs_a_file(self):
         reviewed = self.reviewed(self.part_paid())
-        self.granted(reviewed['id'])
         response = self.post(f'{reviewed["id"]}/payments', {'amount': '49300'}, user=self.agent)
         self.assertEqual(response.data['error']['details']['evidence'], ['Attach the payment evidence (an image or a PDF).'])
 
@@ -125,8 +123,8 @@ class RefundFileTests(RefundTestBase):
         supporting = [named(self.evidence(key='s1.pdf'), 's1.pdf'), named(self.evidence(key='s2.pdf'), 's2.pdf')]
         refund = self.refund(original['id'], amount='149300', evidence=..., evidence_files=supporting)
         self.assertEqual([item['file_name'] for item in refund['evidence_files']], ['s1.pdf', 's2.pdf'])
-        self.approved(refund['id'])
-        self.assertEqual(self.post(f'{refund["id"]}/review', user=self.ops_head).status_code, 200)
+        # The head of Operations' review before the approvals counts (2026-12-18): payable once approved.
+        self.assertEqual(self.approved(refund['id'])['review_status'], 'reviewed')
         proof = [
             named(self.evidence(self.accountant, 't1.pdf'), 't1.pdf'),
             named(self.evidence(self.accountant, 't2.pdf'), 't2.pdf'),
@@ -138,7 +136,7 @@ class RefundFileTests(RefundTestBase):
         link = f'{BASE}/{refund["id"]}/evidence'
         self.assertIn(self.client.get(link, {'payout': 'true', 'file': 2}).status_code, (200, 503))
 
-    def test_a_refund_needs_a_supporting_document(self):
+    def test_a_cash_refund_needs_payment_evidence(self):
         original = self.original()
         response = self.post('refunds', self.refund_data(original['id'], evidence=...), user=self.agent)
-        self.assertEqual(response.data['error']['details']['evidence'], ['Attach the supporting document (an image or a PDF).'])
+        self.assertEqual(response.data['error']['details']['evidence'], ['Attach the payment evidence: proof the client paid (an image or a PDF).'])

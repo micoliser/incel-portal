@@ -44,21 +44,26 @@ async function fillContact(dialog: Locator) {
   await field(dialog, "Contact person").fill("Ngozi Eze");
   await field(dialog, "Phone").fill("+234 803 555 0101");
   await field(dialog, "Email").fill("ngozi@example.com");
+  await field(dialog, "Address").fill("1 Marina, Lagos");
 }
 
-const CONTACT_HEADERS = ["Contact Person", "Phone", "Email"];
-const CONTACT_VALUES = ["Ada Obi", "+234 803 123 4567", "ada@example.com"];
+const CONTACT_HEADERS = ["Contact Person", "Phone", "Email", "Address"];
+const CONTACT_VALUES = ["Ada Obi", "+234 803 123 4567", "ada@example.com", "1 Marina, Lagos"];
 
 /**
  * A spreadsheet as the import page receives it: a CSV file built from rows.
- * Contact person, phone and email are required, so they are added unless the
+ * Contact person, phone, email and address are required, so they are added unless the
  * header already has an Email column or `contacts` is false.
  */
 function csv(name: string, rows: Array<Array<string | number>>, contacts = true) {
-  const withContacts =
-    contacts && rows.length && !rows[0].some((cell) => String(cell).trim().toLowerCase() === "email")
+  const has = (header: string) => rows.length > 0 && rows[0].some((cell) => String(cell).trim().toLowerCase() === header);
+  const withContacts = !contacts || !rows.length
+    ? rows
+    : !has("email")
       ? [[...rows[0], ...CONTACT_HEADERS], ...rows.slice(1).map((row) => [...row, ...CONTACT_VALUES])]
-      : rows;
+      : !has("address")
+        ? [[...rows[0], "Address"], ...rows.slice(1).map((row) => [...row, "1 Marina, Lagos"])]
+        : rows;
   const text = withContacts
     .map((row) => row.map((cell) => (/[",\n]/.test(String(cell)) ? `"${String(cell).replace(/"/g, '""')}"` : cell)).join(","))
     .join("\n");
@@ -174,6 +179,7 @@ test.describe("adding and editing credit clients", () => {
     await expect(dialog.getByText("Contact person is required.")).toBeVisible();
     await expect(dialog.getByText("Phone is required.")).toBeVisible();
     await expect(dialog.getByText("Email is required.")).toBeVisible();
+    await expect(dialog.getByText("Address is required for a credit client.")).toBeVisible();
     await expect(dialog.getByText("Credit limit is required.")).toBeVisible();
     await expect(dialog.getByText("Credit days is required.")).toBeVisible();
 
@@ -183,6 +189,7 @@ test.describe("adding and editing credit clients", () => {
     await field(dialog, "Contact person").fill("Ngozi Eze");
     await field(dialog, "Phone").fill("12");
     await field(dialog, "Email").fill("ngozi@example.com");
+    await field(dialog, "Address").fill("1 Marina, Lagos");
     await field(dialog, "Credit limit").fill("2,000,000");
     await field(dialog, "Credit days").fill("45");
     await field(dialog, "Credit utilization").fill("2500000");
@@ -316,7 +323,7 @@ test.describe("importing credit clients", () => {
     const alert = main(page).getByRole("alert");
     await expect(alert).toContainText("This file can't be imported yet");
     await expect(alert).toContainText(
-      "Required columns are missing: Contact Person, Phone, Email, Credit Limit, Credit Days.",
+      "Required columns are missing: Contact Person, Phone, Email, Address, Credit Limit, Credit Days.",
     );
     await expect(main(page).getByRole("button", { name: "Confirm import" })).toHaveCount(0);
   });
@@ -435,5 +442,76 @@ test.describe("importing credit clients", () => {
     await search(page, twin);
     await expect(main(page).getByText("1 client match")).toBeVisible();
     await expect(clientRow(page, twin.toLowerCase())).toContainText("₦200.00");
+  });
+});
+
+test.describe("credit client repayments (Tourism Accounts)", () => {
+  test.use({ role: "warehouse" }); // Wale stands in for Tourism Accounts
+
+  // The e2e stack has no object storage (its endpoint is 127.0.0.1:9): stand in for it.
+  test.beforeEach(async ({ page }) => {
+    await page.route("http://127.0.0.1:9/**", (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET, PUT",
+          "Access-Control-Allow-Headers": "*",
+        },
+      }),
+    );
+  });
+
+  test("records a repayment with its proof, then reverses it", async ({ page }) => {
+    await openClient(page, CLIENTS.active.name);
+    const body = main(page);
+    await expect(body.getByRole("heading", { name: "Figures" })).toBeVisible();
+    await expect(body.getByRole("heading", { name: "Activity" })).toBeVisible();
+    await expect(body.getByRole("heading", { name: /^Requests/ })).toBeVisible();
+
+    await body.getByRole("button", { name: "Record repayment" }).click();
+    const dialog = page.getByRole("dialog");
+    // Checked before anything is uploaded or sent.
+    await dialog.getByRole("textbox", { name: /^Amount repaid/ }).fill("2,000,000");
+    await dialog.getByRole("button", { name: "Record repayment" }).click();
+    await expect(dialog.getByText(/The client owes .*: the repayment cannot be more\./)).toBeVisible();
+    await expect(dialog.getByText("Attach the proof of repayment (an image or a PDF).")).toBeVisible();
+
+    await dialog.getByRole("textbox", { name: /^Amount repaid/ }).fill("250,000");
+    await dialog.getByRole("textbox", { name: /^Note/ }).fill("Transfer ref E2E-1");
+    await page.locator("#ticket-evidence").setInputFiles({
+      name: "repayment.pdf",
+      mimeType: "application/pdf",
+      buffer: Buffer.from("%PDF-1.4 e2e repayment"),
+    });
+    await dialog.getByRole("button", { name: "Record repayment" }).click();
+    await expect(dialog).toHaveCount(0);
+
+    // What it owes went down by the repayment, and it is in the activity.
+    await expect(body.getByText("₦1,000,000.00").first()).toBeVisible();
+    await expect(body.getByText(`${USERS.warehouse.name} recorded a repayment of NGN 250,000.00, paid`)).toBeVisible();
+    await expect(body.getByText("Transfer ref E2E-1")).toBeVisible();
+
+    // A mistake is reversed with a reason, and what it owes goes back up.
+    await body.getByRole("button", { name: "Reverse", exact: true }).click();
+    const reverse = page.getByRole("dialog");
+    await reverse.getByRole("button", { name: "Reverse repayment" }).click();
+    await expect(reverse.getByText("Say why it is reversed.")).toBeVisible();
+    await reverse.getByRole("textbox", { name: /^Why/ }).fill("Recorded on the wrong client");
+    await reverse.getByRole("button", { name: "Reverse repayment" }).click();
+    await expect(reverse).toHaveCount(0);
+    await expect(body.getByText("Reversed", { exact: true })).toBeVisible();
+    await expect(body.getByText(/reversed the repayment of NGN 250,000.00\. Why: Recorded on the wrong client/)).toBeVisible();
+    await expect(body.getByText("₦1,250,000.00").first()).toBeVisible();
+  });
+});
+
+test.describe("credit client repayments for a viewer", () => {
+  test.use({ role: "staff" });
+
+  test("are listed but cannot be recorded", async ({ page }) => {
+    await openClient(page, CLIENTS.active.name);
+    await expect(main(page).getByRole("heading", { name: "Repayments" })).toBeVisible();
+    await expect(main(page).getByRole("button", { name: "Record repayment" })).toHaveCount(0);
   });
 });

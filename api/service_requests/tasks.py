@@ -29,10 +29,20 @@ def tell_accounts_of_reviewed_days() -> dict[str, int]:
 
 @shared_task(name='service_requests.remind_unpaid_balances')
 def remind_unpaid_balances() -> dict[str, int]:
-    """Mondays at 9:00 Lagos time: each person told about cash transactions that
-    still owe money gets one list of them."""
+    """Mondays at 9:00 Lagos time: each person told about cash transactions
+    whose payment is overdue gets one list of them (2026-12-18)."""
     from .services import remind_unpaid_balances as _remind
 
     people = _remind()
     logger.info('Service request unpaid balance reminders: %d people', people)
+    return {'people': people}
+
+
+@shared_task(name='service_requests.remind_payments_due')
+def remind_payments_due() -> dict[str, int]:
+    """Daily at 9:00 Lagos time: the part payments the clients said they would make today (2026-12-18)."""
+    from .services import remind_payments_due as _remind
+
+    people = _remind()
+    logger.info('Service request payments due today: %d people told', people)
     return {'people': people}

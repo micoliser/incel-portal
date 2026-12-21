@@ -1,7 +1,7 @@
 """Check that every service request service has the people it needs.
 
-Run after `migrate` on a deploy, and again after the audiences are edited in
-Django admin:
+Run after `migrate` on a deploy, and again after the audiences are edited on
+the portal's Approval setup page or in Django admin:
 
     python manage.py check_service_requests_setup            # counts
     python manage.py check_service_requests_setup --people   # and their names
@@ -21,13 +21,7 @@ from common.users import display_name
 from organization.models import Department, Unit
 from service_requests.access import users_for
 from service_requests.models import Audience, Service
-
-REQUIRED = (
-    Audience.Purpose.SUBMIT, Audience.Purpose.FIRST_APPROVAL, Audience.Purpose.FINAL_APPROVAL,
-    Audience.Purpose.REVIEW,
-)
-# Needed by refunds only: Internal Control recommends them, Tourism Accounts pays them out.
-REFUND_ONLY = (Audience.Purpose.RECOMMEND, Audience.Purpose.ACCOUNTS)
+from service_requests.setup import is_required, only_reviewer_approves
 
 
 def describe(audience):
@@ -49,6 +43,11 @@ def describe(audience):
         if not department.is_active:
             problem = 'the department is inactive'
         return f'line manager of department {department.code}', problem
+    if audience.kind == Audience.Kind.PERSON:
+        person = audience.person
+        profile = getattr(person, 'staff_profile', None)
+        active = person.is_active and profile is not None and profile.is_active
+        return display_name(person), '' if active else 'the person is inactive'
     role = audience.role
     return f'role {role.code}', '' if role.is_active else 'the role is inactive'
 
@@ -62,7 +61,7 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         errors, warnings = [], []
         audiences = Audience.objects.filter(is_active=True).select_related(
-            'unit__department', 'department', 'role',
+            'unit__department', 'department', 'role', 'person',
         )
 
         for service in Service.values:
@@ -75,7 +74,7 @@ class Command(BaseCommand):
                 people = list(users_for(service, purpose).order_by('first_name', 'last_name', 'email'))
                 purpose_label = Audience.Purpose(purpose).label
                 line = f'  {purpose_label}: {len(people)} active {"person" if len(people) == 1 else "people"}'
-                required = purpose in REQUIRED or (purpose in REFUND_ONLY and service == Service.REFUND)
+                required = is_required(service, purpose)
                 if not people and required:
                     self.stdout.write(self.style.ERROR(line))
                     errors.append(f'{label}: nobody active for "{purpose_label}".')
@@ -84,6 +83,12 @@ class Command(BaseCommand):
                     warnings.append(f'{label}: nobody for "{purpose_label}".')
                 else:
                     self.stdout.write(line)
+                    alone = only_reviewer_approves(service) if purpose == Audience.Purpose.FIRST_APPROVAL else None
+                    if alone:
+                        errors.append(
+                            f'{label}: {display_name(alone)} is the only first approver and also reviews; nobody can '
+                            'give the first approval of what they review.'
+                        )
                 for audience in rows:
                     text, problem = describe(audience)
                     self.stdout.write(f'      from {text}' + (f'  <- {problem}' if problem else ''))
@@ -121,6 +126,37 @@ class Command(BaseCommand):
                 'Cash clients: no active unit is set to manage them, so only credit client managers can add them '
                 '(Tourism Accounts and Operations should: set "Cash client access" on the unit in Django admin).'
             )
+
+        # Group mailboxes (2026-12-18; migration 0031).
+        from service_requests.models import EmailGroup
+
+        self.stdout.write(self.style.MIGRATE_HEADING('\nEmail groups'))
+        groups = EmailGroup.objects.filter(is_active=True).select_related('unit__department')
+        for group in groups:
+            unit = group.unit
+            where = f'{unit.department.code}/{unit.code}' if unit.department_id else unit.code
+            extra = ', and every request' if group.every_request else ''
+            inactive = ' (UNIT INACTIVE: nobody is emailed here)' if not unit.is_active else ''
+            self.stdout.write(f'  {group.address}: unit {where}{extra}{inactive}')
+        if not groups.exists():
+            warnings.append(
+                'Email groups: none, so every email goes to each person '
+                '(add them in Django admin: Service requests > Email groups).'
+            )
+
+        # Supervisor backups (2026-12-18; migration 0032): the head of Operations' backup.
+        from service_requests.models import SupervisorBackup
+
+        self.stdout.write(self.style.MIGRATE_HEADING('\nSupervisor backups'))
+        backups = SupervisorBackup.objects.filter(is_active=True).select_related('unit__department', 'person')
+        for backup in backups:
+            unit = backup.unit
+            where = f'{unit.department.code}/{unit.code}' if unit.department_id else unit.code
+            profile = getattr(backup.person, 'staff_profile', None)
+            problem = '' if backup.person.is_active and profile and profile.is_active else ' (INACTIVE: not used)'
+            self.stdout.write(f'  unit {where}: {display_name(backup.person)}{problem}')
+        if not backups.exists():
+            self.stdout.write('  none (add one on the portal\'s Approval setup page)')
 
         if warnings:
             self.stdout.write(self.style.WARNING('\nWarnings:'))

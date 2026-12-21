@@ -12,7 +12,7 @@ from clients.models import CreditClient
 from common.test_utils import BaseAPITestCase
 from notifications.models import Notification
 from organization.models import Department, Unit
-from service_requests.models import Audience, ServiceRequest
+from service_requests.models import Audience, RequestPayment, ServiceRequest
 from service_requests.services import evidence_prefix, request_title
 
 User = get_user_model()
@@ -73,11 +73,12 @@ class RequestTestBase(BaseAPITestCase):
 
         self.client_ngn = CreditClient.objects.create(
             name='Beamco', tin='12345678', credit_limit=Decimal('1000000'), credit_utilization=Decimal('200000'),
-            credit_days=30, contact_person='A', phone='08031234567', email='a@b.com',
+            credit_days=30, contact_person='A', phone='08031234567', email='a@b.com', address='1 Marina, Lagos',
         )
         self.client_usd = CreditClient.objects.create(
             name='Desert Rose', tin='87654321', credit_limit=Decimal('20000'), credit_utilization=Decimal('0'),
             credit_days=30, currency='USD', contact_person='B', phone='08031234567', email='b@b.com',
+            address='2 Broad St, Lagos',
         )
 
     def person(self, name, department, unit=None, role=None):
@@ -102,6 +103,8 @@ class RequestTestBase(BaseAPITestCase):
             'passengers': ['STELLA CHIZENA ENOCK'], 'airline': 'ENUGU AIR', 'pnr': 'AB3ZKB',
             'departure_date': '2026-12-20', 'route': 'los-abv', 'vendor': 'ENUGU AIR PLATFORM',
             'selling_price': '149300', 'cost_price': '146300', 'amount_paid': '149300', 'evidence': self.evidence(),
+            # Used only when part paid (2026-12-18): the day the client will pay the rest.
+            'pay_by': str(timezone.localdate()),
         }
         data.update(overrides)
         return {key: value for key, value in data.items() if value is not ...}
@@ -114,9 +117,22 @@ class RequestTestBase(BaseAPITestCase):
         base.update(overrides)
         return self.ticket(**base)
 
+    def confirm(self, request_id):
+        """Tourism Accounts confirmed every payment on it (test_payments_confirmed tests how)."""
+        ServiceRequest.objects.filter(pk=request_id).update(payment_confirmation='confirmed')
+        RequestPayment.objects.filter(request_id=request_id).update(payment_confirmation='confirmed')
+
     def submit(self, data, user=None):
         self.as_user(user or self.agent)
         return self.client.post(f'{BASE}/tickets', data, format='json')
+
+    def send_for_approval(self, request_id, user=None, comment=''):
+        """The head of Operations' review before the approvals (2026-12-18)."""
+        self.as_user(user or self.ops_head)
+        response = self.client.post(f'{BASE}/{request_id}/approve', {'comment': comment}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['approval_stage'], 'first', response.data)
+        return response.data
 
 
 class AccessTests(RequestTestBase):
@@ -293,10 +309,18 @@ class CreditTests(RequestTestBase):
     def test_over_limit_needs_two_approvals(self):
         mail.outbox = []
         created = self.submit(self.credit_ticket(selling_price='900000', cost_price='800000')).data
-        self.assertEqual((created['status'], created['approval_stage']), ('pending_approval', 'first'))
+        self.assertEqual((created['status'], created['approval_stage']), ('pending_approval', 'review'))
         self.client_ngn.refresh_from_db()
         self.assertEqual(self.client_ngn.credit_utilization, Decimal('200000.00'))  # untouched until approved
         url = f'{BASE}/{created["id"]}'
+
+        # The head of Operations reviews it first (2026-12-18): nobody can reject it there.
+        self.as_user(self.sales_head)
+        self.assertEqual(self.client.post(f'{url}/approve').status_code, 403)
+        self.as_user(self.ops_head)
+        self.assertEqual(self.client.get(f'{BASE}/awaiting-count').data['count'], 1)
+        self.assertFalse(self.client.get(url).data['allowed']['reject'])
+        self.send_for_approval(created['id'], comment='Client pays on time')
 
         # The ED cannot give the first approval; a first-stage approver can.
         self.as_user(self.ed)
@@ -314,10 +338,10 @@ class CreditTests(RequestTestBase):
         self.assertEqual(response.data['status'], 'approved')
         self.client_ngn.refresh_from_db()
         self.assertEqual(self.client_ngn.credit_utilization, Decimal('1100000.00'))
-        self.assertEqual([d['decision'] for d in response.data['decisions']], ['approved', 'approved'])
+        self.assertEqual([d['decision'] for d in response.data['decisions']], ['approved', 'approved', 'approved'])
 
-        # Approved: it went through, so it is a transaction of today awaiting review.
-        self.assertEqual(response.data['review_status'], 'awaiting')
+        # Approved: it went through, a transaction of today, already reviewed by the head of Operations.
+        self.assertEqual(response.data['review_status'], 'reviewed')
         self.assertEqual(response.data['review_day'], str(timezone.localdate()))
         self.assertTrue(mail.outbox)
 
@@ -330,6 +354,7 @@ class CreditTests(RequestTestBase):
 
     def test_rejection_closes_and_frees_the_pnr(self):
         created = self.submit(self.credit_ticket(selling_price='900000', cost_price='800000')).data
+        self.send_for_approval(created['id'])
         self.as_user(self.manager)
         self.assertEqual(self.client.post(f'{BASE}/{created["id"]}/reject', {}, format='json').status_code, 400)
         response = self.client.post(f'{BASE}/{created["id"]}/reject', {'reason': 'Client owes too much'}, format='json')
@@ -385,7 +410,7 @@ class NotificationTests(RequestTestBase):
 
     def test_approval_needed_also_goes_to_first_approvers_and_never_to_the_actor(self):
         self.submit(self.credit_ticket(selling_price='900000', cost_price='800000'), user=self.ops_head)
-        told = self.told('service_request_approval_needed')
+        told = self.told('service_request_review_needed')
         self.assertIn('saleshead@example.com', told)
         self.assertIn('tm@example.com', told)
         self.assertNotIn('head@example.com', told)  # the submitter
@@ -422,6 +447,7 @@ class OtherServicesTests(RequestTestBase):
         data = {
             'payment_type': 'cash', 'client_name': 'PRIVATE', 'selling_price': '12000', 'cost_price': '6324.80',
             'amount_paid': '12000', 'evidence': self.evidence(key=f'{overrides.pop("key", "x")}.pdf'),
+            'pay_by': str(timezone.localdate()),
         }
         data.update(overrides)
         return {key: value for key, value in data.items() if value is not ...}
@@ -469,8 +495,9 @@ class OtherServicesTests(RequestTestBase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertRegex(response.data['reference'], r'^SVC-')
         self.assertEqual(response.data['title'], '[SERVICE] Client: [Beamco | Amount: ₦900,000]')
-        self.assertEqual((response.data['status'], response.data['approval_stage']), ('pending_approval', 'first'))
+        self.assertEqual((response.data['status'], response.data['approval_stage']), ('pending_approval', 'review'))
         self.assertEqual(response.data['other_service']['duration'], '30 days')
+        self.send_for_approval(response.data['id'])
         # The same approvers as tickets, and it shows under their approvals.
         self.as_user(self.sales_head)
         self.assertEqual(self.client.get(BASE, {'awaiting_me': 'true'}).data['count'], 1)
@@ -557,15 +584,28 @@ class TravelPackageTests(RequestTestBase):
         components = self.post(self.package(components=[self.flight(), self.flight(selling_price='1', cost_price='1')])).data['error']['details']['components']
         self.assertIn('Flight 1', components['1']['pnr'][0])
 
-    def test_revenue_rules_on_the_total_only(self):
-        # The hotel is sold at a loss, but the package still makes money.
+    def test_no_item_is_sold_at_a_loss(self):
+        # Refused on the hotel, though the package still makes money (2026-12-21).
         response = self.post(self.package(components=[
             self.flight(selling_price='300000', cost_price='200000'), self.hotel(selling_price='100000', cost_price='150000'),
         ], amount_paid='400000'))
-        self.assertEqual(response.status_code, 201, response.data)
-        self.assertEqual(response.data['revenue'], '50000.00')
-        details = self.post(self.package(components=[self.hotel(selling_price='100', cost_price='150')], amount_paid='100')).data['error']['details']
-        self.assertIn('selling_price', details)
+        self.assertEqual(response.status_code, 400, response.data)
+        problems = response.data['error']['details']['components']
+        self.assertEqual(problems, {'1': {'selling_price': ['Selling price is below the cost price: revenue would be ₦-50,000.00.']}})
+        # An item with no profit is fine; none on the whole package is confirmed, as before.
+        flight, hotel = self.flight(selling_price='300000', cost_price='200000'), self.hotel(selling_price='150000', cost_price='150000')
+        self.assertEqual(self.post(self.package(components=[flight, hotel], amount_paid='450000')).data['revenue'], '100000.00')
+        details = self.post(self.package(components=[hotel], amount_paid='150000')).data['error']['details']
+        self.assertIn('confirm_zero_revenue', details)
+
+    def test_no_loss_on_an_item_priced_in_another_currency(self):
+        usd = {'pricing_currency': 'USD', 'pricing_rate': '1500', 'payment_currency': 'USD', 'payment_rate': '1500'}
+        response = self.post(self.package(components=[
+            self.flight(selling_price='300', cost_price='200'), self.hotel(selling_price='100', cost_price='100.01'),
+        ], amount_paid='400', **usd))
+        problems = response.data['error']['details']['components']
+        self.assertEqual(list(problems), ['1'])
+        self.assertIn('USD', problems['1']['selling_price'][0])
 
     def test_one_pricing_currency_for_the_whole_package(self):
         # Every component is priced in the package's currency.

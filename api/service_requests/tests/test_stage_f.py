@@ -24,6 +24,7 @@ class PartPaymentTestBase(ReviewTestBase):
     def approved(self, data):
         created = self.submit(data).data
         self.assertEqual(created['status'], 'pending_approval', created)
+        self.send_for_approval(created['id'])
         self.post(f'{created["id"]}/approve', user=self.manager)
         response = self.post(f'{created["id"]}/approve', user=self.ed)
         self.assertEqual(response.data['status'], 'approved', response.data)
@@ -32,18 +33,15 @@ class PartPaymentTestBase(ReviewTestBase):
     def reviewed(self, data, day=PAST):
         approved = self.approved(data)
         self.move_to(approved['id'], day)
-        response = self.post(f'{approved["id"]}/review', user=self.ops_head)
-        self.assertEqual(response.status_code, 200, response.data)
-        return response.data
+        # The head of Operations' review before the approvals counts as its review (2026-12-18).
+        self.assertEqual(approved['review_status'], 'reviewed', approved)
+        self.confirm(approved['id'])
+        return self.get(approved['id'], user=self.ops_head)
 
     def payment(self, key='later.pdf', **overrides):
-        data = {'amount': '49300', 'evidence': self.evidence(key=key)}
+        data = {'amount': '49300', 'evidence': self.evidence(key=key), 'pay_by': str(timezone.localdate())}
         data.update(overrides)
         return data
-
-    def granted(self, request_id):
-        self.assertEqual(self.post(f'{request_id}/request-payment', {}, user=self.agent).status_code, 200)
-        self.assertEqual(self.post(f'{request_id}/grant-edit', user=self.ops_head).status_code, 200)
 
 
 class SubmittingTests(PartPaymentTestBase):
@@ -51,18 +49,20 @@ class SubmittingTests(PartPaymentTestBase):
         details = self.submit(self.ticket(amount_paid='100000')).data['error']['details']
         self.assertIn('part_payment_reason', details)
         created = self.submit(self.part_paid()).data
-        self.assertEqual((created['status'], created['approval_stage']), ('pending_approval', 'first'))
+        self.assertEqual((created['status'], created['approval_stage']), ('pending_approval', 'review'))
         self.assertEqual(created['payment_status'], 'partially_paid')
         self.assertEqual(created['balance_due'], {'amount': '49300.00', 'currency': 'NGN'})
         self.assertEqual(created['part_payment_reason'], 'Balance on arrival')
-        self.assertIn('Part paid (₦49,300.00 still owed)', RequestEvent.objects.get(request_id=created['id'], action='sent_for_approval').note)
-        notice = Notification.objects.filter(notification_type='service_request_approval_needed').first()
+        self.assertIn('Part paid (₦49,300.00 still owed, to be paid by', RequestEvent.objects.get(request_id=created['id'], action='sent_for_approval').note)
+        notice = Notification.objects.filter(notification_type='service_request_review_needed').first()
         self.assertIn('part paid', notice.body)
-        self.assertIn('saleshead@example.com', self.told('service_request_approval_needed'))
-        # Approved by a first approver then the ED: it then goes through to the review.
+        self.assertIn('saleshead@example.com', self.told('service_request_review_needed'))
+        # The head of Operations sends it for approval, then a first approver and the ED approve:
+        # it goes through already reviewed (2026-12-18).
+        self.send_for_approval(created['id'])
         self.post(f'{created["id"]}/approve', user=self.manager)
         response = self.post(f'{created["id"]}/approve', user=self.ed)
-        self.assertEqual((response.data['status'], response.data['review_status']), ('approved', 'awaiting'))
+        self.assertEqual((response.data['status'], response.data['review_status']), ('approved', 'reviewed'))
 
     def test_nothing_paid_needs_no_evidence(self):
         created = self.submit(self.part_paid(paid='0', evidence=None, payment_currency='USD', payment_rate='1500')).data
@@ -96,33 +96,31 @@ class SubmittingTests(PartPaymentTestBase):
 
     def test_a_change_that_leaves_more_owed_needs_the_approvals_again(self):
         created = self.approved(self.part_paid())
-        self.post(f'{created["id"]}/request-change', {'reason': 'Check the amount'}, user=self.ops_head)
+        # Reviewed already (the early review counts): the submitter asks to edit.
+        self.post(f'{created["id"]}/request-edit', {'reason': 'Check the amount'}, user=self.agent)
+        self.post(f'{created["id"]}/grant-edit', user=self.ops_head)
         same = self.post(f'{created["id"]}/resubmit', self.part_paid(paid='120000'), user=self.agent)
         self.assertEqual((same.data['status'], same.data['review_status']), ('approved', 'awaiting'))  # less owed: no approval
         self.post(f'{created["id"]}/request-change', {'reason': 'Again'}, user=self.ops_head)
         more = self.post(f'{created["id"]}/resubmit', self.part_paid(paid='50000'), user=self.agent)
-        # Held: the transaction stays as it was until the change is approved (audit 2026-12-09 H-2).
-        self.assertEqual((more.data['status'], more.data['approval_stage']), ('approved', 'first'))
+        # Held: the transaction stays as it was until the change is approved (audit 2026-12-09 H-2),
+        # starting at the head of Operations' review (2026-12-18).
+        self.assertEqual((more.data['status'], more.data['approval_stage']), ('approved', 'review'))
         self.assertEqual(more.data['amount_paid'], '120000.00')
         self.assertIsNotNone(more.data['held_change'])
         self.assertIn('More is now owed', RequestEvent.objects.filter(request_id=created['id'], action='sent_for_approval').first().note)
 
 
 class LaterPaymentTests(PartPaymentTestBase):
-    def test_asking_granting_and_adding_a_payment(self):
+    def test_adding_a_payment_without_asking(self):
         reviewed = self.reviewed(self.part_paid())
-        self.assertTrue(self.get(reviewed['id'], self.agent)['allowed']['request_payment'])
-        self.assertEqual(self.post(f'{reviewed["id"]}/payments', self.payment(), user=self.agent).status_code, 409)  # not granted
-        response = self.post(f'{reviewed["id"]}/request-payment', {'note': 'Client paid the rest'}, user=self.agent)
-        self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual((response.data['edit_status'], response.data['edit_kind']), ('requested', 'payment'))
-        self.assertFalse(response.data['allowed']['request_edit'])  # one thing at a time
-        self.assertEqual(self.told('service_request_payment_requested'), {'head@example.com'})
-        self.assertEqual(self.post(f'{reviewed["id"]}/grant-edit', user=self.ops_head).status_code, 200)
-        self.assertEqual(self.told('service_request_payment_decided'), {'agent@example.com'})
-        detail = self.get(reviewed['id'], self.agent)
-        self.assertTrue(detail['allowed']['add_payment'])
-        self.assertFalse(detail['allowed']['resubmit'])  # a payment grant is not an edit
+        allowed = self.get(reviewed['id'], self.agent)['allowed']
+        self.assertTrue(allowed['add_payment'])
+        self.assertFalse(allowed['request_payment'])
+        self.assertFalse(allowed['resubmit'])  # adding a payment is not an edit
+        asked = self.post(f'{reviewed["id"]}/request-payment', {}, user=self.agent)
+        self.assertEqual(asked.status_code, 409)
+        self.assertIn('no longer need to ask', asked.data['error']['message'])
 
         # Checked first, without saving; only the submitter adds it.
         self.assertEqual(self.post(f'{reviewed["id"]}/payments', {**self.payment(), 'check_only': True}, user=self.agent).data, {'ok': True})
@@ -138,18 +136,18 @@ class LaterPaymentTests(PartPaymentTestBase):
         self.assertEqual((response.data['edit_status'], response.data['edit_kind']), ('', ''))
         self.assertEqual(
             RequestEvent.objects.get(request_id=reviewed['id'], action='payment_added').note,
-            '₦30,000.00 received. Still owed: ₦19,300.00.',
+            f'₦30,000.00 received. Still owed: ₦19,300.00. The client will pay the rest by {timezone.localdate():%d %b %Y}.',
         )
         self.assertTrue(AuditLog.objects.filter(action='SERVICE_REQUEST_PAYMENT_ADDED').exists())
-        # The reviewers and Tourism Accounts are told.
-        self.assertEqual(self.told('service_request_payment_added'), {'head@example.com', 'acc@example.com'})
-        # One payment per grant; it is reviewed again before another.
+        # The reviewers are told; Tourism Accounts once it is reviewed.
+        self.assertEqual(self.told('service_request_payment_added'), {'head@example.com'})
+        # It is reviewed again, then confirmed, before another.
         self.assertEqual(self.post(f'{reviewed["id"]}/payments', self.payment(key='b.pdf'), user=self.agent).status_code, 409)
-        self.assertEqual(self.post(f'{reviewed["id"]}/request-payment', {}, user=self.agent).status_code, 409)
 
         # Reviewed again, the rest comes in another currency, with a little more: paid, with the excess.
         self.post(f'{reviewed["id"]}/review', user=self.ops_head)
-        self.granted(reviewed['id'])
+        self.assertEqual(self.post(f'{reviewed["id"]}/payments', self.payment(key='b.pdf'), user=self.agent).status_code, 409)
+        self.confirm(reviewed['id'])
         response = self.post(
             f'{reviewed["id"]}/payments', self.payment(key='usd.pdf', amount='13', currency='USD', rate='1500'), user=self.agent,
         )
@@ -157,14 +155,14 @@ class LaterPaymentTests(PartPaymentTestBase):
         self.assertEqual(response.data['payment_status'], 'paid')
         self.assertEqual(response.data['excess_received'], {'amount': '200.00', 'currency': 'NGN'})
         self.assertEqual((response.data['payments'][1]['foreign_amount'], response.data['payments'][1]['amount']), ('13.00', '19500.00'))
-        # Paid: nothing more to ask for.
+        # Paid: nothing more to add.
         self.post(f'{reviewed["id"]}/review', user=self.ops_head)
-        self.assertFalse(self.get(reviewed['id'], self.agent)['allowed']['request_payment'])
+        self.confirm(reviewed['id'])
+        self.assertFalse(self.get(reviewed['id'], self.agent)['allowed']['add_payment'])
 
     def test_a_payment_is_reviewed_again_but_is_not_an_edit(self):
         reviewed = self.reviewed(self.part_paid())
         ReviewDay.objects.update_or_create(day=PAST, defaults={'reviewed_notice_at': '2026-01-01T00:00:00Z'})
-        self.granted(reviewed['id'])
         response = self.post(f'{reviewed["id"]}/payments', self.payment(), user=self.agent)
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data['payment_status'], 'paid')
@@ -176,23 +174,13 @@ class LaterPaymentTests(PartPaymentTestBase):
 
     def test_the_proof_is_the_submitters_and_used_once(self):
         reviewed = self.reviewed(self.part_paid())
-        self.granted(reviewed['id'])
         other = self.payment(evidence=self.evidence(user=self.agent2, key='x.pdf'))
         self.assertIn('not uploaded by you', str(self.post(f'{reviewed["id"]}/payments', other, user=self.agent).data))
         used = self.payment(evidence=self.evidence())  # the submission's own proof
         self.assertEqual(self.post(f'{reviewed["id"]}/payments', used, user=self.agent).status_code, 400)
 
-    def test_a_declined_payment(self):
-        reviewed = self.reviewed(self.part_paid())
-        self.post(f'{reviewed["id"]}/request-payment', {}, user=self.agent)
-        response = self.post(f'{reviewed["id"]}/decline-edit', {'reason': 'No proof of the transfer yet'}, user=self.ops_head)
-        self.assertEqual((response.data['edit_status'], response.data['edit_kind']), ('', ''))
-        self.assertEqual(RequestEvent.objects.get(request_id=reviewed['id'], action='payment_declined').note, 'No proof of the transfer yet')
-        self.assertIn('No proof', Notification.objects.get(notification_type='service_request_payment_decided').body)
-
     def test_the_evidence_link_opens_a_later_payments_proof(self):
         reviewed = self.reviewed(self.part_paid())
-        self.granted(reviewed['id'])
         response = self.post(f'{reviewed["id"]}/payments', self.payment(), user=self.agent)
         payment_id = response.data['payments'][0]['id']
         self.as_user(self.ops_head)
@@ -213,6 +201,9 @@ class ReminderTests(PartPaymentTestBase):
     def test_one_list_per_person_every_monday(self):
         first = self.approved(self.part_paid())
         second = self.approved(self.part_paid(paid='0', evidence=None, pnr='SECOND'))
+        due = self.approved(self.part_paid(pnr='DUETDY', evidence=self.evidence(key='d.pdf')))  # due today: not overdue
+        # Overdue only (2026-12-18): past the day the client said it would pay.
+        ServiceRequest.objects.filter(pk__in=[first['id'], second['id']]).update(pay_by=PAST)
         self.submit(self.part_paid(pnr='PENDNG', evidence=self.evidence(key='p.pdf')))  # not approved yet: not listed
         self.submit(self.ticket(pnr='FULL02', evidence=self.evidence(key='f2.pdf')))  # paid
         Notification.objects.all().delete()
@@ -227,6 +218,7 @@ class ReminderTests(PartPaymentTestBase):
         self.assertIn(first['reference'], mine.body)
         self.assertIn(second['reference'], mine.body)
         self.assertIn('₦149,300.00 owed by AFRIWINGS (not paid)', mine.body)
+        self.assertNotIn(due['reference'], mine.body)
         # The submitters, the head of Operations, Tourism Accounts and Internal Control (decided 2026-12-10).
         self.assertEqual(
             set(notices.values_list('recipient__username', flat=True)),
@@ -257,7 +249,6 @@ class BalanceTests(PartPaymentTestBase):
 class ExportTests(PartPaymentTestBase, ExportTestBase):
     def test_part_payment_columns_and_later_payments_sheet(self):
         reviewed = self.reviewed(self.part_paid())
-        self.granted(reviewed['id'])
         self.post(f'{reviewed["id"]}/payments', self.payment(amount='20000'), user=self.agent)
         self.post(f'{reviewed["id"]}/review', user=self.ops_head)
         workbook = self.workbook(self.export(start=str(PAST), end=str(timezone.localdate())))

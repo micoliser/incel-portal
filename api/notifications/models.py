@@ -46,6 +46,16 @@ class Notification(CreatedAtModel):
         SERVICE_REQUEST_REFUND_SENT_BACK = 'service_request_refund_sent_back', 'Service Request Refund Sent Back'
         SERVICE_REQUEST_REFUND_TO_PAY = 'service_request_refund_to_pay', 'Service Request Refund To Pay Out'
         SERVICE_REQUEST_REFUND_PAID_OUT = 'service_request_refund_paid_out', 'Service Request Refund Paid Out'
+        # 2026-12-18: the head of Operations' review before the approvals, a
+        # request sent back for changes, and a part payment due today.
+        SERVICE_REQUEST_REVIEW_NEEDED = 'service_request_review_needed', 'Service Request Review Before Approval'
+        SERVICE_REQUEST_SENT_BACK = 'service_request_sent_back', 'Service Request Sent Back'
+        SERVICE_REQUEST_PAYMENT_DUE = 'service_request_payment_due', 'Service Request Payment Due'
+        # Clients (2026-12-18): added, edited, imported, repaid.
+        CLIENT_CREATED = 'client_created', 'Client Added'
+        CLIENT_UPDATED = 'client_updated', 'Client Edited'
+        CLIENTS_IMPORTED = 'clients_imported', 'Clients Imported'
+        CLIENT_REPAYMENT = 'client_repayment', 'Client Repayment Recorded or Reversed'
 
     TYPE_CHOICES = Type.choices
     # The names the rest of the code uses (plain strings).

@@ -35,7 +35,7 @@ test.describe("organization structure for an administrator", () => {
     const body = main(page);
     await expect(body.getByRole("heading", { level: 1, name: "Organization Structure" })).toBeVisible();
     await expectSequence(body, "Departments", 4);
-    await expectSequence(body, "Business Units", 2);
+    await expectSequence(body, "Business Units", 3);
     await expectSequence(body, "Functional Teams", 1);
     await expectSequence(body, "Assigned Leaders", 5);
     await expect(body.getByRole("heading", { level: 2 })).toHaveText(["Finance", "Human Resources", "IT", "Operations"]);

@@ -75,6 +75,8 @@ function Review() {
   const [busy, setBusy] = useState(false);
   const [exporting, setExporting] = useState(false);
   const today = lagosToday();
+  // Tourism Accounts: their Reviewed tab, with the reviewed requests only (2026-12-21).
+  const reviewedOnly = Boolean(me?.reviewed_tab_only);
 
   useEffect(() => {
     let cancelled = false;
@@ -140,9 +142,11 @@ function Review() {
     <div className="space-y-6 max-w-full">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
-          <h1 className="text-2xl font-bold tracking-tight text-foreground">Daily review</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-foreground">{reviewedOnly ? "Reviewed" : "Daily review"}</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Each day&apos;s transactions: what was submitted, or given its final approval, that day (Lagos time).
+            {reviewedOnly
+              ? "The requests the head of Operations has reviewed, by day (Lagos time). Every request is on the Requests tab."
+              : "Each day's transactions: what was submitted, or given its final approval, that day (Lagos time)."}
           </p>
         </div>
         {me?.can_export_requests ? (
@@ -256,11 +260,12 @@ function Review() {
               </Card>
             ) : null}
 
-            {selectedDay && selected ? (
+            {selectedDay && selected && me ? (
               <RequestList
                 key={`${selectedDay}-${reloadKey}`}
                 reviewDay={selectedDay}
-                empty={{ title: "Nothing to show", message: "You can see this day's transactions once they are reviewed." }}
+                reviewedOnly={reviewedOnly}
+                empty={{ title: "Nothing to show", message: "This day's transactions show here once they are reviewed." }}
               />
             ) : null}
           </div>

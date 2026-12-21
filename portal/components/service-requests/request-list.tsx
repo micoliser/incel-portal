@@ -25,6 +25,8 @@ import {
   SERVICES,
   STATUS_LABELS,
   fetchRequests,
+  formatPayBy,
+  payByState,
   type ServiceKind,
   type RequestStatus,
   type ReviewStatus,
@@ -43,21 +45,27 @@ function formatDate(iso: string) {
 type Props = {
   /** Only the requests waiting for this person's approval. */
   awaitingMe?: boolean;
+  /** Only the transactions with a payment this person confirms (Tourism Accounts). */
+  toConfirm?: boolean;
   /** Only one day's transactions (YYYY-MM-DD), for the daily review. Give the list a new `key` to load it again. */
   reviewDay?: string;
+  /** Only reviewed requests (Tourism Accounts' Reviewed tab). */
+  reviewedOnly?: boolean;
   empty: { title: string; message: string };
 };
 
-/** The cash payment filter ("unpaid": not paid or partially paid). */
+/** The cash payment filter ("unpaid": not paid or partially paid; "overdue"/"due_today": against the day the client said it would pay). */
 const PAYMENT_FILTERS: Record<string, string> = {
   all: "Any amount paid",
   unpaid: "Still owing",
+  overdue: "Overdue",
+  due_today: "Due today",
   not_paid: "Not paid",
   partially_paid: "Partially paid",
   paid: "Paid",
 };
 
-export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
+export function RequestList({ awaitingMe = false, toConfirm = false, reviewDay, reviewedOnly = false, empty }: Props) {
   const router = useRouter();
   const me = useMe();
   // Only the services this person is involved in (everything until /me loads).
@@ -75,7 +83,7 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
   const [status, setStatus] = useState("all");
   const [reviewStatus, setReviewStatus] = useState("all");
   const [paymentType, setPaymentType] = useState("all");
-  // Cash payment status (part payments); the Monday reminder links here with ?payment_status=unpaid.
+  // Cash payment status (part payments); the reminders link here with ?payment_status=overdue or due_today.
   const [paymentStatus, setPaymentStatus] = useState("all");
   useEffect(() => {
     const fromLink = new URLSearchParams(window.location.search).get("payment_status");
@@ -105,7 +113,8 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
       if (search) params.search = search;
       if (status !== "all") params.status = status;
       // The review filter also finds edits after review ("edit:requested", "edit:granted").
-      if (reviewStatus.startsWith("edit:")) params.edit_status = reviewStatus.slice(5);
+      if (reviewedOnly) params.review_status = "reviewed";
+      else if (reviewStatus.startsWith("edit:")) params.edit_status = reviewStatus.slice(5);
       else if (reviewStatus !== "all") params.review_status = reviewStatus;
       if (reviewDay) params.review_day = reviewDay;
       if (paymentType !== "all") params.payment_type = paymentType;
@@ -115,6 +124,7 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
       if (people.relationship_manager) params.relationship_manager_id = people.relationship_manager.id;
       if (people.referrer) params.referrer_id = people.referrer.id;
       if (awaitingMe) params.awaiting_me = true;
+      if (toConfirm) params.to_confirm = true;
       setLoading(true);
       try {
         const data = await fetchRequests(params);
@@ -133,7 +143,7 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [page, search, status, reviewStatus, paymentType, paymentStatus, service, mine, people, awaitingMe, reviewDay, reloadKey]);
+  }, [page, search, status, reviewStatus, paymentType, paymentStatus, service, mine, people, awaitingMe, toConfirm, reviewDay, reviewedOnly, reloadKey]);
 
   useEffect(() => {
     const node = sentinel.current;
@@ -210,7 +220,7 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
                 ))}
               </SelectContent>
             </Select>
-            {!awaitingMe ? (
+            {!awaitingMe && !toConfirm ? (
               <Select
                 value={status}
                 onValueChange={(value) => {
@@ -231,7 +241,7 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
                 </SelectContent>
               </Select>
             ) : null}
-            {!awaitingMe ? (
+            {!awaitingMe && !toConfirm && !reviewedOnly ? (
               <Select
                 value={reviewStatus}
                 onValueChange={(value) => {
@@ -273,7 +283,7 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
                 <SelectItem value="credit">Credit</SelectItem>
               </SelectContent>
             </Select>
-            {!awaitingMe ? (
+            {!awaitingMe && !toConfirm ? (
               <Select
                 value={paymentStatus}
                 onValueChange={(value) => {
@@ -293,7 +303,7 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
                 </SelectContent>
               </Select>
             ) : null}
-            {!awaitingMe ? (
+            {!awaitingMe && !toConfirm ? (
               <label className="flex h-10 shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-input px-3 text-xs sm:text-sm">
                 <input
                   type="checkbox"
@@ -447,6 +457,18 @@ export function RequestList({ awaitingMe = false, reviewDay, empty }: Props) {
                               }
                             >
                               {PAYMENT_STATUS_LABELS[request.payment_status]}
+                            </Badge>
+                          ) : null}
+                          {request.pay_by && payByState(request) ? (
+                            <Badge
+                              variant={payByState(request) === "overdue" ? "destructive" : "outline"}
+                              title="The day the client said it would pay the rest"
+                            >
+                              {payByState(request) === "overdue"
+                                ? `Overdue since ${formatPayBy(request.pay_by)}`
+                                : payByState(request) === "due"
+                                  ? "Due today"
+                                  : `Pays by ${formatPayBy(request.pay_by)}`}
                             </Badge>
                           ) : null}
                           {request.excess_received ? (

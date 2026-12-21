@@ -149,6 +149,18 @@
       "get"
     ]
   },
+  "api/v1/cash-clients/{}/summary": {
+    "name": "cash-client-summary",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/cash-clients/{}/transactions": {
+    "name": "cash-client-transactions",
+    "methods": [
+      "get"
+    ]
+  },
   "api/v1/chat/account": {
     "name": "chat-account",
     "methods": [
@@ -374,6 +386,37 @@
   },
   "api/v1/clients/{}/history": {
     "name": "credit-client-history",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/clients/{}/repayments": {
+    "name": "credit-client-repayments",
+    "methods": [
+      "get",
+      "post"
+    ]
+  },
+  "api/v1/clients/{}/repayments/{}/proof": {
+    "name": "credit-client-repayment-proof",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/clients/{}/repayments/{}/reverse": {
+    "name": "credit-client-reverse-repayment",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/clients/{}/summary": {
+    "name": "credit-client-summary",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/clients/{}/transactions": {
+    "name": "credit-client-transactions",
     "methods": [
       "get"
     ]
@@ -812,6 +855,67 @@
       "post"
     ]
   },
+  "api/v1/service-requests/setup": {
+    "name": "service-request-setup",
+    "methods": [
+      "get"
+    ]
+  },
+  "api/v1/service-requests/setup/backups": {
+    "name": "service-request-setup-backups",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/setup/backups/{}": {
+    "name": "service-request-setup-backup",
+    "methods": [
+      "delete"
+    ]
+  },
+  "api/v1/service-requests/setup/departments/{}": {
+    "name": "service-request-setup-department",
+    "methods": [
+      "patch"
+    ]
+  },
+  "api/v1/service-requests/setup/email-groups": {
+    "name": "service-request-setup-email-groups",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/setup/email-groups/{}": {
+    "name": "service-request-setup-email-group",
+    "methods": [
+      "delete",
+      "patch"
+    ]
+  },
+  "api/v1/service-requests/setup/groups": {
+    "name": "service-request-setup-groups",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/setup/groups/{}": {
+    "name": "service-request-setup-group",
+    "methods": [
+      "delete"
+    ]
+  },
+  "api/v1/service-requests/setup/roles/{}": {
+    "name": "service-request-setup-role",
+    "methods": [
+      "patch"
+    ]
+  },
+  "api/v1/service-requests/setup/units/{}": {
+    "name": "service-request-setup-unit",
+    "methods": [
+      "patch"
+    ]
+  },
   "api/v1/service-requests/suggestions": {
     "name": "service-request-suggestions",
     "methods": [
@@ -860,6 +964,12 @@
       "post"
     ]
   },
+  "api/v1/service-requests/{}/confirm-payment": {
+    "name": "service-request-confirm-payment",
+    "methods": [
+      "post"
+    ]
+  },
   "api/v1/service-requests/{}/decline-edit": {
     "name": "service-request-decline-edit",
     "methods": [
@@ -886,6 +996,12 @@
   },
   "api/v1/service-requests/{}/pay-out": {
     "name": "service-request-pay-out",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/{}/payment-not-received": {
+    "name": "service-request-payment-not-received",
     "methods": [
       "post"
     ]

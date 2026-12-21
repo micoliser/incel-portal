@@ -30,9 +30,10 @@ def workbook(rows):
     book = Workbook()
     sheet = book.active
     sheet.append(['Name', 'TIN', 'Contact Person', 'Phone', 'Email', 'Credit Limit', 'Credit Days',
-                  'Credit Utilization', 'Currency'])
+                  'Credit Utilization', 'Currency', 'Address'])
     for row in rows:
-        sheet.append(row)
+        # Credit clients need an address (2026-12-18).
+        sheet.append([*row, '1 Marina, Lagos'] if len(row) == 9 else row)
     output = io.BytesIO()
     book.save(output)
     return SimpleUploadedFile('clients.xlsx', output.getvalue())
@@ -104,6 +105,7 @@ class AuditFixTests(RequestTestBase):
 
     def test_no_credit_moves_in_the_wrong_currency(self):
         created = self.submit(self.over_limit()).data
+        self.send_for_approval(created['id'])
         CreditClient.objects.filter(pk=self.client_ngn.pk).update(currency='USD')  # however it got there
         self.as_user(self.sales_head)
         self.client.post(f'{BASE}/{created["id"]}/approve')
@@ -351,6 +353,7 @@ class InactiveOrganizationTests(RequestTestBase):
 
     def test_inactive_role_and_department(self):
         created = self.submit(self.credit_ticket(selling_price='900000', cost_price='800000')).data
+        self.send_for_approval(created['id'])
         self.tourism.is_active = False
         self.tourism.save()
         self.as_user(self.manager)  # the Tourism line manager: no longer in any audience

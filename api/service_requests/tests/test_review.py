@@ -66,17 +66,21 @@ class ReviewMarkTests(ReviewTestBase):
         self.assertEqual(response.status_code, 409)
         self.assertIn('reviewed', str(response.data))
 
-    def test_the_reviewer_reviews_their_own_requests_too(self):
+    def test_the_reviewer_never_reviews_their_own(self):
+        # 2026-12-21: it waits for their backup (set in Django admin).
         created = self.submit(self.ticket(evidence=self.evidence(self.ops_head)), user=self.ops_head).data
-        self.assertEqual(self.post(f'{created["id"]}/review', user=self.ops_head).status_code, 200)
+        self.assertEqual(self.post(f'{created["id"]}/review', user=self.ops_head).status_code, 403)
+        self.assertEqual(self.get(created['id'])['review_status'], 'awaiting')
 
     def test_requests_waiting_for_approval_join_the_day_they_are_approved(self):
         created = self.submit(self.credit_ticket(selling_price='900000', cost_price='800000')).data
         self.assertEqual((created['review_status'], created['review_day']), ('', None))
         self.assertEqual(self.post(f'{created["id"]}/review', user=self.ops_head).status_code, 409)
+        self.send_for_approval(created['id'])
         self.post(f'{created["id"]}/approve', user=self.manager)
         response = self.post(f'{created["id"]}/approve', user=self.ed)
-        self.assertEqual((response.data['review_status'], response.data['review_day']), ('awaiting', str(timezone.localdate())))
+        # The head of Operations' review before the approvals counts (2026-12-18).
+        self.assertEqual((response.data['review_status'], response.data['review_day']), ('reviewed', str(timezone.localdate())))
 
     def test_list_filters(self):
         first = self.submit(self.ticket()).data
@@ -157,14 +161,15 @@ class ChangeRequestTests(ReviewTestBase):
         self.post(f'{created["id"]}/request-change', {'reason': 'Amount'}, user=self.ops_head)
         response = self.post(f'{created["id"]}/resubmit', self.credit_ticket(selling_price='900000', cost_price='800000'), user=self.agent)
         # Held for the approvals: it stays as it was, charge included (audit 2026-12-09 H-2).
-        self.assertEqual((response.data['status'], response.data['approval_stage']), ('submitted', 'first'))
+        self.assertEqual((response.data['status'], response.data['approval_stage']), ('submitted', 'review'))
         self.assertEqual(response.data['review_status'], 'changes_requested')
         self.client_ngn.refresh_from_db()
         self.assertEqual(self.client_ngn.credit_utilization, Decimal('300000.00'))  # the old charge stays
         self.assertIn('saleshead@example.com', self.told('service_request_approval_needed'))
+        self.send_for_approval(created['id'])
         self.post(f'{created["id"]}/approve', user=self.manager)
         response = self.post(f'{created["id"]}/approve', user=self.ed)
-        self.assertEqual((response.data['review_status'], response.data['review_day']), ('awaiting', str(PAST)))
+        self.assertEqual((response.data['review_status'], response.data['review_day']), ('reviewed', str(PAST)))
         self.client_ngn.refresh_from_db()
         self.assertEqual(self.client_ngn.credit_utilization, Decimal('1100000.00'))
 
@@ -254,10 +259,11 @@ class DayTests(ReviewTestBase):
 class ReviewedOnlyViewTests(ReviewTestBase):
     def setUp(self):
         super().setUp()
-        # As in production: Tourism Accounts sees reviewed transactions only.
+        # A group that is only told to see reviewed requests (Tourism Accounts until 2026-12-21).
         Audience.objects.filter(purpose='view', unit=self.accounts).update(purpose='view_reviewed')
 
-    def test_accounts_see_only_reviewed_transactions(self):
+    def test_view_reviewed_alone_shows_only_reviewed_transactions(self):
+        Audience.objects.filter(purpose='close_day', unit=self.accounts).delete()
         first = self.submit(self.ticket()).data
         self.submit(self.ticket(pnr='XY12345', evidence=self.evidence(key='b.pdf')))
         self.as_user(self.accountant)
@@ -315,6 +321,7 @@ class DataMigrationTests(ReviewTestBase):
         done = self.submit(self.ticket()).data
         approved = self.submit(self.credit_ticket(pnr='APPR01', selling_price='900000', cost_price='800000')).data
         pending = self.submit(self.credit_ticket(pnr='PEND01', selling_price='900000', cost_price='800000')).data
+        self.send_for_approval(approved['id'])
         self.post(f'{approved["id"]}/approve', user=self.manager)
         self.post(f'{approved["id"]}/approve', user=self.ed)
         # As before the change: completed, and no review fields.
