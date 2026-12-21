@@ -168,16 +168,22 @@ class PackageTests(RequestTestBase):
         TravelPackageTests.flight, TravelPackageTests.hotel, TravelPackageTests.package, TravelPackageTests.post,
     )
 
-    def test_each_components_people_priced_and_the_total_only_checked_for_revenue(self):
+    def test_each_components_people_priced_and_none_at_a_loss(self):
         flight = self.flight(
             passengers=TWO, selling_price=None, cost_price=None,
             participant_prices=priced({'selling_price': '200000', 'cost_price': '190000'}, {'selling_price': '128000', 'cost_price': '132998'}),
         )
         response = self.post(self.package(components=[flight, self.hotel()], travellers=TWO))
+        # Refused though the flight and the package make money (2026-12-21), on that person.
+        self.assertEqual(response.status_code, 400, response.data)
+        people = response.data['error']['details']['components']['0']['participant_prices']
+        self.assertEqual(list(people), ['1'])
+        self.assertIn('below the cost price', people['1']['selling_price'][0])
+        flight['participant_prices'][1]['cost_price'] = '128000'  # no profit on one person is fine
+        response = self.post(self.package(components=[flight, self.hotel()], travellers=TWO))
         self.assertEqual(response.status_code, 201, response.data)
         component = response.data['components'][0]
-        # A person below cost is allowed in a package: its total makes money.
-        self.assertEqual((component['selling_price'], component['cost_price']), ('328000.00', '322998.00'))
+        self.assertEqual((component['selling_price'], component['cost_price']), ('328000.00', '318000.00'))
         self.assertEqual([p['name'] for p in component['participant_prices']], TWO)
         self.assertEqual(response.data['selling_price'], '503000.00')
         self.assertIsNone(response.data['participant_prices'])

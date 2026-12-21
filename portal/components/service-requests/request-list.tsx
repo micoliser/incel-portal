@@ -45,6 +45,8 @@ function formatDate(iso: string) {
 type Props = {
   /** Only the requests waiting for this person's approval. */
   awaitingMe?: boolean;
+  /** Only the transactions with a payment this person confirms (Tourism Accounts). */
+  toConfirm?: boolean;
   /** Only one day's transactions (YYYY-MM-DD), for the daily review. Give the list a new `key` to load it again. */
   reviewDay?: string;
   /** Only reviewed requests (Tourism Accounts' Reviewed tab). */
@@ -63,7 +65,7 @@ const PAYMENT_FILTERS: Record<string, string> = {
   paid: "Paid",
 };
 
-export function RequestList({ awaitingMe = false, reviewDay, reviewedOnly = false, empty }: Props) {
+export function RequestList({ awaitingMe = false, toConfirm = false, reviewDay, reviewedOnly = false, empty }: Props) {
   const router = useRouter();
   const me = useMe();
   // Only the services this person is involved in (everything until /me loads).
@@ -122,6 +124,7 @@ export function RequestList({ awaitingMe = false, reviewDay, reviewedOnly = fals
       if (people.relationship_manager) params.relationship_manager_id = people.relationship_manager.id;
       if (people.referrer) params.referrer_id = people.referrer.id;
       if (awaitingMe) params.awaiting_me = true;
+      if (toConfirm) params.to_confirm = true;
       setLoading(true);
       try {
         const data = await fetchRequests(params);
@@ -140,7 +143,7 @@ export function RequestList({ awaitingMe = false, reviewDay, reviewedOnly = fals
     return () => {
       cancelled = true;
     };
-  }, [page, search, status, reviewStatus, paymentType, paymentStatus, service, mine, people, awaitingMe, reviewDay, reviewedOnly, reloadKey]);
+  }, [page, search, status, reviewStatus, paymentType, paymentStatus, service, mine, people, awaitingMe, toConfirm, reviewDay, reviewedOnly, reloadKey]);
 
   useEffect(() => {
     const node = sentinel.current;
@@ -217,7 +220,7 @@ export function RequestList({ awaitingMe = false, reviewDay, reviewedOnly = fals
                 ))}
               </SelectContent>
             </Select>
-            {!awaitingMe ? (
+            {!awaitingMe && !toConfirm ? (
               <Select
                 value={status}
                 onValueChange={(value) => {
@@ -238,7 +241,7 @@ export function RequestList({ awaitingMe = false, reviewDay, reviewedOnly = fals
                 </SelectContent>
               </Select>
             ) : null}
-            {!awaitingMe && !reviewedOnly ? (
+            {!awaitingMe && !toConfirm && !reviewedOnly ? (
               <Select
                 value={reviewStatus}
                 onValueChange={(value) => {
@@ -280,7 +283,7 @@ export function RequestList({ awaitingMe = false, reviewDay, reviewedOnly = fals
                 <SelectItem value="credit">Credit</SelectItem>
               </SelectContent>
             </Select>
-            {!awaitingMe ? (
+            {!awaitingMe && !toConfirm ? (
               <Select
                 value={paymentStatus}
                 onValueChange={(value) => {
@@ -300,7 +303,7 @@ export function RequestList({ awaitingMe = false, reviewDay, reviewedOnly = fals
                 </SelectContent>
               </Select>
             ) : null}
-            {!awaitingMe ? (
+            {!awaitingMe && !toConfirm ? (
               <label className="flex h-10 shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-input px-3 text-xs sm:text-sm">
                 <input
                   type="checkbox"

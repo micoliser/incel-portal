@@ -182,7 +182,6 @@ class RetryTests(PartPaymentTestBase):
 
     def test_l7_a_retried_payment_is_not_added_twice(self):
         reviewed = self.reviewed(self.part_paid())
-        self.granted(reviewed['id'])
         token = str(uuid.uuid4())
         first = self.post(f'{reviewed["id"]}/payments', {**self.payment(), 'client_token': token}, user=self.agent)
         self.assertEqual(first.status_code, 200, first.data)
@@ -193,7 +192,7 @@ class RetryTests(PartPaymentTestBase):
             f'{reviewed["id"]}/payments', {**self.payment(), 'client_token': token, 'check_only': True}, user=self.agent,
         )
         self.assertEqual(checked.data, {'ok': True})
-        # Without the token it is still refused: nothing was granted.
+        # Without the token it is refused: the first is not reviewed and confirmed yet.
         self.assertEqual(self.post(f'{reviewed["id"]}/payments', self.payment(key='c.pdf'), user=self.agent).status_code, 409)
 
     def test_l7_a_retried_change_returns_what_was_saved(self):

@@ -964,6 +964,12 @@
       "post"
     ]
   },
+  "api/v1/service-requests/{}/confirm-payment": {
+    "name": "service-request-confirm-payment",
+    "methods": [
+      "post"
+    ]
+  },
   "api/v1/service-requests/{}/decline-edit": {
     "name": "service-request-decline-edit",
     "methods": [
@@ -990,6 +996,12 @@
   },
   "api/v1/service-requests/{}/pay-out": {
     "name": "service-request-pay-out",
+    "methods": [
+      "post"
+    ]
+  },
+  "api/v1/service-requests/{}/payment-not-received": {
+    "name": "service-request-payment-not-received",
     "methods": [
       "post"
     ]

@@ -30,6 +30,8 @@ export type Me = {
   reviewed_tab_only?: boolean;
   /** Salespeople: they export the requests of their own clients, and nothing else (2026-12-21). */
   can_export_own_clients?: boolean;
+  /** Tourism Accounts: confirms that cash payments arrived (2026-12-21). */
+  can_confirm_payments?: boolean;
   /** Superusers: the Approval setup page (2026-12-21). */
   can_set_up_requests?: boolean;
 };

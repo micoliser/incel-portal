@@ -385,7 +385,7 @@ of Operations' own requests wait until one is set.
 
 **Everything that needs approval is reviewed first.** An over-limit credit
 request, a part payment, a refund and a change held for approval go first to
-the head of Operations ("Pending head of Operations review"). They click
+the head of Operations ("Pending review"). They click
 "Send for approval" (a comment is optional) or "Send back" with what to
 change; they cannot reject it. Once it is approved, that review counts as
 its review: it joins the day already reviewed, and a refund transfer can be
@@ -418,6 +418,13 @@ the request stays beside every step.
    affiliates need the full discount section.
 4. **Details:** passengers and flight, applicants and visa, guests and hotel,
    or the people using the service and the service, depending on the service.
+   A ticket's **Trip type** is One way (a route and a departure date), Return
+   (a return date too) or Multiple flights: one row for each flight, with its
+   own route and date, in travel order (2 to 10 flights; use "Add flight").
+   A route can always have stops, for example `LOS-ABV-DXB`. Every flight is
+   shown on the request, in the emails and in the export's Flights column.
+   All the passengers on a ticket take the same flights, and prices are for
+   the whole ticket. Flights in a travel package work the same way.
 5. **Pricing:** each passenger, applicant, guest or person is priced on their
    own: their name, then their prices under it (the selling and cost prices,
    and for a ticket with a discount, their published fare and commissions).
@@ -467,7 +474,10 @@ package name, the primary vendor, and the pricing currency for the whole
 package: every component is priced in it). Step 5 is where you add its flights, hotels, visas and other
 services, each with its people and each person's prices. Travellers, dates
 and the primary vendor are filled in for each one; you can change them. The
-totals are worked out; the revenue rules apply to the package's total.
+totals are worked out. No item can be sold at a loss, nor any person in it,
+even when the package as a whole makes a profit: the price to correct is
+marked. An item with no profit is allowed; no profit on the whole package has
+to be confirmed, as on any request.
 
 Each step is checked before you continue. If the server still refuses
 something (for example a PNR already used), you are taken back to that step.
@@ -523,14 +533,24 @@ something (for example a PNR already used), you are taken back to that step.
   since" once that day comes). The list's payment filter has "Still owing",
   "Overdue" and "Due today". The export has a "Client will pay by" column.
 - **Adding a later payment:** once the transaction is reviewed, its submitter
-  clicks "Ask to add a payment" (a note is optional). The head of Operations
-  clicks "Grant payment" or "Decline". Once granted, the submitter clicks
-  "Add payment", enters the amount (in Naira, or another currency with that
+  clicks "Add payment" (there is no need to ask first), enters the amount (in Naira, or another currency with that
   day's rate) and attaches the proof (up to 5 files), which is uploaded only when you click
   "Add payment". If something is still owed after it, enter the new day the
   client will pay the rest. It then goes back to the head of Operations for
-  review, and Tourism Accounts is told. Repeat for each payment until it is paid; more
-  than the selling price is labelled "Overpaid".
+  review, then to Tourism Accounts to confirm. Repeat for each payment until it is paid; more
+  than the selling price is labelled "Overpaid". One payment at a time: the
+  next can be added once the last one is confirmed.
+- **Confirming payments (Tourism Accounts):** once the head of Operations has
+  reviewed a cash transaction, Tourism Accounts is told and finds it under
+  "Payments to confirm" (the tab shows how many). They open it, check the
+  proof against the bank account and click "Confirm payment received", or
+  "Not received" with a reason. This applies to the payment made at
+  submission and to every later one. A payment not received stays in the
+  history but no longer counts: the amount is owed again, the submitter and
+  the head of Operations are told, and the submitter can add the payment
+  again. If an edit changes the payment made at submission, it is confirmed
+  again. Nobody confirms a payment on their own transaction. Payments on
+  transactions reviewed before this began count as confirmed.
 - **Reminders:** every day at 9am, a list of the payments the clients said
   they would make that day ("Payments due today") goes out in the portal and
   by email, once per transaction. Every Monday at 9am, a list of the overdue
@@ -539,7 +559,7 @@ something (for example a PNR already used), you are taken back to that step.
   Tourism Accounts and Internal Control get all of them. Part payments made
   before 2026-12-18 have no date, so they are not listed until a later
   payment gives one.
-- **Refunds:** Refund is one of the services in "New request" (search for
+- **Refunds:** only money Tourism Accounts has confirmed can be refunded. Refund is one of the services in "New request" (search for
   the transaction by reference, PNR or client), or click "Request a refund"
   on the transaction, which opens the same steps with it picked. The steps:
   1. **Transaction:** the transaction refunded (PNR, date of the first
@@ -647,7 +667,8 @@ only those of the days you chose:
   and amounts as typed, the amount received and the evidence file names, any
   amount received above the selling price, the credit charged, the
   approvals, who submitted it and when, how many times it was sent back,
-  and for cash the payment status, why it was part paid, later payments and the balance due.
+  and for cash the payment status, why it was part paid, later payments, the balance due, and
+  whether the payment at submission was confirmed, by whom and when. A payment not received counts as 0.
   Each flight, hotel, visa or other service of a travel package is also a
   row on its service's sheet, under the package's reference (PKG-…), with
   its own details and prices (filter the Reference column to "begins with
@@ -655,7 +676,7 @@ only those of the days you chose:
   the Travel packages sheet. When adding up, count a package or its
   components, not both: the Summary counts each package once.
 - **Later payments:** payments added in those days, with the proof's file
-  name and the transaction's balance now.
+  name, whether Tourism Accounts confirmed each one (or why not) and the transaction's balance now.
 - **Refunds:** the refunds reviewed in those days, with the transaction
   refunded, the amount and charges, credit note or transfer, the bank
   details, the payout, and the client approval document and payment

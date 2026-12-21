@@ -1,5 +1,6 @@
 import { apiClient } from "@/lib/api-client";
 import type { Paginated, UserSummary } from "@/lib/api/types";
+import type { Flight } from "@/lib/flights";
 
 export type ServiceKind = "ticket" | "visa" | "hotel" | "other_service" | "travel_package" | "refund";
 /** The services made with the request wizard (a refund has its own form). */
@@ -229,6 +230,15 @@ export const PAYMENT_STATUS_LABELS: Record<Exclude<PaymentStatus, "">, string> =
   paid: "Paid",
 };
 
+/** Tourism Accounts' answer on a payment. Confirmed with no name or date: reviewed before confirming began. */
+export type PaymentCheck = {
+  status: "waiting" | "confirmed" | "not_received";
+  at: string | null;
+  by: UserSummary | null;
+  /** Why it was not received. */
+  reason: string;
+};
+
 /** A payment added after submission, with its proof. */
 export type RequestPayment = {
   id: string;
@@ -244,6 +254,7 @@ export type RequestPayment = {
   evidence_files: ProofName[];
   recorded_by: UserSummary;
   created_at: string;
+  confirmation: PaymentCheck;
 };
 
 export type EditStatus = "" | "requested" | "granted";
@@ -260,6 +271,8 @@ export type TicketDetails = {
   departure_date: string;
   return_date: string | null;
   route: string;
+  /** Several flights, each with its route and date; the route and dates above come from them. Null otherwise. */
+  flights: Flight[] | null;
   vendor: string;
   /** The discount in Naira (worked out when it was typed in another currency). */
   published_fare: string | null;
@@ -308,7 +321,7 @@ export type PackageComponent = {
   position: number;
   kind: ComponentKind;
   /** That service's own fields, as on a standalone request of it. */
-  details: Record<string, string | string[] | null>;
+  details: Record<string, string | string[] | Flight[] | null>;
   /** In Naira. */
   selling_price: string;
   cost_price: string;
@@ -419,6 +432,8 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
   part_payment_reason: string;
   /** Payments added after submission, oldest first. */
   payments: RequestPayment[];
+  /** Of the payment made at submission; null when nothing was paid then, or not cash. */
+  payment_confirmation: PaymentCheck | null;
   /** A refund's own fields (null for anything else). */
   refund: RefundDetails | null;
   /** The transaction's refunds, newest first. */
@@ -438,12 +453,12 @@ export type ServiceRequestDetail = ServiceRequestSummary & {
     resubmit: boolean;
     /** The submitter, once it is reviewed. */
     request_edit: boolean;
-    /** The head of Operations, while an edit or a payment is asked for. */
+    /** The head of Operations, while an edit is asked for. */
     decide_edit: boolean;
-    /** The submitter, once it is reviewed, while something is still owed. */
-    request_payment: boolean;
-    /** The submitter, once adding a payment is granted. */
+    /** The submitter, once it is reviewed and its payments confirmed, while something is still owed. */
     add_payment: boolean;
+    /** Tourism Accounts, once it is reviewed, while a payment is not confirmed. */
+    confirm_payment: boolean;
     /** Operations: start a refund of this transaction. */
     refund: boolean;
     /** Internal Control, on a refund after its first approval. */
@@ -478,11 +493,14 @@ export type RequestEvent = {
     | "edit_granted"
     | "edit_declined"
     | "edited"
-    /** Later payments: asked (optional note), granted, declined (reason in the note), added (described in the note). */
+    /** Later payments: added (described in the note). Asked, granted and declined: only before 2026-12-21. */
     | "payment_requested"
     | "payment_granted"
     | "payment_declined"
     | "payment_added"
+    /** Tourism Accounts: the payment (and why it was not received) in the note. */
+    | "payment_confirmed"
+    | "payment_not_received"
     /** Refunds: Internal Control recommended (comment in the note) or sent back (reason), and the transfer paid out. */
     | "recommended"
     | "sent_back"
@@ -517,6 +535,8 @@ export type RequestPayload = {
   departure_date?: string;
   return_date?: string | null;
   route?: string;
+  /** Instead of the route and dates, for a ticket of several flights. */
+  flights?: Flight[];
   // Visa
   applicants?: string[];
   country?: string;
@@ -587,9 +607,10 @@ export async function fetchRequestHistory(id: string, page = 1) {
   return response.data;
 }
 
+/** What waits for this person: requests to approve, and payments to confirm (Tourism Accounts). */
 export async function fetchAwaitingCount() {
-  const response = await apiClient.get<{ count: number }>("/service-requests/awaiting-count");
-  return response.data.count;
+  const response = await apiClient.get<{ count: number; payments: number }>("/service-requests/awaiting-count");
+  return response.data;
 }
 
 export async function submitRequest(service: ServiceKind, payload: RequestPayload) {
@@ -875,9 +896,34 @@ export async function declineEdit(id: string, reason: string) {
   return response.data;
 }
 
-/** The submitter asks to add a later payment, with an optional note. */
-export async function requestPayment(id: string, note: string) {
-  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/request-payment`, { note });
+/** A payment to check: `payment` is a later payment's id, null for the one made at submission. */
+export type PaymentToCheck = { payment: string | null; amount: string };
+
+/** The payments Tourism Accounts has not confirmed yet, oldest first. */
+export function paymentsToCheck(request: ServiceRequestDetail) {
+  const found: Array<PaymentToCheck & { currency: string; foreign_amount: string | null }> = [];
+  if (request.payment_confirmation?.status === "waiting" && request.amount_paid !== null) {
+    found.push({
+      payment: null, amount: request.amount_paid, currency: request.payment_currency, foreign_amount: request.foreign_amount_paid,
+    });
+  }
+  for (const item of request.payments) {
+    if (item.confirmation.status === "waiting") {
+      found.push({ payment: item.id, amount: item.amount, currency: item.currency, foreign_amount: item.foreign_amount });
+    }
+  }
+  return found;
+}
+
+/** Tourism Accounts: the payment arrived. */
+export async function confirmPayment(id: string, { payment, amount }: PaymentToCheck) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/confirm-payment`, { payment, amount });
+  return response.data;
+}
+
+/** Tourism Accounts: it did not arrive, so it is owed again. */
+export async function paymentNotReceived(id: string, { payment, amount }: PaymentToCheck, reason: string) {
+  const response = await apiClient.post<ServiceRequestDetail>(`/service-requests/${id}/payment-not-received`, { payment, amount, reason });
   return response.data;
 }
 

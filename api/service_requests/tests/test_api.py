@@ -12,7 +12,7 @@ from clients.models import CreditClient
 from common.test_utils import BaseAPITestCase
 from notifications.models import Notification
 from organization.models import Department, Unit
-from service_requests.models import Audience, ServiceRequest
+from service_requests.models import Audience, RequestPayment, ServiceRequest
 from service_requests.services import evidence_prefix, request_title
 
 User = get_user_model()
@@ -116,6 +116,11 @@ class RequestTestBase(BaseAPITestCase):
         }
         base.update(overrides)
         return self.ticket(**base)
+
+    def confirm(self, request_id):
+        """Tourism Accounts confirmed every payment on it (test_payments_confirmed tests how)."""
+        ServiceRequest.objects.filter(pk=request_id).update(payment_confirmation='confirmed')
+        RequestPayment.objects.filter(request_id=request_id).update(payment_confirmation='confirmed')
 
     def submit(self, data, user=None):
         self.as_user(user or self.agent)
@@ -579,15 +584,28 @@ class TravelPackageTests(RequestTestBase):
         components = self.post(self.package(components=[self.flight(), self.flight(selling_price='1', cost_price='1')])).data['error']['details']['components']
         self.assertIn('Flight 1', components['1']['pnr'][0])
 
-    def test_revenue_rules_on_the_total_only(self):
-        # The hotel is sold at a loss, but the package still makes money.
+    def test_no_item_is_sold_at_a_loss(self):
+        # Refused on the hotel, though the package still makes money (2026-12-21).
         response = self.post(self.package(components=[
             self.flight(selling_price='300000', cost_price='200000'), self.hotel(selling_price='100000', cost_price='150000'),
         ], amount_paid='400000'))
-        self.assertEqual(response.status_code, 201, response.data)
-        self.assertEqual(response.data['revenue'], '50000.00')
-        details = self.post(self.package(components=[self.hotel(selling_price='100', cost_price='150')], amount_paid='100')).data['error']['details']
-        self.assertIn('selling_price', details)
+        self.assertEqual(response.status_code, 400, response.data)
+        problems = response.data['error']['details']['components']
+        self.assertEqual(problems, {'1': {'selling_price': ['Selling price is below the cost price: revenue would be ₦-50,000.00.']}})
+        # An item with no profit is fine; none on the whole package is confirmed, as before.
+        flight, hotel = self.flight(selling_price='300000', cost_price='200000'), self.hotel(selling_price='150000', cost_price='150000')
+        self.assertEqual(self.post(self.package(components=[flight, hotel], amount_paid='450000')).data['revenue'], '100000.00')
+        details = self.post(self.package(components=[hotel], amount_paid='150000')).data['error']['details']
+        self.assertIn('confirm_zero_revenue', details)
+
+    def test_no_loss_on_an_item_priced_in_another_currency(self):
+        usd = {'pricing_currency': 'USD', 'pricing_rate': '1500', 'payment_currency': 'USD', 'payment_rate': '1500'}
+        response = self.post(self.package(components=[
+            self.flight(selling_price='300', cost_price='200'), self.hotel(selling_price='100', cost_price='100.01'),
+        ], amount_paid='400', **usd))
+        problems = response.data['error']['details']['components']
+        self.assertEqual(list(problems), ['1'])
+        self.assertIn('USD', problems['1']['selling_price'][0])
 
     def test_one_pricing_currency_for_the_whole_package(self):
         # Every component is priced in the package's currency.

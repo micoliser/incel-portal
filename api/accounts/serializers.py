@@ -214,6 +214,8 @@ class MeSerializer(UserWithProfileSerializer):
     can_set_up_requests = serializers.SerializerMethodField()
     # Salespeople who do not export otherwise (2026-12-21): a file of their own clients' requests.
     can_export_own_clients = serializers.SerializerMethodField()
+    # Tourism Accounts (2026-12-21): confirms that cash payments arrived.
+    can_confirm_payments = serializers.SerializerMethodField()
 
     class Meta(UserWithProfileSerializer.Meta):
         fields = UserWithProfileSerializer.Meta.fields + [
@@ -221,7 +223,7 @@ class MeSerializer(UserWithProfileSerializer):
             'can_approve_requests', 'request_services', 'submit_services', 'can_see_review',
             'can_review_requests', 'can_export_requests', 'can_view_cash_clients', 'can_manage_cash_clients',
             'can_record_repayments', 'own_clients_only', 'reviewed_tab_only',
-            'can_set_up_requests', 'can_export_own_clients',
+            'can_set_up_requests', 'can_export_own_clients', 'can_confirm_payments',
         ]
 
     def _involved(self, obj):
@@ -293,6 +295,11 @@ class MeSerializer(UserWithProfileSerializer):
         from service_requests.export import can_export
 
         return can_export(obj, involved=self._involved(obj))
+
+    def get_can_confirm_payments(self, obj):
+        from service_requests.access import can_confirm_payments
+
+        return can_confirm_payments(obj, involved=self._involved(obj))
 
     def get_can_record_repayments(self, obj):
         from service_requests.access import can_pay_out

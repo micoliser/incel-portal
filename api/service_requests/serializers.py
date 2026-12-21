@@ -56,7 +56,7 @@ class TicketDetailsSerializer(serializers.ModelSerializer):
     class Meta:
         model = TicketDetails
         fields = [
-            'passengers', 'airline', 'pnr', 'departure_date', 'return_date', 'route', 'vendor',
+            'passengers', 'airline', 'pnr', 'departure_date', 'return_date', 'route', 'flights', 'vendor',
             'published_fare', 'net_commission', 'commission_given', 'balance_commission',
             'discount_currency', 'discount_rate', 'foreign_published_fare', 'foreign_net_commission',
             'foreign_commission_given', 'foreign_balance_commission',
@@ -207,6 +207,18 @@ class ApprovalDecisionSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+def payment_check(item):
+    """Tourism Accounts' answer on a payment (2026-12-21): the request itself
+    for the payment made at submission, or a later payment. No date or name:
+    it was reviewed before confirming began."""
+    return {
+        'status': item.payment_confirmation or 'waiting',
+        'at': item.payment_checked_at,
+        'by': UserSummarySerializer(item.payment_checked_by).data if item.payment_checked_by else None,
+        'reason': item.payment_refusal,
+    }
+
+
 class RequestPaymentSerializer(serializers.ModelSerializer):
     """A later payment (stage F); its proof opens through the request's evidence link."""
 
@@ -215,12 +227,17 @@ class RequestPaymentSerializer(serializers.ModelSerializer):
     foreign_amount = MoneyField()
     recorded_by = UserSummarySerializer(read_only=True)
     evidence_files = serializers.SerializerMethodField()
+    # Tourism Accounts' confirmation (2026-12-21).
+    confirmation = serializers.SerializerMethodField()
+
+    def get_confirmation(self, obj):
+        return payment_check(obj)
 
     class Meta:
         model = RequestPayment
         fields = [
             'id', 'amount', 'currency', 'rate', 'foreign_amount', 'evidence_name', 'evidence_type', 'evidence_files',
-            'recorded_by', 'created_at',
+            'recorded_by', 'created_at', 'confirmation',
         ]
         read_only_fields = fields
 
@@ -316,6 +333,7 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
     foreign_cost_price = MoneyField()
     foreign_revenue = MoneyField()
     amount_paid = serializers.SerializerMethodField()
+    payment_confirmation = serializers.SerializerMethodField()
     payment_rate = RateField()
     foreign_amount_paid = MoneyField()
     evidence = serializers.SerializerMethodField()
@@ -337,7 +355,7 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
             'participant_prices',
             'amount_paid', 'payment_currency', 'payment_rate', 'foreign_amount_paid', 'evidence', 'evidence_files', 'credit', 'decisions', 'closed_reason', 'completed_at', 'created_from',
             'allowed', 'relationship_manager', 'referrer', 'review_note', 'reviewed_at', 'reviewed_by',
-            'edit_reason', 'edit_kind', 'part_payment_reason', 'payments', 'refund', 'refunds',
+            'edit_reason', 'edit_kind', 'part_payment_reason', 'payments', 'payment_confirmation', 'refund', 'refunds',
         ]
         read_only_fields = fields
 
@@ -396,6 +414,12 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
 
     def get_revenue(self, obj):
         return _money(obj.revenue)
+
+    def get_payment_confirmation(self, obj):
+        """Of the payment made at submission; null when nothing was paid then, or not cash."""
+        if obj.service == 'refund' or obj.payment_type != ServiceRequest.PaymentType.CASH or not obj.amount_paid:
+            return None
+        return payment_check(obj)
 
     def get_amount_paid(self, obj):
         return _money(obj.amount_paid)
@@ -457,8 +481,10 @@ class ServiceRequestDetailSerializer(ServiceRequestListSerializer):
             'request_change': review.can_request_change(user, obj),
             'resubmit': services.can_resubmit(user, obj),
             'request_edit': services.can_request_edit(user, obj),
-            'request_payment': services.can_request_payment(user, obj),
+            # Never now: a payment is added without asking (2026-12-21).
+            'request_payment': False,
             'add_payment': services.can_add_payment(user, obj),
+            'confirm_payment': services.can_confirm_payment(user, obj),
             'decide_edit': services.can_decide_edit(user, obj),
         }
 
@@ -496,8 +522,16 @@ class ApprovalCommentSerializer(serializers.Serializer):
     comment = PlainCharField(max_length=1000, trim_whitespace=True, required=False, allow_blank=True, default='')
 
 
-class NoteSerializer(serializers.Serializer):
-    note = PlainCharField(max_length=1000, trim_whitespace=True, required=False, allow_blank=True)
+class PaymentConfirmationSerializer(serializers.Serializer):
+    """Which payment, and its amount in Naira as shown (so a payment changed
+    since is not confirmed unseen). No `payment`: the one made at submission."""
+
+    payment = serializers.UUIDField(required=False, allow_null=True, default=None)
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
+
+
+class PaymentNotReceivedSerializer(PaymentConfirmationSerializer, ReasonSerializer):
+    pass
 
 
 class CommentSerializer(serializers.Serializer):

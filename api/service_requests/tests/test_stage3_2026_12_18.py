@@ -14,7 +14,7 @@ from django.utils import timezone
 from accounts.models import StaffProfile
 from applications.models import AuditLog
 from notifications.models import Notification
-from service_requests import access
+from service_requests import access, review
 from service_requests.models import (
     ApprovalDecision, Audience, RequestEvent, ServiceRequest, SupervisorBackup,
 )
@@ -92,7 +92,14 @@ class ReviewBeforeApprovalTests(PartPaymentTestBase):
         data = response.data
         self.assertEqual((data['status'], data['review_status'], data['review_day']), ('approved', 'reviewed', str(TODAY)))
         self.assertEqual(data['reviewed_by']['id'], self.ops_head.pk)
-        self.assertTrue(RequestEvent.objects.filter(request_id=created['id'], action='reviewed', actor=self.ops_head).exists())
+        # The review is in the history once: the one before the approvals (2026-12-21).
+        self.assertFalse(RequestEvent.objects.filter(request_id=created['id'], action='reviewed').exists())
+        RequestEvent.objects.create(  # as made until then: kept, not shown
+            request_id=created['id'], action='reviewed', actor=self.ops_head, note=review.EARLY_REVIEW_NOTE,
+        )
+        shown = [row['action'] for row in self.client.get(f'{BASE}/{created["id"]}/history').data['results']]
+        self.assertNotIn('reviewed', shown)
+        self.assertEqual(shown.count('review_passed'), 1)
         approved = Notification.objects.filter(notification_type='service_request_approved').latest('created_at')
         self.assertIn('Approved', approved.body)
         # Reviewed: it cannot be reviewed again; the submitter can ask to edit it.
@@ -299,7 +306,6 @@ class PayByTests(PartPaymentTestBase):
 
     def test_a_later_payment_that_leaves_something_owed_needs_a_new_date(self):
         reviewed = self.reviewed(self.part_paid())
-        self.granted(reviewed['id'])
         response = self.post(f'{reviewed["id"]}/payments', self.payment(amount='30000', pay_by=None), user=self.agent)
         self.assertEqual(response.status_code, 400, response.data)
         self.assertIn('pay_by', response.data['error']['details'])
@@ -310,7 +316,6 @@ class PayByTests(PartPaymentTestBase):
 
     def test_paying_the_rest_needs_no_date(self):
         reviewed = self.reviewed(self.part_paid())
-        self.granted(reviewed['id'])
         response = self.post(f'{reviewed["id"]}/payments', self.payment(pay_by=None), user=self.agent)
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data['payment_status'], 'paid')

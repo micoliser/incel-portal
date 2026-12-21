@@ -154,7 +154,31 @@ class EmailGroup(TimeStampedModel):
         return f'{self.name} <{self.address}>'
 
 
-class ServiceRequest(TimeStampedModel):
+class PaymentCheck(models.Model):
+    """Whether Tourism Accounts confirmed that a cash payment arrived
+    (2026-12-21): the payment made at submission (on the request) and each
+    later one. Confirmed with no date: reviewed before confirming began."""
+
+    class Confirmation(models.TextChoices):
+        WAITING = '', 'Not confirmed yet'
+        CONFIRMED = 'confirmed', 'Confirmed'
+        # It stays in the history but does not count: it is owed again.
+        NOT_RECEIVED = 'not_received', 'Not received'
+
+    payment_confirmation = models.CharField(
+        max_length=20, choices=Confirmation.choices, blank=True, default='', db_default='',
+    )
+    payment_checked_at = models.DateTimeField(null=True, blank=True)
+    payment_checked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name='+',
+    )
+    payment_refusal = models.TextField(blank=True, default='', db_default='')  # why it was not received
+
+    class Meta:
+        abstract = True
+
+
+class ServiceRequest(PaymentCheck, TimeStampedModel):
     class Status(models.TextChoices):
         SUBMITTED = 'submitted', 'Submitted'
         PENDING_APPROVAL = 'pending_approval', 'Pending approval'
@@ -434,6 +458,9 @@ class TicketDetails(models.Model):
     departure_date = models.DateField()
     return_date = models.DateField(null=True, blank=True)
     route = models.CharField(max_length=100)
+    # Several flights, each with its route and date (see flights.py); null for a
+    # one way or return ticket. The route and dates above are worked out from them.
+    flights = models.JSONField(null=True, blank=True)
     vendor = models.CharField(max_length=150)
     # The optional discount section (required for affiliates), in Naira.
     published_fare = models.DecimalField(**MONEY, null=True, blank=True)
@@ -661,12 +688,16 @@ class RequestEvent(CreatedAtModel):
         EDIT_GRANTED = 'edit_granted', 'Edit granted'
         EDIT_DECLINED = 'edit_declined', 'Edit declined'
         EDITED = 'edited', 'Edited after review'
-        # Later payments (stage F): asked (optional note), granted, declined
+        # Later payments (stage F). Asked, granted and declined: only before 2026-12-21.
+        # Asked (optional note), granted, declined
         # (reason in `note`), and the payment recorded (described in `note`).
         PAYMENT_REQUESTED = 'payment_requested', 'Asked to add a payment'
         PAYMENT_GRANTED = 'payment_granted', 'Payment granted'
         PAYMENT_DECLINED = 'payment_declined', 'Payment declined'
         PAYMENT_ADDED = 'payment_added', 'Payment added'
+        # Tourism Accounts (2026-12-21): the amount, or the amount and why, in `note`.
+        PAYMENT_CONFIRMED = 'payment_confirmed', 'Payment confirmed'
+        PAYMENT_NOT_RECEIVED = 'payment_not_received', 'Payment not received'
         # Refunds (stage G): Internal Control recommends it to the ED or sends
         # it back (note), and Tourism Accounts pays a transfer out.
         RECOMMENDED = 'recommended', 'Recommended to the ED'
@@ -721,9 +752,9 @@ class ReferenceCounter(models.Model):
         constraints = [models.UniqueConstraint(fields=['service', 'year'], name='reference_counter_unique')]
 
 
-class RequestPayment(CreatedAtModel):
+class RequestPayment(PaymentCheck, CreatedAtModel):
     """A payment received after submission (stage F): recorded by the
-    submitter once the head of Operations granted it, with its proof. The
+    submitter with its proof (no longer asked for first, 2026-12-21). The
     payment made at submission stays on the request (amount_paid)."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)

@@ -31,7 +31,7 @@ import { cn } from "@/lib/utils";
 type Errors = Record<string, string>;
 
 /**
- * Adds the later payment the head of Operations granted: the amount (in Naira
+ * Adds a later payment: the amount (in Naira
  * or another currency with that day's rate) and its proof. The payment is
  * checked first, the proof uploaded only then, and the payment saved last.
  */

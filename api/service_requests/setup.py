@@ -31,11 +31,11 @@ STAGES = [
     (Purpose.SUBMIT, 'Submits', 'Makes the requests, and changes and cancels their own.'),
     (Purpose.NOTIFY, 'Told of every request', 'Told when a request is made, approved, rejected, cancelled or voided.'),
     (Purpose.REVIEW, "Head of Operations' review",
-     'Reviews a request before its approvals and each day\'s transactions, and decides edits and payments asked for.'),
+     'Reviews a request before its approvals and each day\'s transactions, and decides edits asked for.'),
     (Purpose.FIRST_APPROVAL, 'First approval', 'Any one of these people approves first.'),
     (Purpose.RECOMMEND, "Internal Control's check", 'Checks a refund after the first approval, before the final approval.'),
     (Purpose.FINAL_APPROVAL, 'Final approval', 'Any one of these people approves last.'),
-    (Purpose.ACCOUNTS, 'Tourism Accounts', 'Pays out refunds, records repayments, and is told when a day is reviewed.'),
+    (Purpose.ACCOUNTS, 'Tourism Accounts', 'Confirms that cash payments arrived, pays out refunds, records repayments, and is told when a day is reviewed.'),
     (Purpose.EXPORT, 'Exports', 'Downloads the transactions as an Excel file.'),
     (Purpose.VIEW, 'Can view every request',
      'Opens and comments on every request, and does nothing else. Everyone named above can view them already.'),
@@ -43,9 +43,10 @@ STAGES = [
      'Opens and comments on requests once they are reviewed, and does nothing else.'),
 ]
 # Nobody here means requests that cannot be made or would wait forever.
-REQUIRED = (Purpose.SUBMIT, Purpose.REVIEW, Purpose.FIRST_APPROVAL, Purpose.FINAL_APPROVAL)
-# Needed by refunds only: Internal Control checks them, Tourism Accounts pays them out.
-REQUIRED_FOR_REFUNDS = (Purpose.RECOMMEND, Purpose.ACCOUNTS)
+# (Tourism Accounts confirms every cash payment since 2026-12-21.)
+REQUIRED = (Purpose.SUBMIT, Purpose.REVIEW, Purpose.FIRST_APPROVAL, Purpose.FINAL_APPROVAL, Purpose.ACCOUNTS)
+# Needed by refunds only: Internal Control checks them.
+REQUIRED_FOR_REFUNDS = (Purpose.RECOMMEND,)
 
 TARGETS = {
     Kind.UNIT_MEMBERS: 'unit', Kind.UNIT_SUPERVISOR: 'unit', Kind.DEPARTMENT_MANAGER: 'department',

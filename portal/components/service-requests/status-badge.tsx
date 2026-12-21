@@ -66,7 +66,7 @@ export function RequestStatusBadge({
 }) {
   const label =
     status === "pending_approval" && stage === "review"
-      ? "Pending head of Operations review"
+      ? "Pending review"
       : status === "pending_approval" && stage === "final"
         ? "Pending final approval"
         : status === "pending_approval" && stage === "first"

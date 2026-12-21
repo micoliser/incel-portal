@@ -81,6 +81,7 @@ class SalesTests(SalesBase):
 
     def test_a_cash_clients_refund_is_seen_too(self):
         original = self.submit(self.ticket(cash_client_id=str(self.cash_client.id), client_name=self.cash_client.name)).data
+        self.confirm(original['id'])
         refund = self.refund(original['id'])
         ServiceRequest.objects.update(relationship_manager=None)
         self.assertEqual(self.rows(BASE, self.seller), {original['id'], refund['id']})
@@ -418,7 +419,7 @@ class SetupTests(ReviewTestBase):
 
     def test_the_last_person_stays_in_a_stage_requests_need(self):
         for service, purpose in (('ticket', 'final_approval'), ('ticket', 'review'), ('ticket', 'submit'),
-                                 ('refund', 'recommend'), ('refund', 'close_day')):
+                                 ('refund', 'recommend'), ('refund', 'close_day'), ('ticket', 'close_day')):
             row = Audience.objects.get(service=service, purpose=purpose)
             response = self.drop(row.pk)
             self.assertEqual(response.status_code, 409, (service, purpose))
@@ -426,7 +427,7 @@ class SetupTests(ReviewTestBase):
             row.refresh_from_db()
             self.assertTrue(row.is_active)
         # Not needed: may be emptied.
-        self.assertEqual(self.drop(Audience.objects.get(service='ticket', purpose='close_day').pk).status_code, 200)
+        self.assertEqual(self.drop(Audience.objects.filter(service='ticket', purpose='notify').first().pk).status_code, 200)
         # Someone else there first: then it can go.
         self.add(services=['ticket'], purpose='final_approval', kind='person', person_id=self.md_user.id)
         self.assertEqual(self.drop(Audience.objects.get(service='ticket', purpose='final_approval', kind='role').pk).status_code, 200)
@@ -463,6 +464,6 @@ class SetupTests(ReviewTestBase):
 
         self.assertIn(self.accountant, review.accounts())
         row = Audience.objects.get(service='ticket', purpose='close_day')
-        self.add(services=['refund'], purpose='close_day', kind='person', person_id=self.outsider.id)
+        self.add(services=list(Service.values), purpose='close_day', kind='person', person_id=self.outsider.id)
         self.assertEqual(self.drop(row.pk, every_service=True).status_code, 200)
         self.assertEqual(review.accounts(), [self.outsider])

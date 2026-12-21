@@ -99,7 +99,6 @@ class RequestEvidenceTests(ExportTestBase):
 class PaymentProofTests(PartPaymentTestBase):
     def test_a_later_payment_with_two_files(self):
         reviewed = self.reviewed(self.part_paid())
-        self.granted(reviewed['id'])
         files = [named(self.evidence(key='p1.pdf'), 'p1.pdf'), named(self.evidence(key='p2.pdf'), 'p2.pdf')]
         response = self.post(f'{reviewed["id"]}/payments', {'amount': '49300', 'evidence_files': files}, user=self.agent)
         self.assertIn(response.status_code, (200, 201), response.data)
@@ -114,7 +113,6 @@ class PaymentProofTests(PartPaymentTestBase):
 
     def test_a_payment_needs_a_file(self):
         reviewed = self.reviewed(self.part_paid())
-        self.granted(reviewed['id'])
         response = self.post(f'{reviewed["id"]}/payments', {'amount': '49300'}, user=self.agent)
         self.assertEqual(response.data['error']['details']['evidence'], ['Attach the payment evidence (an image or a PDF).'])
 

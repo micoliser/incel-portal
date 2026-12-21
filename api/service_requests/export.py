@@ -35,7 +35,9 @@ from django.utils import timezone
 from common.users import display_name
 
 from . import access
+from .flights import flights_text
 from .models import ApprovalDecision, Audience, EvidenceFile, RequestEvent, RequestPayment, Service, ServiceRequest
+from . import payments as payment_rules
 from . import refunds as refund_rules
 from .services import approval_names, evidence_names, extra_files, file_names
 
@@ -161,7 +163,7 @@ def transactions(start, end, services, scope=REVIEWED, own=None):
         found.filter(_of(own))
         .exclude(service=Service.REFUND)
         .select_related(
-            'client', 'cash_client', 'relationship_manager', 'referrer', 'submitted_by', 'reviewed_by',
+            'client', 'cash_client', 'relationship_manager', 'referrer', 'submitted_by', 'reviewed_by', 'payment_checked_by',
             'ticket', 'visa', 'hotel', 'other_service', 'package',
         )
         .prefetch_related(
@@ -188,7 +190,7 @@ def voided(start, end, services, scope=REVIEWED, own=None):
     return (
         ServiceRequest.objects.filter(days, _of(own), service__in=services, status=Status.VOIDED)
         .select_related(
-            'client', 'cash_client', 'relationship_manager', 'referrer', 'submitted_by', 'reviewed_by',
+            'client', 'cash_client', 'relationship_manager', 'referrer', 'submitted_by', 'reviewed_by', 'payment_checked_by',
             'ticket', 'visa', 'hotel', 'other_service', 'package',
         )
         .prefetch_related(
@@ -432,8 +434,27 @@ def _vendor(service_request):
     return service_request.package.primary_vendor if _has(service_request, 'package') else ''
 
 
+def arrived(item):
+    """Not a payment Tourism Accounts said was not received (2026-12-21): it does not count."""
+    return item.payment_confirmation != payment_rules.Confirmation.NOT_RECEIVED
+
+
+def _at_submission(field):
+    """What was paid at submission; 0 once Accounts said it was not received."""
+    def value(service_request):
+        paid = getattr(service_request, field)
+        return paid if paid is None or arrived(service_request) else Decimal(0)
+    return value
+
+
+def _confirmation(item):
+    if isinstance(item, ServiceRequest) and (not item.amount_paid or item.service == Service.REFUND):
+        return ''
+    return item.get_payment_confirmation_display()
+
+
 def _later(service_request):
-    payments = list(service_request.payments.all())
+    payments = [payment for payment in service_request.payments.all() if arrived(payment)]
     return sum((payment.amount for payment in payments), Decimal(0)) if payments else None
 
 
@@ -450,7 +471,7 @@ def later_payments(start, end, services, scope=REVIEWED, own=None):
             reviewed, mine, created_at__gte=first, created_at__lt=last, request__service__in=services,
             request__status__in=ServiceRequest.THROUGH_STATUSES,
         )
-        .select_related('request', 'recorded_by')
+        .select_related('request', 'recorded_by', 'payment_checked_by')
         .prefetch_related('extra_files')
         .order_by('created_at')
     )
@@ -471,7 +492,19 @@ def payment_columns():
         ('Payment status now', lambda payment: payment.request.get_payment_status_display(), 'text'),
         ('Balance due now', lambda payment: max(payment.request.balance_due, Decimal(0)), 'money'),
         ('Balance due in', lambda payment: payment.request.balance_currency, 'text'),
+        ('Received', _confirmation, 'text'),
+        ('Checked by', lambda payment: _name(payment.payment_checked_by), 'text'),
+        ('Checked at', lambda payment: _local(payment.payment_checked_at), 'datetime'),
+        ('Why it was not received', lambda payment: payment.payment_refusal, 'text'),
     ]
+
+
+# Tourism Accounts' check of the payment made at submission (2026-12-21).
+CHECKED = [
+    ('Payment at submission received', _confirmation, 'text'),
+    ('Payment checked by', lambda sr: _name(sr.payment_checked_by), 'text'),
+    ('Payment checked at', lambda sr: _local(sr.payment_checked_at), 'datetime'),
+]
 
 
 # (header, value of a request, format): format is 'text', 'money', 'rate', 'date', 'datetime' or 'int'.
@@ -504,6 +537,7 @@ def transaction_columns():
         ('Route', _detail('ticket', 'route'), 'text'),
         ('Departure date', _detail('ticket', 'departure_date'), 'date'),
         ('Return date', _detail('ticket', 'return_date'), 'date'),
+        ('Flights', lambda sr: flights_text(_detail('ticket', 'flights')(sr)), 'text'),
         ('Visa country', _detail('visa', 'country'), 'text'),
         ('Visa type', _detail('visa', 'visa_type'), 'text'),
         ('Hotel', _detail('hotel', 'hotel_name'), 'text'),
@@ -542,12 +576,13 @@ def transaction_columns():
         ('Cost price (pricing currency)', lambda sr: sr.foreign_cost_price, 'money'),
         ('Revenue (pricing currency)', lambda sr: sr.foreign_revenue, 'money'),
         # Cash payment.
-        ('Amount received (NGN, cash)', lambda sr: sr.amount_paid, 'money'),
+        ('Amount received (NGN, cash)', _at_submission('amount_paid'), 'money'),
         ('Payment currency', lambda sr: sr.payment_currency, 'text'),
         ('Payment rate', lambda sr: sr.payment_rate, 'rate'),
-        ('Amount received (payment currency)', lambda sr: sr.foreign_amount_paid, 'money'),
+        ('Amount received (payment currency)', _at_submission('foreign_amount_paid'), 'money'),
         ('Excess received', lambda sr: sr.excess_received[0] if sr.excess_received else None, 'money'),
         ('Excess received in', lambda sr: sr.excess_received[1] if sr.excess_received else '', 'text'),
+        *[(header, value, kind) for header, value, kind in CHECKED],
         # Part payments (stage F).
         ('Payment status', lambda sr: sr.get_payment_status_display() if sr.payment_status else '', 'text'),
         ('Why it was part paid', lambda sr: sr.part_payment_reason, 'text'),
@@ -751,6 +786,10 @@ def service_sections(service, scope=REVIEWED):
     ]
     details = [(people_header, people, 'text')]
     details += [(header, _field(service, key, kind), kind) for header, key, kind in DETAILS[service]]
+    if service == Service.TICKET:
+        # Filled for a ticket of several flights only.
+        flights = _field(service, 'flights')
+        details.append(('Flights', lambda line: flights_text(flights(line)), 'text'))
     if service == Service.PACKAGE:
         details.append(('Package components', lambda line: len(line.request.components.all()), 'int'))
         details.append(('Primary vendor', vendor, 'text'))
@@ -768,12 +807,13 @@ def service_sections(service, scope=REVIEWED):
         ('Revenue (pricing currency)', foreign_revenue, 'money'),
     ]
     cash = [
-        ('Amount received (NGN, cash)', _own(lambda sr: sr.amount_paid), 'money'),
+        ('Amount received (NGN, cash)', _own(_at_submission('amount_paid')), 'money'),
         ('Payment currency', _own(lambda sr: sr.payment_currency), 'text'),
         ('Payment rate', _own(lambda sr: sr.payment_rate), 'rate'),
-        ('Amount received (payment currency)', _own(lambda sr: sr.foreign_amount_paid), 'money'),
+        ('Amount received (payment currency)', _own(_at_submission('foreign_amount_paid')), 'money'),
         ('Excess received', _own(lambda sr: sr.excess_received[0] if sr.excess_received else None), 'money'),
         ('Excess received in', _own(lambda sr: sr.excess_received[1] if sr.excess_received else ''), 'text'),
+        *[(header, _own(value), kind) for header, value, kind in CHECKED],
     ]
     part = [
         ('Payment status', _own(lambda sr: sr.get_payment_status_display() if sr.payment_status else ''), 'text'),
@@ -1151,13 +1191,14 @@ def _summary(
     row = _heading(sheet, row, 'Cash received')
     row = _rows(
         sheet, row, ['Transactions', 'Amount received (NGN)'],
-        [[len(cash), sum((item.amount_paid or Decimal(0) for item in cash), Decimal(0))]],
+        [[len(cash), sum((item.amount_paid or Decimal(0) for item in cash if arrived(item)), Decimal(0))]],
         ['int', 'money'],
     )
+    counted = [payment for payment in later if arrived(payment)]
     row = _heading(sheet, row, 'Later payments received in these days')
     row = _rows(
         sheet, row, ['Payments', 'Amount received (NGN)'],
-        [[len(later), sum((payment.amount for payment in later), Decimal(0))]],
+        [[len(counted), sum((payment.amount for payment in counted), Decimal(0))]],
         ['int', 'money'],
     )
 
@@ -1277,7 +1318,6 @@ def _client_figures(start, end, services, field, scope=REVIEWED, own=None):
     ):
         period[row[field]] = row
     if field == 'cash_client':
-        from . import payments as payment_rules
 
         for item in ServiceRequest.objects.filter(pk__in=ids).prefetch_related('payments'):
             figures = period.setdefault(item.cash_client_id, {})
@@ -1321,7 +1361,6 @@ def cash_client_rows(start, end, services, scope=REVIEWED, own=None):
     from clients import repayments as client_rules
     from clients.models import CashClient
 
-    from . import payments as payment_rules
 
     period, overall = _client_figures(start, end, services, 'cash_client', scope, own)
     owed = defaultdict(lambda: Decimal(0))

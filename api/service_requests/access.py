@@ -212,6 +212,14 @@ def can_pay_out(user, *, involved=None):
     return has_purpose(user, Service.REFUND, Audience.Purpose.ACCOUNTS, involved=involved)
 
 
+def can_confirm_payments(user, service=None, *, involved=None):
+    """Tourism Accounts: confirms that cash payments arrived (2026-12-21), for
+    one service or (no service given) any of them."""
+    involved = involvement(user) if involved is None else involved
+    services = [service] if service else [each for each in Service.values if each != Service.REFUND]
+    return any(has_purpose(user, each, Audience.Purpose.ACCOUNTS, involved=involved) for each in services)
+
+
 # Purposes that show only reviewed requests; every other purpose shows them all
 # (Tourism Accounts and exporters too since 2026-12-21).
 REVIEWED_ONLY = (Audience.Purpose.VIEW_REVIEWED,)

@@ -32,6 +32,8 @@ import {
   FileCheck,
   FileX,
   Banknote,
+  CircleCheck,
+  CircleX,
   HandCoins,
   XCircle,
   Undo,
@@ -42,6 +44,7 @@ import { toast } from "sonner";
 import { personName } from "@/components/clients/staff-picker";
 import { AddPaymentDialog } from "@/components/service-requests/add-payment-dialog";
 import { CopyReference } from "@/components/service-requests/copy-reference";
+import { PaymentCheckLine } from "@/components/service-requests/payment-check";
 import { PayoutDialog } from "@/components/service-requests/payout-dialog";
 import { CreditMeter } from "@/components/service-requests/wizard/credit-meter";
 import { EditBadge, RefundBadge, RequestStatusBadge, ReviewBadge } from "@/components/service-requests/status-badge";
@@ -63,7 +66,10 @@ import { formatMoney, isNegative } from "@/lib/api/clients";
 import {
   addComment,
   approveRequest,
+  confirmPayment,
   formatPayBy,
+  paymentNotReceived,
+  paymentsToCheck,
   payByState,
   cancelRequest,
   declineEdit,
@@ -78,7 +84,6 @@ import {
   PAYMENT_STATUS_LABELS,
   recommendRefund,
   REFUND_METHOD_LABELS,
-  requestPayment,
   reviewRequest,
   SERVICES,
   sendBackRequest,
@@ -90,6 +95,7 @@ import {
 } from "@/lib/api/service-requests";
 import { hasNextPage } from "@/lib/api/types";
 import { extractApiErrorMessage } from "@/lib/api-errors";
+import type { Flight } from "@/lib/flights";
 import { cn } from "@/lib/utils";
 
 const EVENT_TEXT: Record<RequestEvent["action"], string> = {
@@ -115,6 +121,8 @@ const EVENT_TEXT: Record<RequestEvent["action"], string> = {
   payment_granted: "granted adding a payment",
   payment_declined: "declined adding a payment",
   payment_added: "added a payment",
+  payment_confirmed: "confirmed a payment was received",
+  payment_not_received: "said a payment was not received",
   recommended: "recommended it to the ED",
   sent_back: "sent it back for changes",
   paid_out: "marked it paid out",
@@ -144,6 +152,8 @@ const EVENT_ICON: Record<RequestEvent["action"], typeof Send> = {
   payment_granted: FileCheck,
   payment_declined: FileX,
   payment_added: Banknote,
+  payment_confirmed: CircleCheck,
+  payment_not_received: CircleX,
   recommended: Stamp,
   sent_back: Undo2,
   paid_out: Banknote,
@@ -216,7 +226,7 @@ function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[]
     const roundStart = before.map((d) => d.decision).lastIndexOf("sent_back") + 1;
     for (const decision of before.slice(roundStart)) {
       if (decision.decision !== "approved") continue;
-      const label = { review: "Head of Operations review", first: "First approval", recommend: "Recommended", final: "ED's approval" }[
+      const label = { review: "Reviewed", first: "First approval", recommend: "Recommended", final: "ED's approval" }[
         decision.stage
       ];
       list.push({ label, state: "done", who: decision.decided_by.full_name, at: decision.created_at });
@@ -229,7 +239,7 @@ function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[]
     // The head of Operations reviews first (2026-12-18); requests approved before then have no such step.
     const reviewed = !find("sent_for_approval") || Boolean(decided("review")) || request.approval_stage === "review";
     const steps = [
-      ...(reviewed ? ([["review", "Head of Operations review"]] as const) : []),
+      ...(reviewed ? ([["review", "Review"]] as const) : []),
       ["first", "First approval"] as const,
       ...(isRefund ? ([["recommend", "Internal Control"]] as const) : []),
       ["final", "ED's approval"] as const,
@@ -238,7 +248,7 @@ function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[]
       const decision = decided(stage);
       if (decision?.decision === "approved") {
         list.push({
-          label: stage === "recommend" ? "Recommended" : label,
+          label: stage === "recommend" ? "Recommended" : stage === "review" ? "Reviewed" : label,
           state: "done",
           who: decision.decided_by.full_name,
           at: decision.created_at,
@@ -261,7 +271,14 @@ function stages(request: ServiceRequestDetail, history: RequestEvent[]): Stage[]
     list.push({ label: "Voided", state: "stopped", who: event?.actor?.full_name, at: event?.created_at });
   } else if (request.status !== "rejected") {
     const reviewed = request.review_status === "reviewed";
-    if (reviewed) {
+    // The head of Operations' review before the approvals is the review: it is not shown twice.
+    // Only a later change or payment brings it back to be reviewed again.
+    const reviewedFirst = wentForApproval && (request.approval_stage === "review" || decided("review")?.decision === "approved");
+    if (reviewedFirst && (request.review_status !== "awaiting" || request.approval_stage !== "")) {
+      if (request.review_status === "changes_requested") list.push({ label: "Changes requested", state: "current" });
+    } else if (reviewedFirst) {
+      list.push({ label: "Review again", state: "current" });
+    } else if (reviewed) {
       list.push({ label: "Reviewed", state: "done", who: request.reviewed_by?.full_name, at: request.reviewed_at ?? undefined });
     } else if (request.review_status === "changes_requested") {
       list.push({ label: "Changes requested", state: "current" });
@@ -459,8 +476,12 @@ function componentRows(component: PackageComponent): Array<[string, string]> {
       ["Passengers", names("passengers")],
       ["Airline", t("airline")],
       ["PNR", t("pnr")],
-      ["Route", t("route")],
-      ["Travel", dates("departure_date", "return_date")],
+      ...((Array.isArray(d.flights)
+        ? [["Flights", (d.flights as Flight[]).map((flight) => `${flight.route}, ${day(flight.date)}`).join("\n")]]
+        : [
+            ["Route", t("route")],
+            ["Travel", dates("departure_date", "return_date")],
+          ]) as Array<[string, string]>),
       ["Vendor / processing agent", t("vendor")],
       ...((t("published_fare")
         ? [
@@ -542,7 +563,7 @@ function PackageDetailsPanel({ request }: { request: ServiceRequestDetail }) {
                 <dl className="grid gap-x-6 gap-y-3 p-4 sm:grid-cols-2 xl:grid-cols-3">
                   {componentRows(component).map(([label, value]) => (
                     <Detail key={label} label={label}>
-                      {value}
+                      <span className="whitespace-pre-line">{value}</span>
                     </Detail>
                   ))}
                 </dl>
@@ -561,27 +582,50 @@ function PackageDetailsPanel({ request }: { request: ServiceRequestDetail }) {
   );
 }
 
+/** A route's airports with arrows between them. */
+function RouteStops({ route, className }: { route: string; className: string }) {
+  const stops = route.split("-");
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-2" aria-label={`Route ${route}`}>
+      {stops.map((stop, index) => (
+        <Fragment key={`${stop}-${index}`}>
+          <span className={cn("font-mono font-semibold tracking-wide text-foreground", className)}>{stop}</span>
+          {index < stops.length - 1 ? <ArrowRight className="size-4 text-muted-foreground" aria-hidden="true" /> : null}
+        </Fragment>
+      ))}
+    </div>
+  );
+}
+
 /** The service's own details: the ticket, the visa, the hotel stay or the service. */
 function ServiceDetails({ request }: { request: ServiceRequestDetail }) {
   const party = <Detail label={request.party_type === "affiliate" ? "Affiliate" : "Client"}>{request.client_name}</Detail>;
   const big = "text-2xl font-semibold tracking-tight text-foreground";
   if (request.ticket) {
     const ticket = request.ticket;
-    const stops = ticket.route.split("-");
     return (
       <Panel title="Ticket">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2" aria-label={`Route ${ticket.route}`}>
-          {stops.map((stop, index) => (
-            <Fragment key={`${stop}-${index}`}>
-              <span className="font-mono text-2xl font-semibold tracking-wide text-foreground">{stop}</span>
-              {index < stops.length - 1 ? <ArrowRight className="size-4 text-muted-foreground" aria-hidden="true" /> : null}
-            </Fragment>
-          ))}
-        </div>
-        <p className="mt-1 text-sm text-muted-foreground">
-          {day(ticket.departure_date)}
-          {ticket.return_date ? ` – ${day(ticket.return_date)}` : " · one way"}
-        </p>
+        {ticket.flights ? (
+          <ol aria-label="Flights" className="space-y-3">
+            {ticket.flights.map((flight, index) => (
+              <li key={index} className="flex gap-3">
+                <span className="w-5 shrink-0 pt-0.5 text-sm text-muted-foreground tabular-nums">{index + 1}.</span>
+                <div className="min-w-0">
+                  <RouteStops route={flight.route} className="text-lg" />
+                  <p className="text-sm text-muted-foreground">{day(flight.date)}</p>
+                </div>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <>
+            <RouteStops route={ticket.route} className="text-2xl" />
+            <p className="mt-1 text-sm text-muted-foreground">
+              {day(ticket.departure_date)}
+              {ticket.return_date ? ` – ${day(ticket.return_date)}` : " · one way"}
+            </p>
+          </>
+        )}
         <dl className="mt-6 grid gap-x-6 gap-y-5 border-t border-border pt-5 sm:grid-cols-2 xl:grid-cols-4">
           {party}
           <Detail label="Airline">{ticket.airline}</Detail>
@@ -773,7 +817,7 @@ type ReasonAction =
   | "void"
   | "edit"
   | "decline_edit"
-  | "payment"
+  | "not_received"
   | "recommend"
   | "send_back";
 
@@ -908,8 +952,7 @@ export default function RequestDetailPage() {
 
   async function submitReason() {
     if (!request || !reasonFor) return;
-    // Asking to add a payment: the note is optional.
-    if (!reason.trim() && reasonFor !== "payment") {
+    if (!reason.trim()) {
       setReasonError(reasonFor === "recommend" ? "Add a comment for the ED." : "Give a reason.");
       return;
     }
@@ -926,8 +969,12 @@ export default function RequestDetailPage() {
             ? await act("void", () => voidRequest(request.id, reason.trim()), "Transaction voided.")
             : reasonFor === "edit"
               ? await act("edit", () => requestEdit(request.id, reason.trim()), "Asked. You are told when it is granted or declined.")
-              : reasonFor === "payment"
-                ? await act("payment", () => requestPayment(request.id, reason.trim()), "Asked. You are told when it is granted or declined.")
+              : reasonFor === "not_received"
+                ? await act(
+                    "not_received",
+                    () => paymentNotReceived(request.id, paymentsToCheck(request)[0], reason.trim()),
+                    "Marked not received. The submitter and the head of Operations are told.",
+                  )
               : reasonFor === "decline_edit"
                 ? await act("decline_edit", () => declineEdit(request.id, reason.trim()), "Edit declined.")
               : reasonFor === "recommend"
@@ -1034,10 +1081,13 @@ export default function RequestDetailPage() {
         ) : null}
       </div>
     ) : null;
+  const wentThrough = request.status === "submitted" || request.status === "approved";
   const closed = request.status === "cancelled" || request.status === "rejected" || request.status === "voided";
   const excess = request.excess_received;
   const owed = request.balance_due && Number(request.balance_due.amount) > 0 ? request.balance_due : null;
-  const asking = request.edit_kind === "payment" ? "payment" : "edit";
+  // Tourism Accounts checks them one at a time, oldest first.
+  const toCheck = paymentsToCheck(request)[0];
+  const toCheckAmount = toCheck ? both(toCheck.foreign_amount, toCheck.currency, toCheck.amount) : "";
   const sentBack = request.decisions.filter((d) => d.decision === "sent_back").at(-1);
   const sentBackBy = sentBack?.decided_by.full_name ?? "";
   /** One button per file of an upload, each opening its file. */
@@ -1167,12 +1217,6 @@ export default function RequestDetailPage() {
             <Button onClick={() => setAddingPayment(true)} disabled={busy !== null} className="bg-[#0d47a1] hover:bg-[#0a3880] text-white">
               <Banknote className="mr-1.5 size-4" />
               Add payment
-            </Button>
-          ) : null}
-          {allowed.request_payment ? (
-            <Button variant="outline" onClick={() => setReasonFor("payment")} disabled={busy !== null}>
-              <HandCoins className="mr-1.5 size-4" />
-              Ask to add a payment
             </Button>
           ) : null}
           {allowed.request_edit ? (
@@ -1321,7 +1365,7 @@ export default function RequestDetailPage() {
                   }. `
                 : ""}
               {stage === "review"
-                ? "The head of Operations reviews it first, then sends it for approval or back for changes. Once approved, that counts as its review."
+                ? "The head of Operations reviews it first, then sends it for approval or back for changes."
                 : stage === "first"
                   ? "The Sales supervisor, the Operations supervisor or the Tourism manager approves first, then the ED."
                   : request.payment_type === "cash"
@@ -1350,7 +1394,7 @@ export default function RequestDetailPage() {
         <div className="flex flex-col gap-4 rounded-xl border border-amber-500/40 bg-amber-500/[0.07] p-5 md:flex-row md:items-center md:justify-between">
           <div className="min-w-0">
             <p className="font-semibold text-foreground">
-              {request.submitted_by.full_name} asked to {asking === "payment" ? "add a payment to" : "edit"} this transaction
+              {request.submitted_by.full_name} asked to edit this transaction
             </p>
             {request.edit_reason ? (
               <p className="mt-1 text-sm text-foreground whitespace-pre-wrap break-words">{request.edit_reason}</p>
@@ -1358,8 +1402,6 @@ export default function RequestDetailPage() {
             <p className="mt-2 text-sm text-foreground/80">
               {!allowed.decide_edit
                 ? "The head of Operations grants or declines it (the Tourism manager, for their own)."
-                : asking === "payment"
-                  ? `${owed ? `${formatMoney(owed.amount, owed.currency)} is still owed. ` : ""}Granting lets them add one payment with its proof. It then comes back to you for review.`
                   : "Granting allows one round of changes, checked like a new request. It then comes back to you for review."}
             </p>
           </div>
@@ -1374,30 +1416,56 @@ export default function RequestDetailPage() {
                   act(
                     "grant_edit",
                     () => grantEdit(request.id),
-                    asking === "payment" ? "Payment granted. The submitter is told." : "Edit granted. The submitter is told.",
+                    "Edit granted. The submitter is told.",
                   )
                 }
                 disabled={busy !== null}
                 className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
               >
                 {busy === "grant_edit" ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : <FileCheck className="mr-1.5 size-4" />}
-                {asking === "payment" ? "Grant payment" : "Grant edit"}
+                Grant edit
               </Button>
             </div>
           ) : null}
         </div>
       ) : null}
 
-      {request.edit_status === "granted" && asking === "payment" ? (
-        <div className="rounded-xl border border-[#0d47a1]/25 bg-[#0d47a1]/[0.05] p-5 dark:border-[#38bdf8]/30 dark:bg-[#38bdf8]/[0.06]">
-          <p className="font-semibold text-foreground">Adding a payment is granted</p>
-          <p className="mt-1 text-sm text-foreground/80">
-            {allowed.add_payment
-              ? "Add the payment with its proof. It then goes back to the head of Operations for review, and Tourism Accounts is told."
-              : "The submitter adds the payment with its proof. It then comes back for review."}
-          </p>
+      {allowed.confirm_payment && toCheck ? (
+        <div className="flex flex-col gap-4 rounded-xl border border-[#0d47a1]/25 bg-[#0d47a1]/[0.05] p-5 md:flex-row md:items-center md:justify-between dark:border-[#38bdf8]/30 dark:bg-[#38bdf8]/[0.06]">
+          <div className="min-w-0">
+            <p className="font-semibold text-foreground">Did this payment arrive?</p>
+            <p className="mt-1 text-sm tabular-nums text-foreground">
+              {toCheckAmount}
+              {toCheck.payment ? " (a later payment)" : " (paid at submission)"}
+            </p>
+            <p className="mt-2 text-sm text-foreground/80">
+              Check its proof against the bank account. If it did not arrive, it no longer counts and is owed again.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2 shrink-0">
+            <Button variant="ghost" onClick={() => openEvidence(toCheck.payment ?? undefined)} disabled={busy !== null}>
+              <ExternalLink className="mr-1.5 size-4" />
+              Open proof
+            </Button>
+            <Button variant="outline" onClick={() => setReasonFor("not_received")} disabled={busy !== null}>
+              <CircleX className="mr-1.5 size-4" />
+              Not received
+            </Button>
+            <Button
+              onClick={() =>
+                act("confirm_payment", () => confirmPayment(request.id, toCheck), "Payment confirmed. The submitter is told.")
+              }
+              disabled={busy !== null}
+              className="bg-[#0d47a1] hover:bg-[#0a3880] text-white"
+            >
+              {busy === "confirm_payment" ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : <CircleCheck className="mr-1.5 size-4" />}
+              Confirm payment received
+            </Button>
+          </div>
         </div>
-      ) : request.edit_status === "granted" ? (
+      ) : null}
+
+      {request.edit_status === "granted" ? (
         <div className="rounded-xl border border-[#0d47a1]/25 bg-[#0d47a1]/[0.05] p-5 dark:border-[#38bdf8]/30 dark:bg-[#38bdf8]/[0.06]">
           <p className="font-semibold text-foreground">Edit granted</p>
           <p className="mt-1 text-sm text-foreground whitespace-pre-wrap break-words">{request.edit_reason}</p>
@@ -1628,6 +1696,7 @@ export default function RequestDetailPage() {
                 </p>
               ) : null}
               {request.payments.length ? <p className="mt-0.5 text-xs text-muted-foreground">At submission</p> : null}
+              {request.payment_confirmation && wentThrough ? <PaymentCheckLine check={request.payment_confirmation} when={when} /> : null}
               {request.part_payment_reason ? (
                 <div className="mt-3">
                   <p className="text-xs text-muted-foreground">Why it was part paid</p>
@@ -1647,6 +1716,7 @@ export default function RequestDetailPage() {
                         <p className="text-xs text-muted-foreground">
                           {payment.recorded_by.full_name} · {when(payment.created_at)}
                         </p>
+                        <PaymentCheckLine check={payment.confirmation} when={when} />
                       </div>
                       <div className="flex shrink-0 flex-col items-end">
                         {(payment.evidence_files?.length
@@ -1747,11 +1817,9 @@ export default function RequestDetailPage() {
                     : reasonFor === "edit"
                       ? "Ask to edit"
                       : reasonFor === "decline_edit"
-                        ? asking === "payment"
-                          ? "Decline the payment"
-                          : "Decline the edit"
-                        : reasonFor === "payment"
-                          ? "Ask to add a payment"
+                        ? "Decline the edit"
+                        : reasonFor === "not_received"
+                          ? "Payment not received"
                           : reasonFor === "recommend"
                             ? "Recommend this refund to the ED"
                             : reasonFor === "send_back"
@@ -1773,8 +1841,8 @@ export default function RequestDetailPage() {
                       : `Say what needs to change and why. The head of Operations grants or declines it (the Tourism manager, for their own). A grant allows one round of changes before it is reviewed.`
                   : reasonFor === "decline_edit"
                     ? "The submitter is told why. They can ask again."
-                  : reasonFor === "payment"
-                    ? `${owed ? `${formatMoney(owed.amount, owed.currency)} is still owed. ` : ""}The head of Operations (the Tourism manager, for their own) grants it, then you add the payment with its proof. A note is optional.`
+                  : reasonFor === "not_received"
+                    ? `Say why ${toCheckAmount} did not arrive. The payment stays in the history but no longer counts, so it is owed again. The submitter and the head of Operations are told.`
                   : reasonFor === "recommend"
                     ? `Say what you checked. The ED sees the refund of ${refundAmount} only now, with your comment, and approves or rejects it.`
                   : reasonFor === "send_back"
@@ -1792,7 +1860,7 @@ export default function RequestDetailPage() {
           </DialogHeader>
           <div className="space-y-1.5">
             <Label htmlFor="reason">
-              {reasonFor === "payment" ? "Note (optional)" : reasonFor === "recommend" ? "Comment" : "Reason"}
+              {reasonFor === "recommend" ? "Comment" : "Reason"}
             </Label>
             <Textarea
               id="reason"
@@ -1825,8 +1893,8 @@ export default function RequestDetailPage() {
                       ? "Ask"
                       : reasonFor === "decline_edit"
                         ? "Decline"
-                        : reasonFor === "payment"
-                          ? "Ask"
+                        : reasonFor === "not_received"
+                          ? "Mark not received"
                           : reasonFor === "recommend"
                             ? "Recommend"
                             : reasonFor === "send_back"
@@ -1880,7 +1948,7 @@ export default function RequestDetailPage() {
             </DialogTitle>
             <DialogDescription>
               {stage === "review"
-                ? `The first approvers are then asked${refund ? ", then Internal Control and the ED" : ", then the ED"}. Once it is approved, this counts as its review.`
+                ? `The first approvers are then asked${refund ? ", then Internal Control and the ED" : ", then the ED"}.`
                 : request.held_change
                 ? request.approval_stage === "first"
                   ? "The change then goes to the ED for the final approval."

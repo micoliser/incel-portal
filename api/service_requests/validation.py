@@ -6,7 +6,8 @@ the fields of its approval email template.
 
 Pricing:
 - revenue = selling price - cost price; negative is refused, zero must be
-  confirmed (`confirm_zero_revenue`);
+  confirmed (`confirm_zero_revenue`); in a package no item, nor person in one,
+  is priced at a loss (2026-12-21), and zero is confirmed on its total;
 - each person (passenger, applicant, guest, beneficiary) has their own prices
   (`participant_prices`, 2026-12-09), each checked by these rules, and the
   request's prices are their totals. Zero revenue is confirmed once for the
@@ -44,6 +45,7 @@ from clients import people
 from clients.models import CashClient, CreditClient, Currency
 from clients.serializers import PersonField
 
+from .flights import MAX_FLIGHTS, MIN_FLIGHTS, joined_route, return_day
 from .models import PnrClaim, ServiceRequest
 
 PNR_PATTERN = re.compile(r'^[A-Z0-9]{5,8}$')
@@ -316,14 +318,13 @@ def amount_text(value):
 
 
 def check_people_prices(data, errors, field_errors, *, names_field, people_label, uses_discount, affiliate, rates,
-                        pricing_fx, each_revenue):
+                        pricing_fx):
     """Each person's prices (`participant_prices`, one per name in `names_field`,
     in order), checked by the rules a whole booking has. The discount currency is
     checked first, then the pricing currency (`pricing_fx()`), so one currency
     keeps one rate. The request's (or component's) prices become the totals,
-    and `participant_prices` the list kept. `each_revenue`: refuse a negative
-    revenue per person (a package component's revenue is not checked on its
-    own). Returns (pricing currency, the people with no profit)."""
+    and `participant_prices` the list kept. Nobody is priced at a loss, in a
+    package too (2026-12-21). Returns (pricing currency, the people with no profit)."""
     raw = data.get('participant_prices') or []
     names = data.get(names_field) or []
     parsed, problems = [], {}
@@ -397,7 +398,7 @@ def check_people_prices(data, errors, field_errors, *, names_field, people_label
             if fx and fx is not INVALID and values.get('foreign_selling_price') is not None and values.get('foreign_cost_price') is not None:
                 values['foreign_revenue'] = values['foreign_selling_price'] - values['foreign_cost_price']
                 revenues.append(values['foreign_revenue'])
-            if each_revenue and any(revenue < 0 for revenue in revenues):
+            if any(revenue < 0 for revenue in revenues):
                 shown = values['foreign_revenue'] if values['foreign_revenue'] is not None else values['revenue']
                 own['selling_price'] = f'Selling price is below the cost price: revenue would be {money_label(shown, fx)}.'
             elif any(revenue == 0 for revenue in revenues):
@@ -530,6 +531,23 @@ def check_discount(data, errors, field_errors, *, rates, affiliate=False):
 # Each service's own fields, exactly as its approval template has them. A
 # standalone request and a travel package component use the same class.
 
+def clean_route(value):
+    value = value.replace(' ', '').upper()
+    if not ROUTE_PATTERN.match(value):
+        raise serializers.ValidationError('Route must be airport codes separated by hyphens, e.g. LOS-ABV or LOS-SEZ-LOS.')
+    return value
+
+
+class FlightRow(serializers.Serializer):
+    """One flight of a ticket with several."""
+
+    route = text(100)
+    date = serializers.DateField()
+
+    def validate_route(self, value):
+        return clean_route(value)
+
+
 class TicketFields(serializers.Serializer):
     names_field = 'passengers'
     people_label = 'passenger'
@@ -537,9 +555,17 @@ class TicketFields(serializers.Serializer):
     passengers = people_field()
     airline = text(100)
     pnr = serializers.CharField(max_length=20, trim_whitespace=True)
-    departure_date = serializers.DateField()
+    # Required, unless `flights` is sent: they are then worked out from it.
+    departure_date = serializers.DateField(required=False)
     return_date = serializers.DateField(required=False, allow_null=True)
-    route = text(100)
+    route = serializers.CharField(max_length=100, trim_whitespace=True, required=False)
+    flights = serializers.ListField(
+        child=FlightRow(), required=False, allow_null=True, min_length=MIN_FLIGHTS, max_length=MAX_FLIGHTS,
+        error_messages={
+            'min_length': f'Add at least {MIN_FLIGHTS} flights.',
+            'max_length': f'A ticket can have at most {MAX_FLIGHTS} flights.',
+        },
+    )
     vendor = text(150)
     published_fare = money(required=False, allow_null=True)
     net_commission = money(required=False, allow_null=True)
@@ -554,17 +580,39 @@ class TicketFields(serializers.Serializer):
         return value
 
     def validate_route(self, value):
-        value = value.replace(' ', '').upper()
-        if not ROUTE_PATTERN.match(value):
-            raise serializers.ValidationError('Route must be airport codes separated by hyphens, e.g. LOS-ABV or LOS-SEZ-LOS.')
-        return value
+        return clean_route(value)
 
     def validate_passengers(self, value):
         return clean_names(value, 'Add at least one passenger.')
 
-    def fields_check(self, data, errors):
+    def fields_check(self, data, errors, field_errors):
+        if 'flights' in field_errors:
+            return
+        if data.get('flights'):
+            self.check_flights(data, errors)
+            return
+        for field in ('departure_date', 'route'):
+            if data.get(field) is None:
+                errors[field] = 'This field is required.'
         if data.get('return_date') and data.get('departure_date') and data['return_date'] < data['departure_date']:
             errors['return_date'] = 'Return date cannot be before the departure date.'
+
+    def check_flights(self, data, errors):
+        """In date order; the ticket's own route and dates come from them."""
+        flights = data['flights']
+        problems = {
+            str(index): {'date': [f'This date is before flight {index}.']}
+            for index in range(1, len(flights))
+            if flights[index]['date'] < flights[index - 1]['date']
+        }
+        route = joined_route(flights)
+        if problems:
+            errors['flights'] = problems
+        elif len(route) > 100:
+            errors['flights'] = 'These routes are too long together. Leave out some of the stops.'
+        data['route'] = route
+        data['departure_date'], data['return_date'] = flights[0]['date'], return_day(flights)
+        data['flights'] = [{'route': flight['route'], 'date': flight['date'].isoformat()} for flight in flights]
 
 
 class VisaFields(serializers.Serializer):
@@ -581,7 +629,7 @@ class VisaFields(serializers.Serializer):
     def validate_applicants(self, value):
         return clean_names(value, 'Add at least one applicant.')
 
-    def fields_check(self, data, errors):
+    def fields_check(self, data, errors, field_errors):
         pass
 
 
@@ -603,7 +651,7 @@ class HotelFields(serializers.Serializer):
     def validate_guests(self, value):
         return clean_names(value, 'Add at least one guest.')
 
-    def fields_check(self, data, errors):
+    def fields_check(self, data, errors, field_errors):
         if data.get('check_in') and data.get('check_out') and data['check_out'] <= data['check_in']:
             errors['check_out'] = 'Check-out must be after check-in.'
 
@@ -626,7 +674,7 @@ class OtherServiceFields(serializers.Serializer):
     def validate_beneficiaries(self, value):
         return [' '.join(name.split()) for name in value if name and name.strip()]
 
-    def fields_check(self, data, errors):
+    def fields_check(self, data, errors, field_errors):
         pass
 
 
@@ -694,7 +742,7 @@ class RequestSerializer(serializers.Serializer):
         # The service's own checks (dates in order and so on), from its fields class.
         fields_check = getattr(self, 'fields_check', None)
         if fields_check:
-            fields_check(data, errors)
+            fields_check(data, errors, field_errors)
         # The rate each currency has on this transaction (one rate per currency).
         rates = {}
         pricing_fx = self.check_pricing(data, errors, field_errors, client, rates)
@@ -772,7 +820,6 @@ class RequestSerializer(serializers.Serializer):
                 uses_discount=self.uses_discount,
                 affiliate=self.uses_discount and data.get('party_type') == ServiceRequest.PartyType.AFFILIATE,
                 rates=rates, pricing_fx=lambda: self.check_pricing_currency(data, errors, field_errors, client, rates),
-                each_revenue=True,
             )
             data['zero_revenue_people'] = zero
             return fx
@@ -980,13 +1027,12 @@ class ComponentPricing(serializers.Serializer):
         """`fx`: the package's pricing currency (None for Naira)."""
         fields_check = getattr(self, 'fields_check', None)
         if fields_check:
-            fields_check(data, errors)
+            fields_check(data, errors, field_errors)
         if data.get('participant_prices') is not None:
-            # Each person priced; the revenue rules apply to the package's total only.
+            # Each person priced, none at a loss; no profit is confirmed on the package's total.
             check_people_prices(
                 data, errors, field_errors, names_field=self.names_field, people_label=self.people_label,
                 uses_discount=self.uses_discount, affiliate=False, rates=rates, pricing_fx=lambda: fx,
-                each_revenue=False,
             )
             return
         data['participant_prices'] = None
@@ -1007,6 +1053,15 @@ class ComponentPricing(serializers.Serializer):
         elif selling <= 0:
             errors['selling_price'] = 'Selling price must be more than 0.'
         put_naira(data, errors, fx, ['selling_price', 'cost_price'])
+        # No item is sold at a loss, whatever the package makes (2026-12-21).
+        if not errors and not field_errors:
+            shown = data['selling_price'] - data['cost_price']
+            if fx and fx is not INVALID:
+                shown = data['foreign_selling_price'] - data['foreign_cost_price']
+            if shown < 0 or data['selling_price'] < data['cost_price']:
+                errors['selling_price'] = (
+                    f'Selling price is below the cost price: revenue would be {money_label(shown, fx)}.'
+                )
 
 
 class FlightComponent(ComponentPricing, TicketFields):
@@ -1042,7 +1097,8 @@ class TravelPackageSerializer(RequestSerializer):
     """The travel package template: travellers, travel dates, package name and
     primary vendor, then any number of flights, hotels, visas and other
     services, each with its service's own fields. Prices are worked out from
-    the components; the revenue rules apply to the package's total only."""
+    the components, none sold at a loss (2026-12-21); no profit is confirmed on
+    the package's total."""
 
     names_field = 'travellers'
 
@@ -1059,7 +1115,7 @@ class TravelPackageSerializer(RequestSerializer):
     def validate_travellers(self, value):
         return clean_names(value, 'Add at least one traveller.')
 
-    def fields_check(self, data, errors):
+    def fields_check(self, data, errors, field_errors):
         if data.get('travel_end') and data.get('travel_start') and data['travel_end'] < data['travel_start']:
             errors['travel_end'] = 'The travel end date cannot be before the start date.'
 

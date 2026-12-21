@@ -30,6 +30,7 @@ class RefundTestBase(ReviewTestBase):
     def original(self, data=None, user=None):
         response = self.submit(data or self.ticket(), user=user)
         self.assertEqual(response.status_code, 201, response.data)
+        self.confirm(response.data['id'])  # only confirmed money is refunded (2026-12-21)
         return response.data
 
     def refund_data(self, original_id, key='support.pdf', **overrides):

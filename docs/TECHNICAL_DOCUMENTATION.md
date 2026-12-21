@@ -590,7 +590,7 @@ The same shapes as credit clients, without the credit fields.
 
 | Methods | Path | Notes |
 |---|---|---|
-| GET | `/service-requests` | `search` (reference, client, title, PNR, any passenger, applicant or guest), `service`, `status`, `payment_type`, `mine`, `awaiting_me`, `relationship_manager_id`, `referrer_id`, `review_status` (awaiting, reviewed, changes_requested), `review_day` (YYYY-MM-DD; the day's transactions, without cancelled, rejected or voided ones). `edit_status` (requested, granted), `payment_status` (not_paid, partially_paid, paid, or unpaid for the first two; `overdue` and `due_today`: unpaid and went through, `pay_by` before or on today, 2026-12-18), `refund_status` (partly_refunded, refunded). Each row has `excess_received` (`{amount, currency}` or null), `edit_status`, `edited_after_review`, `payment_status`, `balance_due` (`{amount, currency}`, negative is the excess) and `pay_by` (YYYY-MM-DD or null) |
+| GET | `/service-requests` | `search` (reference, client, title, PNR, any passenger, applicant or guest), `service`, `status`, `payment_type`, `mine`, `awaiting_me`, `to_confirm` (a payment for this user to confirm, 2026-12-21), `relationship_manager_id`, `referrer_id`, `review_status` (awaiting, reviewed, changes_requested), `review_day` (YYYY-MM-DD; the day's transactions, without cancelled, rejected or voided ones). `edit_status` (requested, granted), `payment_status` (not_paid, partially_paid, paid, or unpaid for the first two; `overdue` and `due_today`: unpaid and went through, `pay_by` before or on today, 2026-12-18), `refund_status` (partly_refunded, refunded). Each row has `excess_received` (`{amount, currency}` or null), `edit_status`, `edited_after_review`, `payment_status`, `balance_due` (`{amount, currency}`, negative is the excess) and `pay_by` (YYYY-MM-DD or null) |
 | POST | `/service-requests/tickets` | the ticket form; 400 lists every field problem at once; `confirm_zero_revenue` when revenue is 0; `check_only` checks without saving |
 | POST | `/service-requests/visas`, `/hotels`, `/other-services` | the same as tickets, with each service's own fields; no discount, always a client |
 | POST | `/service-requests/travel-packages` | travellers, travel dates, package name, primary vendor, `components` (each a `kind` with that service's fields and its prices); errors on a component come back under `components.<n>` |
@@ -600,9 +600,11 @@ The same shapes as credit clients, without the credit fields.
 | POST | `/service-requests/{pk}/cancel` | submitter only, `{reason}`, any open status, never once it has been reviewed (`reviewed_at` set, edits included) |
 | POST | `/service-requests/{pk}/void` | submitter only, `{reason}`: submitted or approved, on the Lagos day it was submitted, reviewed or not; 409 otherwise |
 | POST | `/service-requests/{pk}/request-edit` | submitter, `{reason}`: a transaction awaiting review or reviewed (2026-12-18), with no edit asked for or granted, no changes asked for and no change held for approval |
-| POST | `/service-requests/{pk}/request-payment` | submitter, optional `{note}`: a reviewed cash transaction that still owes money, nothing else asked for or granted |
-| POST | `/service-requests/{pk}/payments` | submitter, once a payment is granted: `{amount, currency, rate, evidence, pay_by}` (`check_only` checks without saving); the amount in Naira or the currency with its own rate; `pay_by` (today or later) is required when something is still owed after it |
-| POST | `/service-requests/{pk}/grant-edit` | reviewer, while an edit or a payment is asked for |
+| POST | `/service-requests/{pk}/request-payment` | always 409 since 2026-12-21: a payment is added without asking |
+| POST | `/service-requests/{pk}/confirm-payment` | Tourism Accounts, once reviewed: `{payment, amount}`; `payment` is a later payment's id, null for the one made at submission; `amount` in Naira as shown (409 if it changed) |
+| POST | `/service-requests/{pk}/payment-not-received` | the same with a `reason`: the payment no longer counts |
+| POST | `/service-requests/{pk}/payments` | submitter, on a reviewed cash transaction that still owes money, with no payment waiting to be confirmed: `{amount, currency, rate, evidence, pay_by}` (`check_only` checks without saving); the amount in Naira or the currency with its own rate; `pay_by` (today or later) is required when something is still owed after it |
+| POST | `/service-requests/{pk}/grant-edit` | reviewer, while an edit is asked for |
 | POST | `/service-requests/{pk}/decline-edit` | reviewer, `{reason}`, while an edit or a payment is asked for |
 | POST | `/service-requests/{pk}/comments` | anyone who can see it, `{text, urgent?}` (1 to 2,000 characters, trimmed; `urgent` optional, default false: also emailed), any status; 201 with the `commented` event (events carry `urgent`) |
 | POST | `/service-requests/{pk}/review` | reviewer: marks it reviewed (awaiting review) |
@@ -625,7 +627,7 @@ The same shapes as credit clients, without the credit fields.
 | POST, PATCH, DELETE | `/service-requests/setup/email-groups`, `/setup/email-groups/{id}` | superusers: `name`, `address`, `unit_id`, `every_request`; one active address per unit; DELETE switches it off, and adding the address again reuses the record |
 | GET | `/service-requests/{pk}/history` | paginated events |
 | GET | `/service-requests/{pk}/evidence` | `{url}`: short-lived link to the payment evidence; `payment` (id) for a later payment's, `payout=true` for a refund's proof of payout, `approval=true` for a refund's client approval document; `file` (1 to 5, default 1) for one of several files |
-| GET | `/service-requests/awaiting-count` | requests waiting for the user's approval |
+| GET | `/service-requests/awaiting-count` | `count`: requests waiting for the user's approval; `payments`: transactions with a payment they confirm |
 | POST | `/service-requests/evidence-upload-url` | submitters; `{file_name, content_type, size}`; images and PDF, 5 MB |
 
 | GET | `/service-requests/suggestions` | `service`, `field` (airline, vendor, country, visa_type, hotel_name, location, service_type, provider), `search`; earlier values, most used first |
@@ -952,8 +954,9 @@ allowlist).
   credit charge uses the typed foreign total, so balances are unaffected.
   Negative revenue is refused per person; zero is confirmed once
   (`confirm_zero_revenue`), the message naming the people. Package
-  components send their own `participant_prices`; revenue is checked on the
-  package total only. Backward compatible: a form without
+  components send their own `participant_prices`. Since 2026-12-21 no component,
+  nor person in one, is priced at a loss (error on its `selling_price`); zero is
+  confirmed on the package total. Backward compatible: a form without
   `participant_prices` is priced as a whole as before, and its
   `participant_prices` is null (also on every request made before). The
   portal always sends it. Errors come back as
@@ -1043,6 +1046,18 @@ allowlist).
   each kept so a retry does not upload it again).
 - PNR: 5 to 8 letters and digits, unique among requests that are not cancelled,
   rejected or voided (`TicketDetails.active_pnr`). Route: `LOS-ABV` style codes.
+- Several flights (2026-12-21, migration `0037`, `service_requests/flights.py`):
+  a ticket, or a package's flight, may send `flights` (2 to 10 `{route, date}`
+  in date order) instead of `route`, `departure_date` and `return_date`.
+  Problems come back per flight (`flights: {"1": {"date": [...]}}`).
+  `TicketDetails.flights` (or the component's details) keeps them, null
+  otherwise. The other three are worked out from them: connecting flights are
+  joined into one route, a gap starts again after a comma
+  (`LOS-DXB-LHR, CDG-LOS`), and the return date is the last flight's only
+  when it lands where the first left. The export has a "Flights" column,
+  empty for other tickets. In the portal: `lib/flights.ts` and
+  `wizard/trip-fields.tsx`. The form's Return needs a return date; the API
+  still accepts a ticket without one, as before.
 - Credit: the client row is locked; within the balance the request is
   **Submitted** and the utilization rises at once. Over it, **Pending
   approval**: first stage (any first-stage approver), then the final stage
@@ -1133,16 +1148,28 @@ allowlist).
     it (compared as typed), otherwise in Naira. A balance below 0 is the
     excess received (`excess_received`, the overpayment label). Migration
     `0017` filled these for existing cash requests (new columns only).
-  - Later payments follow the edit-after-review pattern (`edit_kind`
-    payment): once reviewed, the submitter asks (`request-payment`, optional
-    note); the reviewer grants or declines (with a reason); the submitter adds
-    one payment (`payments`) with its amount, currency and that day's rate
+  - Later payments: once reviewed and with no payment waiting to be confirmed,
+    the submitter adds one (`payments`; no longer asked for since 2026-12-21) with its amount, currency and that day's rate
     (a later payment may have its own rate) and proof (uploaded after the
     check, used by nothing else). Each is a `RequestPayment`; the original
     is never changed. It then awaits review again, and Accounts' "day
-    reviewed" notice is reset (it is not an edit). The reviewers and
-    Tourism Accounts are told. Events `payment_requested`, `payment_granted`,
-    `payment_declined`, `payment_added`; audit entries likewise.
+    reviewed" notice is reset (it is not an edit). The reviewers are
+    told. Event and audit entry `payment_added`; `payment_requested`,
+    `payment_granted` and `payment_declined` are only in older histories.
+  - Confirming payments (2026-12-21, migrations `0035`, `0036`): the abstract
+    `PaymentCheck` adds `payment_confirmation` ('' not yet, `confirmed`,
+    `not_received`), `payment_checked_at`, `payment_checked_by` and
+    `payment_refusal` to `ServiceRequest` (the payment made at submission) and
+    `RequestPayment`. Once reviewed, `Purpose.ACCOUNTS` of the service (now
+    required on every service in the setup) answers with `confirm-payment` or
+    `payment-not-received`, never on their own request. `payments.received`
+    leaves out what was not received, so the balance, reminders, client
+    figures and exports do too. `refunds.paid` counts confirmed money only. An
+    edit that changes the submission's payment (amount, currency, rate or first
+    proof) clears its confirmation. `review.tell_accounts_to_pay` tells
+    Accounts after any review (one notice for a whole day reviewed at once).
+    `0036` marks payments already reviewed as confirmed, with no name or date,
+    and clears open requests to add a payment.
   - `ServiceRequest.pay_by` (2026-12-18, migration `0032`): the day the
     client will pay the rest, required on a part-paid or unpaid cash request
     (today or later; an edit may keep the date it had) and on a later
@@ -1508,9 +1535,9 @@ allowlist).
   → submitter and final approvers; approved or rejected → all of them;
   cancelled → everyone told before; voided → as above; edit asked → the
   reviewers; edit granted or declined → the submitter; edited → the reviewers,
-  and Accounts and everyone told before; payment asked →
-  the reviewers; payment granted or declined → the submitter; payment added →
-  the reviewers and Accounts; changes asked → the submitter; resubmitted → the reviewers. The actor is never notified.
+  and Accounts and everyone told before; payment added →
+  the reviewers; reviewed with a payment to confirm → Accounts; payment confirmed →
+  the submitter; payment not received → the submitter and the reviewers; changes asked → the submitter; resubmitted → the reviewers. The actor is never notified.
   Balance changes appear in the client's history (`CreditClientChange` source
   `request`).
 

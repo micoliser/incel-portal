@@ -86,6 +86,10 @@ def sent_to_first_approval_by(user):
     )
 
 
+# The note of the second "reviewed it" entry made until 2026-12-21; the history leaves those out.
+EARLY_REVIEW_NOTE = 'Reviewed before the approvals: that review counts, so it joins its day already reviewed.'
+
+
 def count_early_review(service_request):
     """Once approved, the head of Operations' review before the approvals
     (2026-12-18) is the transaction's review: it joins its day reviewed, by
@@ -113,16 +117,13 @@ def count_early_review(service_request):
     service_request.reviewed_by = reviewer
     service_request.review_note = ''
     service_request.save(update_fields=['review_status', 'reviewed_at', 'reviewed_by', 'review_note', 'updated_at'])
-    RequestEvent.objects.create(
-        request=service_request, actor=reviewer, action=RequestEvent.Action.REVIEWED,
-        note='Reviewed before the approvals: that review counts, so it joins its day already reviewed.',
-    )
+    # No history entry: the review is there already, from before the approvals (2026-12-21).
     return reviewer
 
 
 def after_early_review(pk, reviewer):
     """After the approval that made an early review count (on commit): a refund
-    transfer can now be paid out, and the day may now be fully reviewed."""
+    transfer can now be paid out, a cash payment confirmed, and the day may now be fully reviewed."""
     service_request = ServiceRequest.objects.select_related('refund').get(pk=pk)
     tell_accounts_to_pay([service_request], reviewer)
     if service_request.review_day:
@@ -186,9 +187,11 @@ def mark_reviewed(service_request, *, user, request=None):
 
 
 def tell_accounts_to_pay(reviewed, user):
-    """A refund transfer is paid out only once reviewed: tell Tourism Accounts then."""
-    from .services import notify
+    """What Tourism Accounts does once a transaction is reviewed: tell them of a
+    refund transfer to pay out, and of cash payments to confirm (2026-12-21)."""
+    from .services import notify, tell_payments_to_confirm
 
+    tell_payments_to_confirm(reviewed, user)
     for service_request in reviewed:
         if service_request.service != Service.REFUND:
             continue

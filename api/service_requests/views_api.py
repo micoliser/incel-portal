@@ -24,6 +24,7 @@ from common.viewsets import GenericViewSet, ListModelMixin, RetrieveModelMixin
 from organization.models import Department, Role, Unit
 
 from . import access, export, refunds, review, services, setup, setup_access
+from . import payments as payment_rules
 from .models import (
     Audience, EmailGroup, EvidenceFile, ExportPreset, HotelDetails, OtherServiceDetails, RequestEvent, RequestPayment, Service,
     ServiceRequest, SupervisorBackup, TicketDetails, VisaDetails,
@@ -34,7 +35,8 @@ from .serializers import (
     CustomExportSerializer,
     EvidenceUploadSerializer,
     ExportPresetSerializer,
-    NoteSerializer,
+    PaymentConfirmationSerializer,
+    PaymentNotReceivedSerializer,
     ReasonSerializer,
     RequestEventSerializer,
     ReviewAllSerializer,
@@ -83,6 +85,15 @@ def awaiting(user):
     )
 
 
+def payments_to_confirm(user):
+    """Transactions with a payment this user (Tourism Accounts) confirms now (2026-12-21)."""
+    involved = access.involvement(user)
+    mine = [service for service in Service.values if access.can_confirm_payments(user, service, involved=involved)]
+    if not mine:
+        return ServiceRequest.objects.none()
+    return ServiceRequest.objects.filter(payment_rules.to_confirm(), service__in=mine).exclude(submitted_by=user)
+
+
 DETAILS = ('ticket', 'visa', 'hotel', 'other_service', 'package', 'refund')
 PEOPLE = ('relationship_manager', 'referrer')
 
@@ -108,6 +119,8 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         params = self.request.query_params
         queryset = visible & awaiting(self.request.user) if bool_param(params, 'awaiting_me') else visible
         queryset = queryset.select_related('submitted_by', *DETAILS, 'refund__original')  # L-10
+        if bool_param(params, 'to_confirm'):
+            queryset = queryset.filter(pk__in=payments_to_confirm(self.request.user).values('pk'))
         search = (params.get('search') or '').strip()
         if search:
             # Every passenger, applicant, guest and beneficiary, not only the first
@@ -179,9 +192,9 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
 
     def _detail(self, obj):
         obj = ServiceRequest.objects.select_related(
-            'submitted_by', 'client', 'cash_client', 'held_change__created_by', *PEOPLE, *DETAILS, 'refund__original', 'refund__paid_out_by',
+            'submitted_by', 'client', 'cash_client', 'held_change__created_by', *PEOPLE, *DETAILS, 'refund__original', 'refund__paid_out_by', 'payment_checked_by',
         ).prefetch_related(
-            'decisions__decided_by', 'components', 'payments__recorded_by', 'refunds__request',
+            'decisions__decided_by', 'components', 'payments__recorded_by', 'payments__payment_checked_by', 'refunds__request',
         ).get(pk=obj.pk)
         return Response(ServiceRequestDetailSerializer(obj, context={'request': self.request}).data)
 
@@ -398,17 +411,32 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
 
     @action(detail=True, methods=['post'], url_path='request-payment', url_name='request-payment')
     def request_payment(self, request, pk=None):
-        """The submitter asks to add a later payment (an optional `note`)."""
-        body = NoteSerializer(data=request.data)
+        """No longer needed (2026-12-21): a payment is added without asking. Kept
+        so that a page opened before then is told so."""
+        self.get_object()
+        raise Conflict('You no longer need to ask: refresh the page and use "Add payment".')
+
+    @action(detail=True, methods=['post'], url_path='confirm-payment', url_name='confirm-payment')
+    def confirm_payment(self, request, pk=None):
+        """Tourism Accounts: a payment arrived."""
+        body = PaymentConfirmationSerializer(data=request.data)
         body.is_valid(raise_exception=True)
-        return self._detail(services.request_payment(
-            self.get_object(), user=request.user, note=body.validated_data.get('note', ''), request=request,
+        return self._detail(services.confirm_payment(
+            self.get_object(), user=request.user, request=request, **body.validated_data,
+        ))
+
+    @action(detail=True, methods=['post'], url_path='payment-not-received', url_name='payment-not-received')
+    def payment_not_received(self, request, pk=None):
+        """Tourism Accounts: a payment did not arrive (`reason`); it is owed again."""
+        body = PaymentNotReceivedSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        return self._detail(services.payment_not_received(
+            self.get_object(), user=request.user, request=request, **body.validated_data,
         ))
 
     @action(detail=True, methods=['post'])
     def payments(self, request, pk=None):
-        """Add the later payment the head of Operations granted (`check_only`
-        checks it before the proof is uploaded)."""
+        """Add a later payment (`check_only` checks it before the proof is uploaded)."""
         obj = self.get_object()
         if obj.submitted_by_id != request.user.pk:
             raise PermissionDenied('Only the person who submitted this transaction can add a payment.')
@@ -417,7 +445,7 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
         if token and not services.can_add_payment(request.user, obj) and obj.payments.filter(client_token=token).exists():
             return Response({'ok': True}) if request.data.get('check_only') is True else self._detail(obj)
         if not services.can_add_payment(request.user, obj):
-            raise Conflict('A payment can be added once the head of Operations grants it.')
+            raise Conflict(services.payment_refusal(obj))
         serializer = PaymentSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         services.check_pay_by(obj, serializer.validated_data)
@@ -451,7 +479,9 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
     @action(detail=True, methods=['get'])
     def history(self, request, pk=None):
         obj = self.get_object()
-        events = RequestEvent.objects.filter(request=obj).select_related('actor')
+        events = RequestEvent.objects.filter(request=obj).select_related('actor').exclude(
+            action=RequestEvent.Action.REVIEWED, note=review.EARLY_REVIEW_NOTE,  # said twice before 2026-12-21
+        )
         return paginate(events, request, RequestEventSerializer, view=self)
 
     @action(detail=True, methods=['get'])
@@ -520,7 +550,10 @@ class ServiceRequestViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
 
     @action(detail=False, methods=['get'], url_path='awaiting-count')
     def awaiting_count(self, request):
-        return Response({'count': awaiting(request.user).count()})
+        # `payments` (2026-12-21): payments for Tourism Accounts to confirm.
+        return Response({
+            'count': awaiting(request.user).count(), 'payments': payments_to_confirm(request.user).count(),
+        })
 
 
 class CanSeeReview(BasePermission):

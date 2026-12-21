@@ -329,6 +329,8 @@ def build_message(action, metadata, target_type='', target_id=''):
             'SERVICE_REQUEST_PAYMENT_GRANTED': 'had a later payment granted',
             'SERVICE_REQUEST_PAYMENT_DECLINED': 'had a later payment declined',
             'SERVICE_REQUEST_PAYMENT_ADDED': 'had a payment added',
+            'SERVICE_REQUEST_PAYMENT_CONFIRMED': 'had a payment confirmed as received',
+            'SERVICE_REQUEST_PAYMENT_NOT_RECEIVED': 'had a payment marked not received',
             'SERVICE_REQUEST_REFUND_RECOMMENDED': 'was recommended to the ED by Internal Control',
             'SERVICE_REQUEST_REFUND_SENT_BACK': 'was sent back by Internal Control',
             'SERVICE_REQUEST_REVIEW_PASSED': 'was reviewed and sent for approval',

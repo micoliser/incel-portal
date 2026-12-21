@@ -69,16 +69,17 @@ def currency_of(original):
     return original.pricing_currency or ''
 
 
-def paid(original):
-    """What the client paid, (amount, currency): in the pricing currency when it
+def paid(original, *, confirmed_only=True):
+    """What the client paid and Tourism Accounts confirmed (2026-12-21; all of it
+    with `confirmed_only` False), (amount, currency): in the pricing currency when it
     can be compared as typed, otherwise in Naira ('NGN')."""
     pricing = original.pricing_currency
     if original.payment_type == ServiceRequest.PaymentType.CREDIT:
         if pricing and original.foreign_selling_price is not None:
             return original.foreign_selling_price, pricing
         return original.selling_price, NAIRA
-    rows = payments.received(original)
-    _status, _due, currency = payments.balance(original)
+    rows = payments.received(original, confirmed_only=confirmed_only)
+    _status, _due, currency = payments.balance(original, confirmed_only=confirmed_only)
     if pricing and currency == pricing:
         return sum((typed for _naira, _currency, typed in rows), Decimal('0')), pricing
     return sum((naira for naira, _currency, _typed in rows), Decimal('0')), NAIRA
@@ -98,10 +99,10 @@ def _in(queryset, currency):
     return queryset.aggregate(total=Sum(field))['total'] or Decimal('0')
 
 
-def standing(original, exclude=None):
+def standing(original, exclude=None, *, confirmed_only=True):
     """{paid, refunded, refundable, currency}: what the client paid, what live
     refunds already take, and what is left, all in the currency they are compared in."""
-    amount, currency = paid(original)
+    amount, currency = paid(original, confirmed_only=confirmed_only)
     refunded = _in(live_refunds(original, exclude), currency)
     return {'paid': amount, 'refunded': refunded, 'refundable': max(amount - refunded, Decimal('0')), 'currency': currency}
 
@@ -130,6 +131,11 @@ def refusal(original, exclude=None):
     if original.status not in ServiceRequest.THROUGH_STATUSES:
         return f'{original.reference} is {original.get_status_display().lower()}: only a transaction that went through can be refunded.'
     figures = standing(original, exclude)
+    if figures['refundable'] <= 0 and payments.waiting(original):
+        return (
+            f'Tourism Accounts has not confirmed the payment on {original.reference} yet. '
+            'Only money they have confirmed can be refunded.'
+        )
     if figures['paid'] <= 0:
         return f'Nothing has been paid on {original.reference}, so there is nothing to refund.'
     if figures['refundable'] <= 0:
@@ -699,6 +705,10 @@ def approved(refund, user):
     typed_amount = refund.foreign_selling_price if refund.foreign_selling_price is not None else refund.selling_price
     figures = standing(original, exclude=refund)
     if in_basis(typed_amount, original, figures['currency']) > figures['refundable']:
+        if payments.waiting(original):
+            raise Conflict(
+                f'Tourism Accounts must confirm the payment on {original.reference} before this refund can be approved.'
+            )
         raise Conflict(
             f"At most {label(figures['refundable'], figures['currency'])} of {original.reference} can now be refunded "
             '(it was changed or refunded since). Reject this refund and make it again.'
