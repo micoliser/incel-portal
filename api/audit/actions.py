@@ -122,6 +122,7 @@ class AuditAction:
     # Who does what at each stage, changed on the Approval setup page or in Django admin (2026-12-21).
     SERVICE_REQUESTS_STAGE_GROUP_ADDED = 'SERVICE_REQUESTS_STAGE_GROUP_ADDED'
     SERVICE_REQUESTS_STAGE_GROUP_REMOVED = 'SERVICE_REQUESTS_STAGE_GROUP_REMOVED'
+    SERVICE_REQUESTS_STAGE_GROUP_MAIN_SET = 'SERVICE_REQUESTS_STAGE_GROUP_MAIN_SET'
     # Client access, Sales units, shared emails, roles that see everything (service_requests/setup_access.py).
     SERVICE_REQUESTS_SETTING_CHANGED = 'SERVICE_REQUESTS_SETTING_CHANGED'
 

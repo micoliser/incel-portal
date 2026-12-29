@@ -901,7 +901,8 @@
   "api/v1/service-requests/setup/groups/{}": {
     "name": "service-request-setup-group",
     "methods": [
-      "delete"
+      "delete",
+      "patch"
     ]
   },
   "api/v1/service-requests/setup/roles/{}": {

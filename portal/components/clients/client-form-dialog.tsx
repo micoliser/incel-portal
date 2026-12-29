@@ -14,6 +14,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { MoneyInput } from "@/components/service-requests/money-input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
@@ -181,6 +182,7 @@ export function ClientFormDialog({ open, onOpenChange, client, onSaved }: Props)
     label: string,
     props: React.ComponentProps<typeof Input> = {},
     required = false,
+    money = false,
   ) => (
     <div className="space-y-1.5">
       <Label htmlFor={`client-${name}`}>
@@ -189,15 +191,27 @@ export function ClientFormDialog({ open, onOpenChange, client, onSaved }: Props)
           {required ? <span className="text-destructive-text"> *</span> : null}
         </span>
       </Label>
-      <Input
-        id={`client-${name}`}
-        value={values[name]}
-        onChange={(event) => set(name)(event.target.value)}
-        aria-invalid={Boolean(errors[name])}
-        aria-describedby={errors[name] ? `client-${name}-error` : undefined}
-        className={cn(errors[name] && "border-destructive")}
-        {...props}
-      />
+      {money ? (
+        <MoneyInput
+          id={`client-${name}`}
+          value={values[name]}
+          onValueChange={set(name)}
+          aria-invalid={Boolean(errors[name])}
+          aria-describedby={errors[name] ? `client-${name}-error` : undefined}
+          className={cn(errors[name] && "border-destructive")}
+          placeholder={props.placeholder}
+        />
+      ) : (
+        <Input
+          id={`client-${name}`}
+          value={values[name]}
+          onChange={(event) => set(name)(event.target.value)}
+          aria-invalid={Boolean(errors[name])}
+          aria-describedby={errors[name] ? `client-${name}-error` : undefined}
+          className={cn(errors[name] && "border-destructive")}
+          {...props}
+        />
+      )}
       {errors[name] ? (
         <p id={`client-${name}-error`} className="text-xs text-destructive-text">
           {errors[name]}
@@ -269,9 +283,9 @@ export function ClientFormDialog({ open, onOpenChange, client, onSaved }: Props)
               </Select>
             </div>
 
-            {field("credit_limit", "Credit limit", { inputMode: "decimal", placeholder: "1500000.00" }, true)}
+            {field("credit_limit", "Credit limit", { placeholder: "1,500,000.00" }, true, true)}
             {field("credit_days", "Credit days", { inputMode: "numeric", placeholder: "30" }, true)}
-            {field("credit_utilization", "Credit utilization", { inputMode: "decimal" })}
+            {field("credit_utilization", "Credit utilization", {}, false, true)}
             <div className="space-y-1.5">
               <span className="text-sm font-medium leading-none">Available balance</span>
               <p

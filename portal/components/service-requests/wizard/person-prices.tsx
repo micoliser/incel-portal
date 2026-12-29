@@ -3,7 +3,7 @@
 import { Copy } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { MoneyInput } from "@/components/service-requests/money-input";
 import { formatMoney } from "@/lib/api/clients";
 import { parseAmount } from "@/lib/api/service-requests";
 import { cn } from "@/lib/utils";
@@ -65,11 +65,10 @@ export function PersonPrices({ people, figures, discount, discountFx, pricingFx,
           };
         };
         const input = (field: keyof PersonPrice) => (
-          <Input
+          <MoneyInput
             id={id(field)}
-            inputMode="decimal"
             value={person.price[field]}
-            onChange={(event) => onChange(person.index, field, event.target.value)}
+            onValueChange={(value) => onChange(person.index, field, value)}
             {...invalid(field)}
           />
         );

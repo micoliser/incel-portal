@@ -8,6 +8,7 @@ import { CopyReference } from "@/components/service-requests/copy-reference";
 import { RequestStatusBadge } from "@/components/service-requests/status-badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { MoneyInput } from "@/components/service-requests/money-input";
 import { Textarea } from "@/components/ui/textarea";
 import { fieldErrors, formatMoney } from "@/lib/api/clients";
 import {
@@ -245,7 +246,7 @@ export function RefundWizard({ initial, startAt, editing = null, allowedServices
     />
   );
   const money = (field: "vendor_refund" | "service_charge") => (
-    <Input id={`refund-${field}`} value={values[field]} inputMode="decimal" onChange={(event) => set(field, event.target.value)} {...invalid(field)} />
+    <MoneyInput id={`refund-${field}`} value={values[field]} onValueChange={(value) => set(field, value)} {...invalid(field)} />
   );
 
   const intro: Record<StepId, string> = {

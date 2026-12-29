@@ -135,7 +135,7 @@ class Command(BaseCommand):
         for group in groups:
             unit = group.unit
             where = f'{unit.department.code}/{unit.code}' if unit.department_id else unit.code
-            extra = ', and every request' if group.every_request else ''
+            extra = ''
             inactive = ' (UNIT INACTIVE: nobody is emailed here)' if not unit.is_active else ''
             self.stdout.write(f'  {group.address}: unit {where}{extra}{inactive}')
         if not groups.exists():

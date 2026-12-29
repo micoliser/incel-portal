@@ -27,7 +27,7 @@ class AudienceAdmin(admin.ModelAdmin):
     """Who submits, views, is notified of and approves each service's requests.
     Superusers set most of this on the portal's Approval setup page."""
 
-    list_display = ('service', 'purpose', 'kind', 'unit', 'department', 'role', 'person', 'is_active')
+    list_display = ('service', 'purpose', 'kind', 'unit', 'department', 'role', 'person', 'is_main', 'is_active')
     list_filter = ('service', 'purpose', 'kind', 'is_active')
     autocomplete_fields = ('person',)
 

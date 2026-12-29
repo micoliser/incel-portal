@@ -1,6 +1,5 @@
-"""Notifications after the production check (2026-12-18): group mailboxes for
-Internal Control, Accounts and Operations; approval emails only to whoever
-decides next; urgent comments emailed; the MD backs up the ED."""
+"""Notifications: group mailboxes for Internal Control and Accounts
+(2026-12-18); who is emailed of what (2026-12-22); the MD backs up the ED."""
 import importlib
 from datetime import timedelta
 
@@ -9,24 +8,35 @@ from django.core import mail
 from django.test import override_settings
 from django.utils import timezone
 
-from notifications.models import Notification
 from service_requests import services
 from service_requests.models import Audience, EmailGroup, ServiceRequest
 from service_requests.tests.test_review import ReviewTestBase
 
-GROUPS = {'ic@example.org', 'fin@example.org', 'res@example.org'}
+GROUPS = {'ic@example.org', 'fin@example.org'}
 
 
 @override_settings(EMAIL_ENABLED=True, SEND_EMAILS_CELERY=False)
-class GroupEmailTests(ReviewTestBase):
+class EmailTests(ReviewTestBase):
+    """Emails since 2026-12-22 (the ED): a request's creation and end go to
+    everyone involved, anything else only to whoever acts next, the main ones
+    of the stage (not backups), at their own address unless their unit has a
+    shared one (Internal Control and Accounts)."""
+
     def setUp(self):
         super().setUp()
         EmailGroup.objects.create(name='Internal Control', address='ic@example.org', unit=self.tic)
         EmailGroup.objects.create(name='Finance', address='fin@example.org', unit=self.accounts)
-        EmailGroup.objects.create(name='Reservations', address='res@example.org', unit=self.operations, every_request=True)
         for service in ('ticket', 'refund'):
             Audience.objects.create(service=service, purpose='notify', kind='unit_members', unit=self.accounts)
         mail.outbox = []
+
+    def main(self, purpose, **target):
+        Audience.objects.filter(purpose=purpose, **target).update(is_main=True)
+
+    def mark_main(self):
+        self.main('review', unit=self.operations)
+        self.main('first_approval', department=self.tourism)
+        self.main('final_approval', role=self.role_ed)
 
     def sent_to(self):
         return {message.to[0] for message in mail.outbox}
@@ -35,17 +45,72 @@ class GroupEmailTests(ReviewTestBase):
         with self.captureOnCommitCallbacks(execute=True):
             return call(*args, **kwargs)
 
-    def test_a_submission_goes_to_the_groups_and_the_people_outside_them(self):
+    def over_limit(self, pnr='OVER01', user=None):
+        response = self.run_on_commit(
+            self.submit, self.credit_ticket(pnr=pnr, selling_price='900000', cost_price='800000'), user=user,
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        return response.data
+
+    def step(self, path, user, data=None):
+        mail.outbox = []
+        response = self.run_on_commit(self.post, path, data, user=user)
+        self.assertEqual(response.status_code, 200, response.data)
+        return self.sent_to()
+
+    def test_a_submission_goes_to_everyone_involved(self):
         created = self.run_on_commit(self.submit, self.ticket())
         self.assertEqual(created.status_code, 201, created.data)
-        # The line manager and the ED by their own address; IC, Accounts and the
-        # head of Operations through their groups; reservations@ once.
-        self.assertEqual(self.sent_to(), GROUPS | {'tm@example.com', 'admin@example.com'})
+        # The head of Operations by their own address; IC and Accounts through their groups.
+        self.assertEqual(self.sent_to(), GROUPS | {'head@example.com', 'tm@example.com', 'admin@example.com'})
         self.assertEqual(len(mail.outbox), 5)
-        # In the portal, each person is still told.
         self.assertTrue({'ctl@example.com', 'acc@example.com', 'head@example.com'} <= self.told('service_request_submitted'))
 
-    def test_the_relationship_manager_and_referrer_are_emailed(self):
+    def test_an_approval_goes_turn_by_turn_to_the_main_people_then_to_everyone(self):
+        self.mark_main()
+        over = self.over_limit()
+        self.assertEqual(self.sent_to(), {'head@example.com'})  # only the review's turn
+        # Everyone is still told in the portal.
+        self.assertTrue({'ctl@example.com', 'tm@example.com', 'saleshead@example.com'} <= self.told('service_request_review_needed'))
+        self.assertEqual(self.step(f'{over["id"]}/approve', self.ops_head), {'tm@example.com'})
+        self.assertEqual(self.step(f'{over["id"]}/approve', self.manager), {'admin@example.com'})
+        done = self.step(f'{over["id"]}/approve', self.ed)
+        self.assertTrue(GROUPS | {'agent@example.com', 'head@example.com', 'tm@example.com'} <= done, done)
+        self.assertNotIn('admin@example.com', done)  # the actor
+        self.assertEqual(len(mail.outbox), len(done))  # one email each
+
+    def test_a_backup_can_still_act_and_the_turn_goes_on(self):
+        self.mark_main()
+        over = self.over_limit(pnr='OVER02')
+        # The head of Sales is not a main first approver: not emailed, but can approve.
+        self.step(f'{over["id"]}/approve', self.ops_head)
+        self.assertEqual(self.step(f'{over["id"]}/approve', self.sales_head), {'admin@example.com'})
+
+    def test_with_nobody_main_everyone_who_can_act_is_emailed(self):
+        over = self.over_limit(pnr='OVER03')
+        self.assertEqual(self.sent_to(), {'head@example.com'})
+        # The head of Operations reviewed it, so cannot give the first approval: not emailed.
+        self.assertEqual(self.step(f'{over["id"]}/approve', self.ops_head), {'saleshead@example.com', 'tm@example.com'})
+
+    def test_the_reviewers_backup_is_emailed_only_when_the_head_cannot_act(self):
+        from service_requests.models import SupervisorBackup
+
+        self.mark_main()
+        SupervisorBackup.objects.create(unit=self.operations, person=self.agent2)
+        self.over_limit(pnr='OVER04')
+        self.assertEqual(self.sent_to(), {'head@example.com'})
+        mail.outbox = []
+        self.over_limit(pnr='OVER05', user=self.ops_head)  # the head's own: the backup reviews it
+        self.assertEqual(self.sent_to(), {'agent2@example.com'})
+
+    def test_a_rejection_goes_to_whoever_acted_before(self):
+        self.mark_main()
+        over = self.over_limit(pnr='OVER06')
+        self.step(f'{over["id"]}/approve', self.ops_head)
+        rejected = self.step(f'{over["id"]}/reject', self.manager, {'reason': 'Client owes too much'})
+        self.assertEqual(rejected, {'agent@example.com', 'head@example.com'})
+
+    def test_the_relationship_manager_and_referrer_are_emailed_when_it_ends(self):
         created = self.run_on_commit(self.submit, self.ticket()).data
         ServiceRequest.objects.filter(pk=created['id']).update(
             relationship_manager=self.sales_head, referrer=self.outsider,
@@ -55,73 +120,90 @@ class GroupEmailTests(ReviewTestBase):
         self.run_on_commit(services.notify, service_request, 'cancelled', actor=self.agent)
         self.assertTrue({'saleshead@example.com', self.outsider.email} <= self.sent_to(), self.sent_to())
 
-    def test_an_approval_turn_is_emailed_only_to_whoever_decides(self):
-        over = self.run_on_commit(
-            self.submit, self.credit_ticket(pnr='OVER01', selling_price='900000', cost_price='800000'),
-        ).data
-        # Created: everyone, the first approvers included.
-        self.assertIn('saleshead@example.com', self.sent_to())
+    def test_accounts_action_on_a_payment_goes_to_everyone(self):
+        created = self.run_on_commit(self.submit, self.ticket()).data
         mail.outbox = []
-        # The head of Operations sends it for approval: the first approvers' turn only (2026-12-18).
-        self.run_on_commit(self.post, f'{over["id"]}/approve', user=self.ops_head)
-        self.assertNotIn('admin@example.com', self.sent_to())
-        self.assertIn('saleshead@example.com', self.sent_to())
-        mail.outbox = []
-        response = self.run_on_commit(self.post, f'{over["id"]}/approve', user=self.sales_head)
-        self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(self.sent_to(), {'admin@example.com'})  # the ED's turn; not reservations@
-        # The submitter is still told in the portal.
-        self.assertIn('agent@example.com', self.told('service_request_approval_needed'))
+        service_request = ServiceRequest.objects.get(pk=created['id'])
+        self.run_on_commit(services.notify, service_request, 'payment_confirmed', actor=self.accountant, note='N1')
+        self.assertTrue({'agent@example.com', 'head@example.com', 'tm@example.com', 'ic@example.org'} <= self.sent_to())
 
-    def test_the_actor_is_never_emailed_at_their_own_address(self):
-        over = self.run_on_commit(
-            self.submit, self.credit_ticket(pnr='OVER02', selling_price='900000', cost_price='800000'),
-        ).data
-        self.run_on_commit(self.post, f'{over["id"]}/approve', user=self.ops_head)
-        self.run_on_commit(self.post, f'{over["id"]}/approve', user=self.sales_head)
+    def test_an_edit_granted_goes_to_the_submitter_only(self):
+        created = self.run_on_commit(self.submit, self.ticket()).data
         mail.outbox = []
-        self.run_on_commit(self.post, f'{over["id"]}/approve', user=self.ed)
-        self.assertNotIn('admin@example.com', self.sent_to())
-        self.assertIn('res@example.org', self.sent_to())
+        service_request = ServiceRequest.objects.get(pk=created['id'])
+        self.run_on_commit(services.notify, service_request, 'edit_granted', actor=self.ops_head)
+        self.assertEqual(self.sent_to(), {'agent@example.com'})
 
-    def test_a_comment_is_not_emailed_unless_urgent(self):
+    def test_an_urgent_comment_goes_to_whoever_acted(self):
         created = self.run_on_commit(self.submit, self.ticket()).data
         mail.outbox = []
         response = self.run_on_commit(self.post, f'{created["id"]}/comments', {'text': 'Seat 4A'}, user=self.ed)
         self.assertEqual(response.status_code, 201, response.data)
-        self.assertFalse(response.data['urgent'])
         self.assertEqual(mail.outbox, [])
-        # Everyone involved is still told in the portal and by push.
         told = self.told('service_request_commented')
         self.assertTrue({'agent@example.com', 'ctl@example.com', 'head@example.com', 'tm@example.com'} <= told, told)
-        self.assertNotIn('admin@example.com', told)
 
-        Notification.objects.all().delete()
         response = self.run_on_commit(
             self.post, f'{created["id"]}/comments', {'text': 'Client called', 'urgent': True}, user=self.ed,
         )
         self.assertTrue(response.data['urgent'])
-        # Everyone involved by email, never the commenter's own address.
-        self.assertEqual(self.sent_to(), GROUPS | {'tm@example.com'})
+        self.assertEqual(self.sent_to(), {'agent@example.com'})  # only the submitter has acted on it
         self.assertTrue(mail.outbox[0].subject.startswith('Urgent comment: '))
-        told = self.told('service_request_commented')
-        self.assertTrue({'agent@example.com', 'ctl@example.com', 'head@example.com', 'tm@example.com'} <= told, told)
-        self.assertNotIn('admin@example.com', told)
 
-    def test_unpaid_balances_go_once_to_each_group(self):
+    def test_unpaid_balances_go_to_the_submitter_and_head_and_once_to_each_group(self):
         self.run_on_commit(self.submit, self.ticket(amount_paid='100000', part_payment_reason='Pays Friday'))
-        # Overdue (2026-12-18): past the day the client said it would pay.
         ServiceRequest.objects.update(status='submitted', pay_by=timezone.localdate() - timedelta(days=1))
         Audience.objects.create(service='refund', purpose='recommend', kind='unit_members', unit=self.tic)
         mail.outbox = []
         services.remind_unpaid_balances()
-        self.assertEqual(sorted(message.to[0] for message in mail.outbox), sorted(GROUPS))
+        self.assertEqual(
+            sorted(message.to[0] for message in mail.outbox), sorted(GROUPS | {'agent@example.com', 'head@example.com'}),
+        )
+
+    def test_the_review_reminder_goes_to_the_main_reviewer_only(self):
+        from service_requests import review
+        from service_requests.models import SupervisorBackup
+
+        self.main('review', unit=self.operations)
+        SupervisorBackup.objects.create(unit=self.operations, person=self.agent2)
+        self.run_on_commit(self.submit, self.ticket())
+        mail.outbox = []
+        review.remind_reviewers()
+        self.assertEqual(self.sent_to(), {'head@example.com'})
+        self.assertTrue({'head@example.com', 'agent2@example.com'} <= self.told('service_request_review_reminder'))
 
     def test_an_inactive_group_is_not_used(self):
         EmailGroup.objects.filter(address='ic@example.org').update(is_active=False)
         self.run_on_commit(self.submit, self.ticket())
         self.assertIn('ctl@example.com', self.sent_to())
         self.assertNotIn('ic@example.org', self.sent_to())
+
+    def test_a_superuser_ticks_the_main_ones(self):
+        root = self.person('root', self.trading)
+        root.is_superuser = True
+        root.save()
+        self.as_user(root)
+        row = Audience.objects.get(service='ticket', purpose='first_approval', department=self.tourism)
+        path = f'/api/v1/service-requests/setup/groups/{row.pk}'
+        response = self.client.patch(path, {'is_main': True, 'every_service': True}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            Audience.objects.filter(purpose='first_approval', department=self.tourism, is_main=True).count(), 5,
+        )
+        stage = next(
+            stage for service in response.data['services'] if service['service'] == 'ticket'
+            for stage in service['stages'] if stage['purpose'] == 'first_approval'
+        )
+        self.assertTrue(stage['can_mark_main'])
+        self.assertTrue(next(group for group in stage['groups'] if group['id'] == str(row.pk))['is_main'])
+        self.assertEqual(self.client.patch(path, {'is_main': 'yes'}, format='json').status_code, 400)
+        submit = Audience.objects.get(service='ticket', purpose='submit')
+        self.assertEqual(
+            self.client.patch(f'/api/v1/service-requests/setup/groups/{submit.pk}', {'is_main': True}, format='json').status_code,
+            409,
+        )
+        self.as_user(self.agent)
+        self.assertEqual(self.client.patch(path, {'is_main': False}, format='json').status_code, 403)
 
 
 class MigrationTests(ReviewTestBase):

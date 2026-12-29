@@ -42,6 +42,8 @@ STAGES = [
     (Purpose.VIEW_REVIEWED, 'Can view reviewed requests only',
      'Opens and comments on requests once they are reviewed, and does nothing else.'),
 ]
+# Stages where someone acts on a request: their main people are emailed at its turn (2026-12-22).
+TURN_STAGES = (Purpose.REVIEW, Purpose.FIRST_APPROVAL, Purpose.RECOMMEND, Purpose.FINAL_APPROVAL)
 # Nobody here means requests that cannot be made or would wait forever.
 # (Tourism Accounts confirms every cash payment since 2026-12-21.)
 REQUIRED = (Purpose.SUBMIT, Purpose.REVIEW, Purpose.FIRST_APPROVAL, Purpose.FINAL_APPROVAL, Purpose.ACCOUNTS)
@@ -122,9 +124,10 @@ def describe():
                 'description': text,
                 'required': is_required(service, purpose),
                 'can_add': True,
+                'can_mark_main': purpose in TURN_STAGES,
                 'groups': [
                     {
-                        'id': str(row.pk), 'kind': row.kind, 'label': group_label(row),
+                        'id': str(row.pk), 'kind': row.kind, 'label': group_label(row), 'is_main': row.is_main,
                         'people': UserSummarySerializer(_sorted(named(row)), many=True).data,
                     }
                     for row in sorted(here, key=lambda row: group_label(row).lower())
@@ -311,6 +314,33 @@ def remove_group(audience, *, user, every_service=False, request=None):
         _check_still_staffed(before)
         for row in rows:
             audit_group(AuditAction.SERVICE_REQUESTS_STAGE_GROUP_REMOVED, row, user=user, request=request)
+    return rows
+
+
+def set_main(audience, is_main, *, user, every_service=False, request=None):
+    """Tick a group as a main one of its stage, or untick it (of every service
+    that has it there, if asked). Only stages where someone acts."""
+    if audience.purpose not in TURN_STAGES:
+        raise Conflict('Only the people who review, approve or check requests can be the main ones.')
+    with transaction.atomic():
+        rows = Audience.objects.filter(
+            is_active=True, purpose=audience.purpose, kind=audience.kind, unit=audience.unit,
+            department=audience.department, role=audience.role, person=audience.person,
+        ).select_related('unit__department', 'department', 'role', 'person')
+        if not every_service:
+            rows = rows.filter(service=audience.service)
+        rows = [row for row in rows.select_for_update(of=('self',)) if row.is_main != is_main]
+        for row in rows:
+            row.is_main = is_main
+            row.save(update_fields=['is_main', 'updated_at'])
+            log_audit(
+                action=AuditAction.SERVICE_REQUESTS_STAGE_GROUP_MAIN_SET, request=request, actor_user=user,
+                target_type='service_request_audience', target_id=str(row.pk),
+                metadata={
+                    'service': Service(row.service).label, 'stage': stage_name(row.purpose),
+                    'group': group_label(row), 'kind': row.kind, 'is_main': is_main,
+                },
+            )
     return rows
 
 

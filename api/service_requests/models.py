@@ -87,6 +87,11 @@ class Audience(TimeStampedModel):
     role = models.ForeignKey('organization.Role', on_delete=models.CASCADE, null=True, blank=True, related_name='+')
     person = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, null=True, blank=True, related_name='+')
     is_active = models.BooleanField(default=True)
+    # The main people of a stage where someone acts (2026-12-22): only they are
+    # emailed when it is the stage's turn (a unit's supervisor without their
+    # backups). Nobody ticked, or none of them able to act on a request: everyone
+    # in the stage who can act is emailed. Everyone here can still act.
+    is_main = models.BooleanField(default=False, db_default=False)
 
     class Meta:
         ordering = ['service', 'purpose', 'kind']
@@ -135,10 +140,10 @@ class EmailGroup(TimeStampedModel):
     """A shared mailbox that stands in for a unit's people in service request
     emails (decided 2026-12-18). Anyone told of an event who belongs to the
     unit (a member or its supervisor) is emailed at the group address instead
-    of their own; in-app and push notices still go to each person. A group with
-    `every_request` is also emailed about every request (Operations,
-    reservations@), except approval turns, which go only to whoever decides next.
-    Admins edit these in Django admin."""
+    of their own; in-app and push notices still go to each person.
+    `every_request` is no longer used (2026-12-22: emails go only to whoever
+    acts next, and to everyone involved when a request is made or ends).
+    Superusers edit these on the Approval setup page."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=80)

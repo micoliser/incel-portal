@@ -92,7 +92,9 @@ async function fillFlightAndPricing(page: Page, ticket: Ticket) {
   await field(body, "Vendor").fill("INCEL/KIU");
   await continueButton(page).click();
   await expectStep(page, "Pricing");
-  await field(body, "Selling price").fill(ticket.selling);
+  // Typed key by key, it is grouped in thousands as it goes (2026-12-22).
+  await field(body, "Selling price").pressSequentially(ticket.selling);
+  await expect(field(body, "Selling price")).toHaveValue(ticket.selling.replace(/\B(?=(\d{3})+(?!\d))/g, ","));
   await field(body, "Cost price").fill(ticket.cost);
   await continueButton(page).click();
   await expectStep(page, "Payment");
@@ -1808,6 +1810,18 @@ test.describe("the approval setup", () => {
     await remove.getByRole("button", { name: "Remove" }).click();
     await expect(remove.getByText(/Someone must be left in "Final approval"/)).toBeVisible();
     await remove.getByRole("button", { name: "Cancel" }).click();
+
+    // The main ones are emailed at their turn (2026-12-22): ticked and unticked.
+    const tick = final.getByRole("listitem").filter({ hasText: "Everyone with the role ED" }).getByLabel(/^Main: emailed at its turn/);
+    await expect(tick).not.toBeChecked();
+    // It saves first, then shows ticked.
+    await tick.click();
+    await expect(tick).toBeChecked();
+    await page.reload();
+    await expect(tick).toBeChecked();
+    await tick.click();
+    await expect(tick).not.toBeChecked();
+    await expect(body.getByRole("region", { name: "Submits" }).getByLabel(/^Main/)).toHaveCount(0);
 
     // Hotels only, so no other test's requests change.
     await body.getByRole("button", { name: "Hotel booking" }).click();
