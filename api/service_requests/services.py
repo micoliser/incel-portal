@@ -990,9 +990,11 @@ def comment(service_request, *, user, text, urgent=False, request=None):
             },
         )
     if urgent:
-        emailed = set(people) | {service_request.relationship_manager, service_request.referrer} - {None}
+        # Only those who acted on it (2026-12-22).
+        doers = acted(service_request)
+        emailed = [person for person in people if person in doers]
         mailing.send(
-            mailing.addresses(emailed, actor=user, every_request=True),
+            mailing.addresses(emailed, actor=user),
             subject=f'Urgent comment: {service_request.title}',
             context={
                 **email_context(service_request), 'heading': 'Urgent comment',
@@ -1915,11 +1917,16 @@ def _send_payment_list(items, *, title, notification_type, event, link, summary,
     office = set(review.accounts()) | set(access.users_for(Service.REFUND, Audience.Purpose.RECOMMEND))
     reviewers = {}
     owed = {}
+    # Emailed: not the reviewers' backups, only the main ones (2026-12-22).
+    emailed = set(office)
     for service_request in items.select_related('submitted_by').order_by('pay_by', 'created_at'):
         service = service_request.service
         if service not in reviewers:
-            reviewers[service] = set(access.users_for(service, Audience.Purpose.REVIEW))
-        for person in {service_request.submitted_by} | reviewers[service] | office:
+            everyone = set(access.users_for(service, Audience.Purpose.REVIEW))
+            reviewers[service] = (everyone, main_of(everyone, service, Audience.Purpose.REVIEW))
+        everyone, main = reviewers[service]
+        emailed |= {service_request.submitted_by} | main
+        for person in {service_request.submitted_by} | everyone | office:
             if person.is_active:
                 owed.setdefault(person, []).append(service_request)
 
@@ -1939,6 +1946,8 @@ def _send_payment_list(items, *, title, notification_type, event, link, summary,
             payload={'event': event, 'count': len(entries)}, send_push=False,
         )
         # One email per address: a group mailbox gets everything its people would (2026-12-18).
+        if person not in emailed:
+            continue
         for address, name in mailing.addresses([person]).items():
             entry = by_address.setdefault(address, {'name': name, 'items': {}})
             for item in entries:
@@ -2285,43 +2294,102 @@ def _message(service_request, event, actor, note=''):
     }[event]
 
 
-# Someone's turn to decide: only they are emailed (everyone listed is still told
-# in the portal). Decided 2026-12-18: only the creation email goes to everyone.
-TURN_EVENTS = {
-    'first_approved', 'change_approval_needed', 'edit_requested',
-    'payment_to_confirm', 'payment_confirmed', 'payment_not_received',
-    'refund_first_approved', 'refund_recommended', 'refund_resubmitted', 'refund_to_pay',
-    'review_passed', 'sent_back', 'change_sent_back',
-}
-# Everyone with a stake hears of these, the request's relationship manager and
-# referrer too (by email; 2026-12-18).
+# Its salesperson is told of these in the portal too (2026-12-21).
 BROADCAST_EVENTS = {
     'submitted', 'approval_needed', 'approved', 'rejected', 'cancelled', 'voided', 'edited_after_review',
     'refund_paid_out',
 }
 
+# Emails (2026-12-22, the ED): a request's creation and its end go to everyone
+# involved; otherwise only whoever must act next is emailed. Everyone listed in
+# `recipients` is still told in the portal and by push.
+Purpose = Audience.Purpose
+# The stage whose main people act next.
+TURN_STAGE = {
+    'approval_needed': Purpose.REVIEW, 'resubmitted': Purpose.REVIEW, 'edited': Purpose.REVIEW,
+    'change_approval_needed': Purpose.REVIEW, 'payment_added': Purpose.REVIEW,
+    'refund_submitted': Purpose.REVIEW, 'refund_resubmitted': Purpose.REVIEW,
+    'review_passed': Purpose.FIRST_APPROVAL,
+    'first_approved': Purpose.FINAL_APPROVAL, 'refund_recommended': Purpose.FINAL_APPROVAL,
+    'refund_first_approved': Purpose.RECOMMEND,
+}
+# The submitter acts next, or hears of their own ask.
+SUBMITTER_EVENTS = {
+    'sent_back', 'change_sent_back', 'changes_requested', 'edit_granted', 'edit_declined', 'refund_sent_back',
+}
+# Tourism Accounts acts next: emailed as listed.
+ACCOUNTS_EVENTS = {'payment_to_confirm', 'refund_to_pay'}
+# Everyone involved, its relationship manager and referrer too.
+EVERYONE_EVENTS = {
+    'submitted', 'approved', 'cancelled', 'voided', 'edited_after_review', 'payment_confirmed',
+    'payment_not_received', 'refund_paid_out',
+}
+# The submitter and everyone who acted on it before.
+REJECTION_EVENTS = {'rejected', 'change_rejected'}
 
-def deciders(service_request, event):
-    """Whose turn it is after a turn event."""
-    service = service_request.service
+
+def acted(service_request):
+    """The submitter and everyone who acted on the request (comments are not acts)."""
+    from django.contrib.auth import get_user_model
+
+    ids = set(
+        RequestEvent.objects.filter(request=service_request, actor__isnull=False)
+        .exclude(action=RequestEvent.Action.COMMENTED).values_list('actor_id', flat=True)
+    )
+    ids |= set(service_request.decisions.values_list('decided_by_id', flat=True))
+    ids.add(service_request.submitted_by_id)
+    return set(get_user_model().objects.filter(pk__in=ids - {None}, is_active=True))
+
+
+def everyone_involved(service_request, people=()):
+    """Those told of the event, everyone told of every request of the service,
+    everyone who acted on it, and its relationship manager and referrer."""
+    found = set(people) | set(access.users_for(service_request.service, Purpose.NOTIFY)) | acted(service_request)
+    found |= {getattr(service_request, 'relationship_manager', None), getattr(service_request, 'referrer', None)}
+    return {person for person in found if person is not None and person.is_active}
+
+
+def can_act(service_request, purpose):
+    """Who may act at this stage of the request: not its submitter, and not
+    whoever reviewed it for its first approval."""
+    people = {
+        person for person in access.users_for(service_request.service, purpose)
+        if person.is_active and person.pk != service_request.submitted_by_id
+    }
+    if purpose == Purpose.FIRST_APPROVAL:
+        people = {person for person in people if not review.reviewed_before_approval(person, service_request)}
+    return people
+
+
+def main_of(people, service, *purposes):
+    """The main ones among these people, or all of them when none is (2026-12-22)."""
+    people = set(people)
+    main = set()
+    for purpose in purposes:
+        main |= set(access.main_users(service, purpose))
+    return (people & main) or people
+
+
+def turn(service_request, purpose):
+    """Whose turn it is at this stage: its main people, or everyone who can act."""
+    return main_of(can_act(service_request, purpose), service_request.service, purpose)
+
+
+def emailed_for(service_request, event, people):
+    """Who is emailed of an event (see the rules above `acted`)."""
+    if event in TURN_STAGE:
+        return turn(service_request, TURN_STAGE[event])
     if event == 'edit_requested':
-        return set(edit_deciders(service_request))
-    if event in ('payment_to_confirm', 'payment_confirmed', 'payment_not_received'):
-        return set(recipients(service_request, event))
-    if event in ('sent_back', 'change_sent_back'):
+        return main_of(
+            edit_deciders(service_request), service_request.service, Purpose.REVIEW, Purpose.FINAL_APPROVAL,
+        )
+    if event in SUBMITTER_EVENTS:
         return {service_request.submitted_by}
-    purpose = {
-        'first_approved': Audience.Purpose.FINAL_APPROVAL,
-        # The head of Operations reviews before the approvals (2026-12-18).
-        'change_approval_needed': Audience.Purpose.REVIEW,
-        'review_passed': Audience.Purpose.FIRST_APPROVAL,
-        'refund_first_approved': Audience.Purpose.RECOMMEND,
-        'refund_recommended': Audience.Purpose.FINAL_APPROVAL,
-        'refund_resubmitted': Audience.Purpose.REVIEW,
-    }.get(event)
-    if purpose is not None:
-        return set(access.users_for(service, purpose))
-    return set(review.accounts())  # refund_to_pay
+    if event in REJECTION_EVENTS or (event == 'cancelled' and service_request.service == Service.REFUND):
+        return acted(service_request)
+    if event in EVERYONE_EVENTS:
+        return everyone_involved(service_request, people)
+    return set(people)  # Tourism Accounts' turn, a held change approved
 
 
 def notify(service_request, event, *, actor, note=''):
@@ -2341,22 +2409,18 @@ def notify(service_request, event, *, actor, note=''):
             title=service_request.title, body=body, link_url=path,
             payload={'request_id': str(service_request.id), 'reference': service_request.reference, 'event': event},
         )
-    if event in TURN_EVENTS:
-        emailed = set(people) & deciders(service_request, event)
-    else:
-        emailed = set(people)
-        if event in BROADCAST_EVENTS:
-            emailed |= {service_request.relationship_manager, service_request.referrer} - {None}
-    found = mailing.addresses(emailed, actor=actor, every_request=event not in TURN_EVENTS)
+    found = mailing.addresses(emailed_for(service_request, event, people), actor=actor)
     mailing.send(
         found, subject=f'{heading}: {service_request.title}',
         context={**email_context(service_request), 'heading': heading, 'message': body},
     )
 
 
-def tell(people, *, event, heading, title, body, link_url, payload, actor=None, button_label='Open the review'):
+def tell(people, *, event, heading, title, body, link_url, payload, actor=None, button_label='Open the review',
+         emailed=None):
     """A notice about the review as a whole (a day, a reminder), not one request:
-    in the portal, by push and by email (group addresses as in mailing.py)."""
+    in the portal, by push and by email (group addresses as in mailing.py).
+    `emailed`: who of them is emailed, if not all."""
     _heading, notification_type = EVENTS[event]
     people = list(people)
     for person in people:
@@ -2365,7 +2429,7 @@ def tell(people, *, event, heading, title, body, link_url, payload, actor=None, 
             title=title, body=body, link_url=link_url, payload=payload,
         )
     mailing.send(
-        mailing.addresses(people, actor=actor), subject=f'{heading}: {title}',
+        mailing.addresses(people if emailed is None else emailed, actor=actor), subject=f'{heading}: {title}',
         context={
             'title': title, 'rows': [], 'heading': heading, 'message': body,
             'button_label': button_label, 'link_url': mailing.portal_link(link_url),

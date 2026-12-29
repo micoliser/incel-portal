@@ -119,9 +119,9 @@ class SettingsTests(ReviewTestBase):
         self.assertEqual(self.call('post', '/email-groups', {**body, 'address': 'nonsense'}).status_code, 400)
 
         path = f'/email-groups/{group["id"]}'
-        response = self.call('patch', path, {'every_request': True, 'name': 'Sales desk'})
+        response = self.call('patch', path, {'name': 'Sales desk'})
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(mailing.addresses([], every_request=True), {'sales@example.com': 'Sales desk'})
+        self.assertEqual(mailing.addresses([self.member]), {'sales@example.com': 'Sales desk'})
         # Removed: they are emailed at their own address. Added again: the same record.
         self.assertEqual(self.call('delete', path).data['email_groups'], [])
         self.assertEqual(list(mailing.addresses([self.member])), [self.member.email])

@@ -9,6 +9,7 @@ import { Field, Toggle } from "@/components/service-requests/wizard/parts";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { MoneyInput } from "@/components/service-requests/money-input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { fieldErrors, formatMoney } from "@/lib/api/clients";
 import {
@@ -139,11 +140,10 @@ export function AddPaymentDialog({
                 </Select>
               </Field>
               <Field id="payment-rate" label={`Rate (₦ per ${currency || "unit"})`} required error={errors.rate}>
-                <Input
+                <MoneyInput
                   id="payment-rate"
                   value={rate}
-                  inputMode="decimal"
-                  onChange={(event) => setRate(event.target.value)}
+                  onValueChange={setRate}
                   aria-invalid={Boolean(errors.rate)}
                   className={cn(errors.rate && "border-destructive", rateCaution && "border-amber-500")}
                 />
@@ -156,11 +156,10 @@ export function AddPaymentDialog({
             </div>
           ) : null}
           <Field id="payment-amount" label={`Amount received (${foreign ? currency || "currency" : "₦"})`} required error={errors.amount}>
-            <Input
+            <MoneyInput
               id="payment-amount"
               value={amount}
-              inputMode="decimal"
-              onChange={(event) => setAmount(event.target.value)}
+              onValueChange={setAmount}
               aria-invalid={Boolean(errors.amount)}
               className={cn("max-w-xs", errors.amount && "border-destructive")}
             />

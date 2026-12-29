@@ -22,6 +22,7 @@ import { CreditClientPicker } from "@/components/service-requests/credit-client-
 import { SuggestInput } from "@/components/service-requests/suggest-input";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { MoneyInput } from "@/components/service-requests/money-input";
 import { Textarea } from "@/components/ui/textarea";
 import { fieldErrors, formatMoney } from "@/lib/api/clients";
 import {
@@ -1422,7 +1423,12 @@ export function TicketWizard({
                         hint={paidHint()}
                         className="max-w-sm"
                       >
-                        {text("amount_paid", { inputMode: "decimal" })}
+                        <MoneyInput
+                          id="ticket-amount_paid"
+                          value={values.amount_paid}
+                          onValueChange={(value) => set("amount_paid", value)}
+                          {...invalid("amount_paid")}
+                        />
                       </Field>
                       {f.partPaid ? (
                         <div className="space-y-3 rounded-lg bg-amber-500/10 px-3 py-3">

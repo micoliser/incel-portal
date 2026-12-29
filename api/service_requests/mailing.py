@@ -1,17 +1,18 @@
-"""Where service request emails go (decided 2026-12-18).
+"""Where service request emails go (decided 2026-12-18, changed 2026-12-22).
 
 In-app and push notices go to each person told of an event. Emails do not:
 
-- Anyone in a unit with an email group (Internal Control, Tourism Accounts,
-  Operations; `EmailGroup` in Django admin) is emailed at the group address,
-  once for the whole group, instead of at their own. The submitter is in
-  Operations, so they are reached through reservations@.
+- Anyone in a unit with an email group (Internal Control and Tourism Accounts;
+  `EmailGroup`, on the Approval setup page) is emailed at the group address,
+  once for the whole group, instead of at their own. Operations has none since
+  2026-12-22: its people (the submitter, the head of Operations) are emailed
+  at their own address.
 - Everyone else (the Tourism line manager, the head of Sales, the ED, the MD,
   a request's relationship manager and referrer) is emailed at their own address.
 - The person who caused the event is not emailed at their own address, but
   their group still is.
-- A group marked `every_request` (Operations) is emailed about every request,
-  except when it is someone's turn to decide: that email goes only to them.
+- Who is emailed of what: services.emailed_for. `every_request` on a group is
+  no longer used (2026-12-22).
 """
 from django.conf import settings
 from django.db.models import Q
@@ -41,9 +42,8 @@ def _groups():
     return found
 
 
-def addresses(people, *, actor=None, every_request=False):
-    """{address: greeting name} for these people (see the module docstring).
-    `every_request` adds the groups emailed about every request."""
+def addresses(people, *, actor=None):
+    """{address: greeting name} for these people (see the module docstring)."""
     groups = _groups()
     found = {}
     for person in people:
@@ -58,10 +58,6 @@ def addresses(people, *, actor=None, every_request=False):
         email = (person.email or '').strip()
         if email:
             found.setdefault(email.lower(), display_name(person))
-    if every_request:
-        for group, _members in groups:
-            if group.every_request:
-                found.setdefault(group.address.lower(), group.name)
     return found
 
 

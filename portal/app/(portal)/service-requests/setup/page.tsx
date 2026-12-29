@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 
 import { PageErrorCard } from "@/components/page-error-card";
 import { ClientsAndSalesSetup, EmailsSetup, WiderAccessSetup } from "@/components/service-requests/setup-access";
@@ -15,6 +16,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   fetchRequestSetup,
   otherServicesWith,
+  setGroupMain,
   type RequestSetup,
   type SetupBackup,
   type SetupStage,
@@ -88,6 +90,7 @@ export default function RequestSetupPage() {
   const [selected, setSelected] = useState<ServiceKind>("ticket");
   const [open, setOpen] = useState<Open>(null);
   const [section, setSection] = useState<Section>("requests");
+  const [savingMain, setSavingMain] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -105,11 +108,25 @@ export default function RequestSetupPage() {
 
   const service = setup?.services.find((item) => item.service === selected);
   const close = () => setOpen(null);
+  async function markMain(group: StageGroup, isMain: boolean) {
+    setSavingMain(group.id);
+    try {
+      setSetup(await setGroupMain(group.id, isMain));
+    } catch (err) {
+      toast.error(extractApiErrorMessage(err, "It was not saved. Try again."));
+    } finally {
+      setSavingMain("");
+    }
+  }
   const renderStage = (stage: SetupStage) => (
     <Setting
       key={stage.purpose}
       title={stage.label}
-      description={stage.description}
+      description={
+        stage.can_mark_main
+          ? `${stage.description} Only the ticked groups are emailed when it is this step's turn; everyone here can still act. With none ticked, or none of them able to act on a request, everyone here who can is emailed.`
+          : stage.description
+      }
       required={stage.required}
       onAdd={stage.can_add ? () => setOpen({ what: "add", stage }) : undefined}
     >
@@ -122,6 +139,16 @@ export default function RequestSetupPage() {
           people={group.kind === "person" && group.people.length ? undefined : group.people}
           removeLabel={`Remove ${group.label} from ${stage.label}`}
           onRemove={() => setOpen({ what: "remove", stage, group })}
+          toggle={
+            stage.can_mark_main
+              ? {
+                  label: "Main: emailed at its turn (every service)",
+                  checked: group.is_main,
+                  busy: savingMain === group.id,
+                  onChange: (checked) => markMain(group, checked),
+                }
+              : undefined
+          }
         />
       ))}
     </Setting>

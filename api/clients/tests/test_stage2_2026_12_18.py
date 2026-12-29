@@ -53,7 +53,34 @@ class ClientStageTestBase(ReviewTestBase):
 
 
 class ClientNoticeTests(ClientStageTestBase):
-    STAKEHOLDERS = {'ctl@example.com', 'admin@example.com', 'md@example.com'}  # the accountant made it
+    # The accountant made it. Internal Control, the ED, the MD, and since 2026-12-22 the head of
+    # Operations, the head of Sales and the Tourism line manager.
+    STAKEHOLDERS = {
+        'ctl@example.com', 'admin@example.com', 'md@example.com', 'head@example.com', 'saleshead@example.com',
+        'tm@example.com',
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.sales.provides_relationship_managers = True
+        self.sales.save()
+
+    def test_its_relationship_manager_and_referrer_too(self):
+        self.as_user(self.accountant)
+        manager = self.person('rm', self.tourism, self.sales)
+        created = self.committed(
+            self.client.post, CLIENTS, {**NEW_CLIENT, 'relationship_manager_id': manager.id, 'referrer_id': self.agent.id},
+        )
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(self.told('client_created'), self.STAKEHOLDERS | {'rm@example.com', 'agent@example.com'})
+        self.assertIn('rm@example.com', self.emailed())
+        # A new relationship manager: the old one hears of it too.
+        other = self.person('rm2', self.tourism, self.sales)
+        edited = self.committed(
+            self.client.patch, f'{CLIENTS}/{created.data["id"]}', {'relationship_manager_id': other.id}, format='json',
+        )
+        self.assertEqual(edited.status_code, 200, edited.data)
+        self.assertTrue({'rm@example.com', 'rm2@example.com', 'agent@example.com'} <= self.told('client_updated'))
 
     def test_adding_and_editing_a_credit_client_tells_its_stakeholders(self):
         self.as_user(self.accountant)
@@ -97,8 +124,10 @@ class ClientNoticeTests(ClientStageTestBase):
             {'file': upload, 'confirmed': 'true', 'fingerprint': preview['fingerprint']}, format='multipart',
         )
         self.assertEqual(response.status_code, 201, response.data)
-        self.assertEqual(Notification.objects.filter(notification_type='clients_imported').count(), 3)
-        self.assertEqual(len(mail.outbox), 3)
+        self.assertEqual(
+            set(Notification.objects.filter(notification_type='clients_imported').values_list('recipient__username', flat=True)),
+            self.STAKEHOLDERS,
+        )
         self.assertIn('2 added', Notification.objects.filter(notification_type='clients_imported').first().body)
 
 
@@ -151,9 +180,14 @@ class RepaymentTests(ClientStageTestBase):
         self.assertEqual(change.changes, {'credit_utilization': ['200000.00', '150000.00']})
         # Its stakeholders and its relationship manager hear of it.
         self.assertEqual(
-            self.told('client_repayment'), {'ctl@example.com', 'admin@example.com', 'md@example.com', 'saleshead@example.com'},
+            self.told('client_repayment'),
+            {'ctl@example.com', 'admin@example.com', 'md@example.com', 'saleshead@example.com', 'head@example.com', 'tm@example.com'},
         )
         self.assertIn('saleshead@example.com', self.emailed())
+        text = mail.outbox[0].alternatives[0][0] if mail.outbox[0].alternatives else mail.outbox[0].body
+        self.assertLess(text.index('Paid on'), text.index('Credit limit'))
+        self.assertLess(text.index('Credit limit'), text.index('Credit utilization now'))
+        self.assertIn('1,000,000.00', text)
         listed = self.client.get(f'{CLIENTS}/{self.client_ngn.id}/repayments').data
         self.assertEqual(listed['count'], 1)
 

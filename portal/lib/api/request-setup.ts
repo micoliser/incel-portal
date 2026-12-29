@@ -14,7 +14,8 @@ export const GROUP_KIND_LABELS: Record<GroupKind, string> = {
   role: "Everyone with a role",
 };
 
-export type StageGroup = { id: string; kind: GroupKind; label: string; people: UserSummary[] };
+/** `is_main`: emailed when it is the stage's turn (2026-12-22). */
+export type StageGroup = { id: string; kind: GroupKind; label: string; is_main: boolean; people: UserSummary[] };
 
 export type SetupStage = {
   purpose: string;
@@ -23,6 +24,8 @@ export type SetupStage = {
   /** Requests need someone here: the last person cannot be removed. */
   required: boolean;
   can_add: boolean;
+  /** A stage where someone acts: its groups can be ticked as the main ones. */
+  can_mark_main: boolean;
   groups: StageGroup[];
   people_count: number;
 };
@@ -102,6 +105,15 @@ export async function removeStageGroup(id: string, everyService: boolean) {
   return response.data;
 }
 
+/** Ticks a group as a main one of its stage, in every service that has it there. */
+export async function setGroupMain(id: string, isMain: boolean) {
+  const response = await apiClient.patch<RequestSetup>(`/service-requests/setup/groups/${id}`, {
+    is_main: isMain,
+    every_service: true,
+  });
+  return response.data;
+}
+
 export async function addBackup(unitId: string, personId: number) {
   const response = await apiClient.post<RequestSetup>("/service-requests/setup/backups", {
     unit_id: unitId,
@@ -126,7 +138,7 @@ export async function changeSetting({ on, id, set }: SettingChange) {
   return response.data;
 }
 
-export type EmailGroupInput = { name: string; address: string; unit_id: string; every_request: boolean };
+export type EmailGroupInput = { name: string; address: string; unit_id: string };
 
 /** Adds a shared address, or changes one (`id`). */
 export async function saveEmailGroup(input: EmailGroupInput, id?: string) {

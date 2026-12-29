@@ -70,9 +70,12 @@ export function SettingRow({
   onChange,
   removeLabel,
   onRemove,
+  toggle,
 }: {
   title: string;
   detail?: React.ReactNode;
+  /** A checkbox under the title that saves at once. */
+  toggle?: { label: string; checked: boolean; busy?: boolean; onChange: (checked: boolean) => void };
   /** The people it covers now; none is worth a warning. */
   people?: { id: number; full_name: string }[];
   warning?: string;
@@ -91,6 +94,18 @@ export function SettingRow({
         ) : null}
         {warning || (people && !people.length) ? (
           <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-200">{warning || "Nobody active now"}</p>
+        ) : null}
+        {toggle ? (
+          <label className="mt-1.5 flex w-fit cursor-pointer items-center gap-2 text-xs text-foreground">
+            <input
+              type="checkbox"
+              checked={toggle.checked}
+              disabled={toggle.busy}
+              onChange={(event) => toggle.onChange(event.target.checked)}
+              className="size-4 shrink-0 accent-[#0d47a1]"
+            />
+            {toggle.label}
+          </label>
         ) : null}
       </div>
       {onChange || onRemove ? (

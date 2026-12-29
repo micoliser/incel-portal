@@ -363,14 +363,29 @@ and gives first approvals; nothing else. Tourism Accounts also pays out refund
 transfers. Salespeople see their own clients only (see "Sales and their
 clients").
 
-Emails to Internal Control go to internalcontrol@inceltourism.com, emails to
-Tourism Accounts go to finance@inceltourism.com, and emails to Operations
-(the submitter and the head of Operations included) go to
-reservations@inceltourism.com, which is also emailed about every request. The
-Tourism manager, the head of Sales, the ED, the MD and the request's
-relationship manager and referrer are emailed at their own address. Everyone
-is still told in the portal one by one. Once a request is created, an email
-asking for an approval goes only to whoever approves next. The MD can do
+Everyone is told in the portal one by one. Emails (since 22 Dec 2026) go
+only when they matter:
+
+- **When a request is made, and when it ends** (approved, cancelled, voided,
+  a payment confirmed or not received by Tourism Accounts, a refund approved
+  or paid out, or a reviewed transaction changed): everyone involved,
+  including the request's relationship manager and referrer.
+- **When it is your turn:** only the main person of that step: the head of
+  Operations to review it, decide an edit or check a payment added; the
+  Tourism manager for the first approval; the ED for the final approval;
+  Internal Control to check a refund; Tourism Accounts to confirm a payment
+  or pay out a refund. Their backups (the head of Sales, the MD, the head of
+  Operations' backup) can still act but are not emailed. If the main person
+  cannot act on a request (for example their own), the others who can are
+  emailed.
+- **To the submitter:** when it is sent back, changes are asked for, or an
+  edit is granted or declined.
+- **When it is rejected:** the submitter and everyone who acted on it before.
+- **An urgent comment:** everyone who acted on the request.
+
+Emails to Internal Control go to internalcontrol@inceltourism.com and emails
+to Tourism Accounts to finance@inceltourism.com. Everyone else, the submitter
+and the head of Operations included, is emailed at their own address. The MD can do
 everything the ED does on requests, as the ED's backup.
 
 The head of Operations can have a backup, set on the Approval setup tab (see
@@ -442,6 +457,11 @@ the request stays beside every step.
    to 5 images or PDFs, 5 MB each, for example when the client paid in
    several transfers or from several accounts); for credit, a bar shows what the request takes from the
    client's credit.
+
+**Typing amounts:** every amount in service requests and clients (prices,
+amounts received, rates, refunds, repayments, credit limits) is grouped in
+thousands with commas as you type it, so 1500000 shows as 1,500,000. Only
+digits and one decimal point can be typed.
 
 **Other currencies (USD, AED, GBP, EUR):** the discount, the prices and the
 amount received each have their own "another currency" switch. Turn it on,
@@ -780,6 +800,10 @@ always agree.
    - *Others who take part:* who is told of every request, Tourism Accounts,
      who exports, and who can only view (every request, or reviewed ones).
    - *Cover for the head of Operations:* their backup.
+   - In the review, the approvals and Internal Control's check, tick "Main"
+     on the group whose people are emailed when it is that step's turn (for
+     every service that has the group there). Everyone in the step can still
+     act. With none ticked, everyone in the step is emailed.
    - Click "Add" to add one person, everyone in a unit, a unit's supervisor,
      a department's line manager, or everyone with a role, and tick every
      service it applies to. "Remove" takes it out of this service, or of every
@@ -793,8 +817,8 @@ always agree.
    cash clients; which departments' line managers can view them; and which
    units are Sales, whose people can be relationship managers. Someone must
    always be left who can add and edit credit clients.
-3. **Emails:** the shared address a unit is emailed at instead of each person,
-   and whether it is emailed about every request. A unit has one at most.
+3. **Emails:** the shared address a unit is emailed at instead of each person.
+   A unit has one at most.
 4. **Who sees everything:** the executive roles, which see the whole portal
    and not only service requests, so change them with care. It also lists the
    superusers (made in Django admin) and each unit's supervisor and
@@ -839,9 +863,13 @@ clients they manage.
   the two people the client had when the request was submitted.
 - Clients are never deleted. Set a client to Inactive instead.
 - Adding, editing or importing a credit or cash client tells Internal
-  Control, Accounts, the ED and the MD in the portal, by push and by email.
+  Control, Accounts, the ED, the MD, the head of Operations, the head of
+  Sales and the Tourism line manager in the portal, by
+  push and by email. Adding or editing a client also tells its relationship
+  manager and referrer; when an edit changes them, the old ones are told too.
   An edit lists each change, old and new. An import sends one summary of the
-  clients added and updated.
+  clients added and updated, to everyone above except relationship managers
+  and referrers.
 
 **Repayments (Tourism Accounts):**
 
@@ -852,8 +880,10 @@ image or a PDF, required) and an optional note, then "Record repayment".
 
 - The repayment lowers the client's credit utilization, so its available
   balance goes up. It shows in the client's activity.
-- Internal Control, Accounts, the ED, the MD and the client's relationship
-  manager and referrer are told in the portal, by push and by email.
+- The same people as for an edit (Internal Control, Accounts, the ED, the
+  MD, the head of Operations, the head of Sales, the Tourism line manager, and
+  the client's relationship manager and referrer) are told in the portal, by
+  push and by email.
 - A repayment cannot be changed once saved. If it was a mistake, click
   "Reverse" on it and say why: the amount is added back to what the client
   owes, the repayment stays on the list marked Reversed, and the same people

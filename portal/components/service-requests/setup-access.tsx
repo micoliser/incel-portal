@@ -353,7 +353,6 @@ function EmailGroupDialog({
   const [name, setName] = useState(group?.name ?? "");
   const [address, setAddress] = useState(group?.address ?? "");
   const [unit, setUnit] = useState(group?.unit.id ?? "");
-  const [everyRequest, setEveryRequest] = useState(group?.every_request ?? false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const units = setup.options.units.filter(
@@ -368,7 +367,7 @@ function EmailGroupDialog({
     }
     setBusy(true);
     try {
-      onSaved(await saveEmailGroup({ name: name.trim(), address: address.trim(), unit_id: unit, every_request: everyRequest }, group?.id));
+      onSaved(await saveEmailGroup({ name: name.trim(), address: address.trim(), unit_id: unit }, group?.id));
       toast.success("Saved.");
       onClose();
     } catch (err) {
@@ -413,15 +412,6 @@ function EmailGroupDialog({
               Emails greet the address by this name.
             </p>
           </div>
-          <label className="flex cursor-pointer items-start gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={everyRequest}
-              onChange={(event) => setEveryRequest(event.target.checked)}
-              className="mt-0.5 size-4 shrink-0 accent-[#0d47a1]"
-            />
-            <span>Email it about every request, whoever it concerns</span>
-          </label>
           <FormFooter error={error} busy={busy} label={group ? "Save" : "Add"} onClose={onClose} />
         </form>
       </DialogContent>
@@ -450,11 +440,7 @@ export function EmailsSetup({ setup, onSaved }: SectionProps) {
             <SettingRow
               key={group.id}
               title={group.address}
-              detail={`For ${group.unit.label}, greeted as "${group.name}". ${
-                group.every_request
-                  ? "Also emailed about every request, except when it is someone's turn to act."
-                  : "Emailed only when someone in the unit is."
-              }`}
+              detail={`For ${group.unit.label}, greeted as "${group.name}". Emailed only when someone in the unit is.`}
               people={group.people}
               warning={group.unit_active ? undefined : "Not used now: the unit is inactive."}
               changeLabel={`Change ${group.address}`}

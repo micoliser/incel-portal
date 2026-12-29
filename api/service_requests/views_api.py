@@ -794,9 +794,22 @@ class SetupGroupsView(APIView):
 
 
 class SetupGroupView(APIView):
-    """Remove a group from its stage; `?every_service=true` from the same stage of every service."""
+    """Remove a group from its stage; `?every_service=true` from the same stage of every service.
+    PATCH `{"is_main": bool, "every_service": bool}` ticks it as a main one (2026-12-22)."""
 
     permission_classes = [IsAuthenticated, IsSuperuser]
+
+    def patch(self, request, pk):
+        audience = Audience.objects.filter(pk=pk, is_active=True).first()
+        if audience is None:
+            raise NotFound('No such group.')
+        if not isinstance(request.data.get('is_main'), bool):
+            raise ValidationError({'is_main': ['Say whether it is a main one: true or false.']})
+        setup.set_main(
+            audience, request.data['is_main'], user=request.user,
+            every_service=request.data.get('every_service') is True, request=request,
+        )
+        return Response(setup.describe())
 
     def delete(self, request, pk):
         audience = Audience.objects.filter(pk=pk).first()

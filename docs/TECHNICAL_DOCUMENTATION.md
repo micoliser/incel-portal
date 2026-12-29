@@ -622,9 +622,10 @@ The same shapes as credit clients, without the credit fields.
 | GET | `/service-requests/setup` | superusers: `services` (each with `stages`: `purpose`, `label`, `required`, `can_add`, `groups` with their `people`), `backups` and `options` (units, departments, roles, backup units) |
 | POST | `/service-requests/setup/groups` | superusers: `services` (list), `purpose`, `kind` and its `unit_id`, `department_id`, `role_id` or `person_id`; 201 with the whole setup, 409 when already there |
 | DELETE | `/service-requests/setup/groups/{id}` | superusers: `every_service=true` removes the same group from the stage of every service; 409 if a required stage would have nobody |
+| PATCH | `/service-requests/setup/groups/{id}` | superusers (2026-12-22): `is_main` (bool, required), `every_service` (bool); ticks the group as a main one of its stage (review, first approval, recommend, final approval only, else 409); audit `SERVICE_REQUESTS_STAGE_GROUP_MAIN_SET`. The setup's groups carry `is_main`, its stages `can_mark_main` |
 | POST, DELETE | `/service-requests/setup/backups`, `/setup/backups/{id}` | superusers: `unit_id` (its supervisor must review requests), `person_id` |
 | PATCH | `/service-requests/setup/units/{id}`, `/setup/departments/{id}`, `/setup/roles/{id}` | superusers: units take `credit_client_access`, `cash_client_access` and `provides_relationship_managers`, departments `manager_views_credit_clients`, roles `has_global_access`; answers with the whole setup; 409 if nobody would be left to manage credit clients |
-| POST, PATCH, DELETE | `/service-requests/setup/email-groups`, `/setup/email-groups/{id}` | superusers: `name`, `address`, `unit_id`, `every_request`; one active address per unit; DELETE switches it off, and adding the address again reuses the record |
+| POST, PATCH, DELETE | `/service-requests/setup/email-groups`, `/setup/email-groups/{id}` | superusers: `name`, `address`, `unit_id`, `every_request` (accepted, no longer used since 2026-12-22); one active address per unit; DELETE switches it off, and adding the address again reuses the record |
 | GET | `/service-requests/{pk}/history` | paginated events |
 | GET | `/service-requests/{pk}/evidence` | `{url}`: short-lived link to the payment evidence; `payment` (id) for a later payment's, `payout=true` for a refund's proof of payout, `approval=true` for a refund's client approval document; `file` (1 to 5, default 1) for one of several files |
 | GET | `/service-requests/awaiting-count` | `count`: requests waiting for the user's approval; `payments`: transactions with a payment they confirm |
@@ -856,8 +857,13 @@ allowlist).
 - Notices (2026-12-18, `clients/notify.py`): creating, editing or importing a
   credit or cash client tells `notify.told()` (Internal Control: the refund
   `recommend` audience; Tourism Accounts: `review.accounts()`; active users
-  whose role has global access: the ED and MD) in the portal, by push and by
-  email, after the commit, never the actor. Email goes through
+  whose role has global access: the ED and MD; since 2026-12-22 also the head
+  of Operations: `review.main_reviewers()`, not their backup; the head of Sales:
+  supervisors of `provides_relationship_managers` units; and the line manager
+  of the head of Operations' department) in the portal, by push and by
+  email, after the commit, never the actor. Adding or editing one client also
+  tells its relationship manager and referrer (`told(client)`; an edit that
+  changes them tells the old ones too, `previous`); an import does not. Email goes through
   `service_requests.mailing`, so group members get the group address. An
   edit lists `Field: old → new` (labels from `importer.HEADER_LABELS`); an
   edit that changes nothing tells nobody; an import sends one summary
@@ -874,7 +880,8 @@ allowlist).
   only, unique `proof_key`) and an optional note. Saving locks the client,
   lowers the utilization, stores the utilization before and after, adds a
   `repayment` history entry and `CREDIT_CLIENT_REPAYMENT_RECORDED`, and
-  notifies `told()` plus the client's relationship manager and referrer.
+  notifies `told(client)`: the group above plus the client's relationship
+  manager and referrer.
   Repayments are never edited or deleted: `reverse` (with a reason) adds the
   amount back, marks it reversed (`reversed_at/by`, `reversal_reason`), adds
   a `reversal` history entry and `CREDIT_CLIENT_REPAYMENT_REVERSED`, and
@@ -1253,8 +1260,14 @@ allowlist).
   told in-app and by push, never the author, and only while they can still
   open the request (audit 2026-12-09 I-5). `urgent: true` (optional, API
   default false; 2026-12-18; `RequestEvent.urgent`, shown as "Urgent") also
-  emails them, plus the relationship manager and referrer, through
+  emails those of them who acted on it (`services.acted`; 2026-12-22), through
   `mailing.addresses`. The portal's comment box has Urgent ticked by default.
+- **Amount fields** (2026-12-22): every typed amount in the portal's service
+  requests and clients (`components/service-requests/money-input.tsx`, rules
+  in `lib/money-input.ts`) shows commas in thousands as it is typed and keeps
+  the caret in place; the value held and sent has no commas, so the API is
+  unchanged. Only digits and one point are kept; backspace on a comma deletes
+  the digit before it.
 - **Emails** (`service_requests/mailing.py`, decided 2026-12-18): in-app and
   push notices go to each person; emails go per address. `EmailGroup` rows
   (Django admin: name, address, unit, `every_request`, active) replace the
@@ -1264,13 +1277,34 @@ allowlist).
   internalcontrol@), Finance (`TRADING/tourism-accounts` → finance@) and
   Reservations (`TOURISM/operations` → reservations@, `every_request`), and
   prints NOT FOUND for a missing unit. The actor's own address is never
-  emailed; their group still is. `every_request` groups get every
-  `notify` email except `TURN_EVENTS` (first_approved,
-  change_approval_needed, edit/payment requested, refund_first_approved,
-  refund_recommended, refund_resubmitted, refund_to_pay), which are emailed
-  only to `deciders()` (whoever acts next); everyone listed is still told
-  in-app. `BROADCAST_EVENTS` also email the request's relationship manager
-  and referrer. Since 2026-12-21 the salesperson is told in-app too
+  emailed; their group still is. Who is emailed of what (2026-12-22, the
+  ED; `services.emailed_for`; everyone in `recipients` is still told in-app
+  and by push):
+  - `TURN_STAGE` events (approval_needed, resubmitted, edited,
+    change_approval_needed, payment_added, refund_submitted and
+    refund_resubmitted: review; review_passed: first approval;
+    first_approved and refund_recommended: final; refund_first_approved:
+    recommend) go to `turn()`: the stage's main people (`Audience.is_main`,
+    migration `0038`; `access.main_users`, a unit's supervisor without
+    backups) among those who can act (`can_act`: not the submitter, not who
+    reviewed it for the first approval), or everyone who can act when none
+    of them is. edit_requested: the main ones among `edit_deciders`.
+  - `SUBMITTER_EVENTS` (sent back, changes requested, edit granted or
+    declined, refund sent back) go to the submitter.
+  - payment_to_confirm and refund_to_pay go to Tourism Accounts.
+  - `EVERYONE_EVENTS` (submitted, approved, cancelled, voided,
+    edited_after_review, payment_confirmed, payment_not_received,
+    refund_paid_out) go to `everyone_involved`: those listed, the service's
+    `notify` audience, everyone who acted (`acted`: the submitter and the
+    actors of every non-comment event and decision) and the relationship
+    manager and referrer.
+  - rejected, change_rejected and a cancelled refund go to `acted`.
+  - change_approved goes to those listed.
+  `EmailGroup.every_request` is no longer used. The Operations group
+  (reservations@) is to be switched off, so the submitter and the head of
+  Operations are emailed at their own address. The payment lists and the
+  5pm review reminder email the main reviewers only (`review.main_reviewers`;
+  `tell(emailed=...)`); in-app they still go to every reviewer. Since 2026-12-21 the salesperson is told in-app too
   (`access.salespeople_of`: the request's and its client's current
   relationship manager, while in Sales), as they can open it; also of
   comments. The referrer stays email only. The Monday

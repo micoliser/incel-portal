@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { MoneyInput } from "@/components/service-requests/money-input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -121,11 +122,10 @@ function RecordRepaymentDialog({
         <div className="space-y-5">
           <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
             <Field id="repayment-amount" label={`Amount repaid (${client.currency})`} required error={errors.amount}>
-              <Input
+              <MoneyInput
                 id="repayment-amount"
                 value={amount}
-                inputMode="decimal"
-                onChange={(event) => setAmount(event.target.value)}
+                onValueChange={setAmount}
                 aria-invalid={Boolean(errors.amount)}
                 className={cn(errors.amount && "border-destructive")}
               />

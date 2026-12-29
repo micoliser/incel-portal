@@ -169,6 +169,7 @@ class CreditClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, 
                     if problem:
                         raise ValidationError({'currency': [problem]})
                 before = importer.client_values(client)
+                previous = (client.relationship_manager, client.referrer)
                 for field, value in data.items():
                     setattr(client, field, value)
                 if not client.address:
@@ -190,7 +191,7 @@ class CreditClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, 
                 action=AuditAction.CREDIT_CLIENT_UPDATED, request=request, target_type='credit_client',
                 target_id=client.id, metadata={'name': client.name, 'changes': changes},
             )
-            notify.updated(client, notify.CREDIT, request.user, changes)
+            notify.updated(client, notify.CREDIT, request.user, changes, previous=previous)
         return Response(CreditClientSerializer(client).data)
 
     @action(detail=True, methods=['get'])
@@ -457,6 +458,7 @@ class CashClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, Pa
                 serializer.is_valid(raise_exception=True)
                 data = serializer.validated_data
                 before = importer.client_values(client)
+                previous = (client.relationship_manager, client.referrer)
                 for field, value in data.items():
                     setattr(client, field, value)
                 client.updated_by = request.user
@@ -474,7 +476,7 @@ class CashClientViewSet(ListModelMixin, RetrieveModelMixin, CreateModelMixin, Pa
                 action=AuditAction.CASH_CLIENT_UPDATED, request=request, target_type='cash_client',
                 target_id=client.id, metadata={'name': client.name, 'changes': changes},
             )
-            notify.updated(client, notify.CASH, request.user, changes)
+            notify.updated(client, notify.CASH, request.user, changes, previous=previous)
         return Response(CashClientSerializer(client).data)
 
     @action(detail=True, methods=['get'])

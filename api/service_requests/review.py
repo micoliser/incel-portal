@@ -338,6 +338,17 @@ def reviewers():
     return [person for person in people if person.is_active]
 
 
+def main_reviewers():
+    """The main reviewers (the head of Operations, not their backups; 2026-12-22),
+    or every reviewer of a service with none ticked."""
+    from .services import main_of
+
+    people = set()
+    for service in Service.values:
+        people |= main_of(access.users_for(service, Audience.Purpose.REVIEW), service, Audience.Purpose.REVIEW)
+    return [person for person in people if person.is_active]
+
+
 def tell_accounts_if_reviewed(day):
     """Once a past day is fully reviewed, tell Tourism Accounts, so it can export
     it (once, or again after a transaction of it was edited or paid). A day still
@@ -393,7 +404,7 @@ def remind_reviewers():
     days = sorted(set(waiting.values_list('review_day', flat=True)))
     oldest = days[0]
     tell(
-        reviewers(), event='review_reminder', heading='Transactions awaiting review',
+        reviewers(), emailed=main_reviewers(), event='review_reminder', heading='Transactions awaiting review',
         title=f'{count} transaction{"s" if count != 1 else ""} awaiting review',
         body=f'{count} transaction{"s are" if count != 1 else " is"} awaiting your review'
              + (f', the oldest from {oldest:%d %b %Y}.' if oldest < today() else ' today.'),

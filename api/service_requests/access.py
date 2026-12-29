@@ -93,6 +93,22 @@ def people_named(audience):
     return User.objects.filter(_condition(audience), is_active=True).distinct()
 
 
+def main_users(service, purpose):
+    """The main people of a stage (2026-12-22): the rows ticked `is_main`, a
+    unit's supervisor without their backups. Emailed when it is the stage's turn."""
+    condition = Q()
+    for audience in _audiences(service, [purpose]).filter(is_main=True):
+        if audience.kind == Audience.Kind.UNIT_SUPERVISOR:
+            condition |= Q(
+                staff_profile__is_active=True, managed_units__id=audience.unit_id, managed_units__is_active=True,
+            )
+        else:
+            condition |= _condition(audience)
+    if not condition:
+        return User.objects.none()
+    return User.objects.filter(condition, is_active=True).distinct()
+
+
 def users_for(service, *purposes):
     """Active users in any of the purposes for the service."""
     audiences = list(_audiences(service, purposes))

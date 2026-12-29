@@ -1,6 +1,6 @@
 "use client";
 
-import { Input } from "@/components/ui/input";
+import { MoneyInput } from "@/components/service-requests/money-input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { FOREIGN_CURRENCIES, rateWarning } from "@/lib/api/service-requests";
 import { useLastRates } from "@/lib/use-last-rates";
@@ -64,11 +64,10 @@ export function CurrencyFields({ id, fx, fixed, currency, rate, onCurrency, onRa
         />
       ) : (
         <Field id={`${id}_rate`} label={rateLabel} required error={rateError} hint={rateHint}>
-          <Input
+          <MoneyInput
             id={`${id}_rate`}
             value={rate}
-            inputMode="decimal"
-            onChange={(event) => onRate(event.target.value)}
+            onValueChange={onRate}
             aria-invalid={Boolean(rateError)}
             aria-describedby={rateError ? `${id}_rate-error` : undefined}
             className={cn(rateError && "border-destructive", warning && "border-amber-500")}
